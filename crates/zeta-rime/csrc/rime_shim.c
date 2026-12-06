@@ -1,0 +1,133 @@
+#include "rime_shim.h"
+
+#include <rime_api.h>
+#include <stdlib.h>
+#include <string.h>
+
+static char* dup_cstr(const char* s) {
+    if (!s) return NULL;
+    size_t len = strlen(s);
+    char* out = (char*)malloc(len + 1);
+    if (!out) return NULL;
+    memcpy(out, s, len + 1);
+    return out;
+}
+
+int zeta_rime_init(
+    const char* shared_data_dir,
+    const char* user_data_dir,
+    const char* schema_id,
+    uintptr_t* out_session
+) {
+    if (!out_session) return -1;
+    RimeApi* api = rime_get_api();
+    if (!api) return -2;
+
+    RIME_STRUCT(RimeTraits, traits);
+    traits.shared_data_dir = shared_data_dir;
+    traits.user_data_dir = user_data_dir;
+    traits.distribution_name = "Zeta";
+    traits.distribution_code_name = "zeta-ime";
+    traits.distribution_version = "0.1.0";
+    traits.app_name = "rime.zeta";
+    traits.min_log_level = 2; /* ERROR only to keep CLI/daemon stdout clean */
+
+    api->setup(&traits);
+    api->initialize(&traits);
+    if (api->start_maintenance(False)) {
+        api->join_maintenance_thread();
+    }
+
+    RimeSessionId session = api->create_session();
+    if (!session) return -3;
+
+    if (schema_id && schema_id[0] != '\0') {
+        api->select_schema(session, schema_id);
+    }
+    /* Ensure Chinese mode (not ascii_mode) and simplified output */
+    api->set_option(session, "ascii_mode", False);
+
+    *out_session = (uintptr_t)session;
+    return 0;
+}
+
+int zeta_rime_query(
+    uintptr_t session,
+    const char* raw_pinyin,
+    int max_results,
+    ZetaRimeCandidate* out_buf
+) {
+    if (!session || !raw_pinyin || !out_buf || max_results <= 0) {
+        return 0;
+    }
+    RimeApi* api = rime_get_api();
+    if (!api) return 0;
+
+    api->clear_composition((RimeSessionId)session);
+
+    Bool ok = False;
+    if (RIME_API_AVAILABLE(api, set_input)) {
+        ok = api->set_input((RimeSessionId)session, raw_pinyin);
+    }
+    if (!ok) {
+        ok = api->simulate_key_sequence((RimeSessionId)session, raw_pinyin);
+    }
+    if (!ok) {
+        api->clear_composition((RimeSessionId)session);
+        return 0;
+    }
+
+    int count = 0;
+    if (RIME_API_AVAILABLE(api, candidate_list_begin) &&
+        RIME_API_AVAILABLE(api, candidate_list_next) &&
+        RIME_API_AVAILABLE(api, candidate_list_end)) {
+        RimeCandidateListIterator iter;
+        memset(&iter, 0, sizeof(iter));
+        if (api->candidate_list_begin((RimeSessionId)session, &iter)) {
+            while (count < max_results && api->candidate_list_next(&iter)) {
+                if (iter.candidate.text && iter.candidate.text[0] != '\0') {
+                    out_buf[count].text = dup_cstr(iter.candidate.text);
+                    out_buf[count].comment = dup_cstr(iter.candidate.comment);
+                    count++;
+                }
+            }
+            api->candidate_list_end(&iter);
+        }
+    } else {
+        RIME_STRUCT(RimeContext, ctx);
+        if (api->get_context((RimeSessionId)session, &ctx)) {
+            int n = ctx.menu.num_candidates;
+            if (n > max_results) n = max_results;
+            for (int i = 0; i < n; i++) {
+                if (ctx.menu.candidates[i].text) {
+                    out_buf[count].text = dup_cstr(ctx.menu.candidates[i].text);
+                    out_buf[count].comment = dup_cstr(ctx.menu.candidates[i].comment);
+                    count++;
+                }
+            }
+            api->free_context(&ctx);
+        }
+    }
+
+    api->clear_composition((RimeSessionId)session);
+    return count;
+}
+
+void zeta_rime_free_candidates(ZetaRimeCandidate* buf, int count) {
+    if (!buf) return;
+    for (int i = 0; i < count; i++) {
+        free(buf[i].text);
+        free(buf[i].comment);
+        buf[i].text = NULL;
+        buf[i].comment = NULL;
+    }
+}
+
+void zeta_rime_shutdown(uintptr_t session) {
+    RimeApi* api = rime_get_api();
+    if (!api) return;
+    if (session) {
+        api->destroy_session((RimeSessionId)session);
+    }
+    api->finalize();
+}

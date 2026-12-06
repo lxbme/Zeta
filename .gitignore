@@ -1,0 +1,8 @@
+/target/
+/frontends/fcitx5-zeta/build/
+*.db
+*.db-shm
+*.db-wal
+.env
+*.local.toml
+/data/rime-user/

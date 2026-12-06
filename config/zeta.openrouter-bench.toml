@@ -1,0 +1,36 @@
+# OpenRouter benchmark configuration (API key read strictly from OPENROUTER_API_KEY env)
+
+[general]
+rime_schema = "pinyin_simp"
+rime_shared_data_dir = "/usr/share/rime-data"
+
+[llm]
+active_profile = "or_qwen3_30b"
+strategy = "rerank"
+debounce_ms = 90
+timeout_ms = 8000
+max_context_chars = 160
+
+[llm.profiles.or_qwen3_30b]
+kind = "openai_compat"
+base_url = "https://openrouter.ai/api/v1"
+model = "qwen/qwen3-30b-a3b-instruct-2507"
+api_key_env = "OPENROUTER_API_KEY"
+is_local = false
+timeout_ms = 8000
+
+[llm.profiles.or_qwen25_72b]
+kind = "openai_compat"
+base_url = "https://openrouter.ai/api/v1"
+model = "qwen/qwen-2.5-72b-instruct"
+api_key_env = "OPENROUTER_API_KEY"
+is_local = false
+timeout_ms = 8000
+
+[llm.profiles.or_gemini_flash_lite]
+kind = "openai_compat"
+base_url = "https://openrouter.ai/api/v1"
+model = "google/gemini-2.5-flash-lite"
+api_key_env = "OPENROUTER_API_KEY"
+is_local = false
+timeout_ms = 8000

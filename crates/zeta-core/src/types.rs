@@ -1,0 +1,240 @@
+use serde::{Deserialize, Serialize};
+
+/// High-level classification of the active application window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppCategory {
+    Terminal,
+    CodeEditor,
+    MarkdownDoc,
+    ChatWriting,
+}
+
+impl AppCategory {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Terminal => "terminal",
+            Self::CodeEditor => "code_editor",
+            Self::MarkdownDoc => "markdown_doc",
+            Self::ChatWriting => "chat_writing",
+        }
+    }
+}
+
+/// Fine-grained standalone typing sub-mode inferred from window + line buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubMode {
+    /// Strict English pass-through (code logic, shell commands).
+    CodePassThrough,
+    /// Inside a code comment (`//`, `#`, `/*`, `--`).
+    CommentBilingual,
+    /// Inside a terminal quoted string or soft bilingual trigger.
+    BilingualSoft,
+    /// Natural bilingual writing / chat.
+    BilingualAuto,
+    /// Temporarily inside inline backticks or URL in writing mode.
+    InlineCodePassThrough,
+}
+
+impl SubMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::CodePassThrough => "code_pass_through",
+            Self::CommentBilingual => "comment_bilingual",
+            Self::BilingualSoft => "bilingual_soft",
+            Self::BilingualAuto => "bilingual_auto",
+            Self::InlineCodePassThrough => "inline_code_pass_through",
+        }
+    }
+
+    pub fn is_pass_through(&self) -> bool {
+        matches!(self, Self::CodePassThrough | Self::InlineCodePassThrough)
+    }
+
+    pub fn badge(&self) -> &'static str {
+        match self {
+            Self::CodePassThrough => "EN·CODE",
+            Self::CommentBilingual => "中/EN·注释",
+            Self::BilingualSoft => "中/EN·软",
+            Self::BilingualAuto => "中/EN",
+            Self::InlineCodePassThrough => "EN·`",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CandidateLang {
+    Chinese,
+    English,
+    Mixed,
+}
+
+impl CandidateLang {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Chinese => "chinese",
+            Self::English => "english",
+            Self::Mixed => "mixed",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s {
+            "chinese" => Self::Chinese,
+            "english" => Self::English,
+            _ => Self::Mixed,
+        }
+    }
+
+    pub fn opposite(&self) -> Self {
+        match self {
+            Self::Chinese => Self::English,
+            Self::English => Self::Chinese,
+            Self::Mixed => Self::English,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CandidateSource {
+    Memory,
+    Rime,
+    EnglishLexicon,
+    SessionHotword,
+    HybridSplit,
+    LlmRerank,
+    LlmRewrite,
+    RawFallback,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Candidate {
+    pub text: String,
+    pub raw_input: String,
+    pub lang: CandidateLang,
+    pub score: f32,
+    pub source: CandidateSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
+}
+
+/// Active window metadata collected from Fcitx5 / Hyprland IPC.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowInfo {
+    pub app_class: String,
+    pub app_title: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct KeyModifiers {
+    #[serde(default)]
+    pub shift: bool,
+    #[serde(default)]
+    pub ctrl: bool,
+    #[serde(default)]
+    pub alt: bool,
+    #[serde(default)]
+    pub super_key: bool,
+}
+
+impl KeyModifiers {
+    pub fn none() -> Self {
+        Self::default()
+    }
+
+    pub fn has_non_shift(&self) -> bool {
+        self.ctrl || self.alt || self.super_key
+    }
+}
+
+/// Standard X11 keysym constants used by Fcitx5 and CLI alike.
+pub mod keysym {
+    pub const BACKSPACE: u32 = 0xff08;
+    pub const TAB: u32 = 0xff09;
+    pub const RETURN: u32 = 0xff0d;
+    pub const ESCAPE: u32 = 0xff1b;
+    pub const SPACE: u32 = 0x0020;
+    pub const LEFT: u32 = 0xff51;
+    pub const UP: u32 = 0xff52;
+    pub const RIGHT: u32 = 0xff53;
+    pub const DOWN: u32 = 0xff54;
+    pub const HOME: u32 = 0xff50;
+    pub const END: u32 = 0xff57;
+    pub const PAGE_UP: u32 = 0xff55;
+    pub const PAGE_DOWN: u32 = 0xff56;
+    pub const DELETE: u32 = 0xffff;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyEvent {
+    pub keyval: u32,
+    #[serde(default)]
+    pub modifiers: KeyModifiers,
+}
+
+impl KeyEvent {
+    pub fn from_char(ch: char) -> Self {
+        let shift = ch.is_ascii_uppercase();
+        Self {
+            keyval: ch as u32,
+            modifiers: KeyModifiers {
+                shift,
+                ..Default::default()
+            },
+        }
+    }
+
+    pub fn special(keyval: u32, modifiers: KeyModifiers) -> Self {
+        Self { keyval, modifiers }
+    }
+
+    pub fn as_ascii_char(&self) -> Option<char> {
+        if (0x20..=0x7e).contains(&self.keyval) {
+            char::from_u32(self.keyval)
+        } else {
+            None
+        }
+    }
+}
+
+/// Optional LLM request metadata emitted synchronously when L1 detects ambiguity.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LlmTrigger {
+    pub revision: u64,
+    pub prefix_context: String,
+    pub raw_input: String,
+    pub app_class: String,
+    pub app_category: AppCategory,
+    pub sub_mode: SubMode,
+    pub candidates: Vec<Candidate>,
+}
+
+/// Action returned by `ZetaEngine::process_key`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum EngineAction {
+    /// Forward keystroke directly to the target application (<1ms path).
+    PassThrough { mode_badge: String },
+    /// Update IME preedit and candidate popup.
+    UpdatePreedit {
+        revision: u64,
+        preedit: String,
+        cursor: usize,
+        candidates: Vec<Candidate>,
+        selected_index: usize,
+        mode_badge: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        llm_trigger: Option<LlmTrigger>,
+    },
+    /// Commit text (optionally deleting characters before cursor for Undo & Flip).
+    Commit {
+        text: String,
+        delete_before_chars: usize,
+        mode_badge: String,
+        #[serde(default)]
+        is_undo_flip: bool,
+    },
+}

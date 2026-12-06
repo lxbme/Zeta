@@ -1,0 +1,183 @@
+# Zeta Tier 2: High-Frequency English Phrases
+# Format: <spaced phrase>\t<optional compact unspaced form>
+# Used for TWO capabilities:
+#   1. Spaced Bigram context prior: typing "check" then "in" locks "in" as English.
+#   2. Unspaced mixed expansion: typing "zhegecodereviewzenmeyang" -> "这个 code review 怎么样".
+
+# --- Engineering & Git Phrases ---
+pull request	pullrequest
+merge request	mergerequest
+code review	codereview
+merge conflict	mergeconflict
+cherry pick	cherrypick
+force push	forcepush
+fast forward	fastforward
+unit test	unittest
+integration test	integrationtest
+end to end	endtoend
+smoke test	smoketest
+load test	loadtest
+stress test	stresstest
+dry run	dryrun
+hot fix	hotfix
+bug fix	bugfix
+hot reload	hotreload
+live reload	livereload
+cold start	coldstart
+warm up	warmup
+rate limit	ratelimit
+load balance	loadbalance
+load balancer	loadbalancer
+health check	healthcheck
+fail over	failover
+fail open	failopen
+fail closed	failclosed
+roll back	rollback
+roll out	rollout
+canary release	canaryrelease
+feature flag	featureflag
+dark launch	darklaunch
+tech debt	techdebt
+root cause	rootcause
+post mortem	postmortem
+stack trace	stacktrace
+memory leak	memoryleak
+race condition	racecondition
+dead lock	deadlock
+null pointer	nullpointer
+edge case	edgecase
+corner case	cornercase
+happy path	happypath
+fast path	fastpath
+slow path	slowpath
+breaking change	breakingchange
+side effect	sideeffect
+best practice	bestpractice
+design doc	designdoc
+data flow	dataflow
+event loop	eventloop
+thread pool	threadpool
+worker pool	workerpool
+connection pool	connectionpool
+reverse proxy	reverseproxy
+port forward	portforward
+open source	opensource
+closed source	closedsource
+cross platform	crossplatform
+plug in	plugin
+add on	addon
+command line	commandline
+source code	sourcecode
+machine code	machinecode
+byte code	bytecode
+real time	realtime
+full stack	fullstack
+front end	frontend
+back end	backend
+low level	lowlevel
+high level	highlevel
+read only	readonly
+write back	writeback
+write through	writethrough
+copy on write	copyonwrite
+zero copy	zerocopy
+lock free	lockfree
+wait free	waitfree
+type safe	typesafe
+memory safe	memorysafe
+thread safe	threadsafe
+dark mode	darkmode
+light mode	lightmode
+
+# --- AI & LLM Phrases ---
+kv cache	kvcache
+system prompt	systemprompt
+few shot	fewshot
+zero shot	zeroshot
+fine tune	finetune
+fine tuning	finetuning
+context window	contextwindow
+function call	functioncall
+tool call	toolcall
+chain of thought	chainofthought
+machine learning	machinelearning
+deep learning	deeplearning
+large language model	largelanguagemodel
+small language model	smalllanguagemodel
+vector db	vectordb
+open weights	openweights
+token limit	tokenlimit
+batch size	batchsize
+learning rate	learningrate
+
+# --- Everyday / Office / Chat Phrases ---
+check in	checkin
+check out	checkout
+check up	checkup
+sign in	signin
+sign up	signup
+sign out	signout
+log in	login
+log out	logout
+set up	setup
+clean up	cleanup
+back up	backup
+follow up	followup
+pick up	pickup
+look up	lookup
+wrap up	wrapup
+sync up	syncup
+catch up	catchup
+scale up	scaleup
+scale out	scaleout
+scale down	scaledown
+spin up	spinup
+tear down	teardown
+shut down	shutdown
+stand by	standby
+hand off	handoff
+kick off	kickoff
+trade off	tradeoff
+work around	workaround
+break down	breakdown
+deep dive	deepdive
+high level	highlevel
+on call	oncall
+on site	onsite
+off site	offsite
+in house	inhouse
+in place	inplace
+in memory	inmemory
+on disk	ondisk
+out of box	outofbox
+step by step	stepbystep
+day to day	daytoday
+face to face	facetoface
+one on one	oneonone
+by the way	bytheway
+as soon as possible	assoonaspossible
+good to go	goodtogo
+looks good	looksgood
+make sense	makesense
+no problem	noproblem
+thank you	thankyou
+you are welcome	youarewelcome
+at least	atleast
+in case	incase
+so far	sofar
+right now	rightnow
+for now	fornow
+next step	nextstep
+action item	actionitem
+due date	duedate
+time zone	timezone
+head count	headcount
+use case	usecase
+user story	userstory
+landing page	landingpage
+home page	homepage
+qr code	qrcode
+wi fi	wifi
+air drop	airdrop
+app store	appstore
+play store	playstore

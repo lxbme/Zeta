@@ -1,0 +1,430 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+
+use crate::types::{KeyEvent, KeyModifiers, keysym};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ZetaConfig {
+    pub general: GeneralConfig,
+    pub shortcuts: ShortcutConfig,
+    pub context: ContextConfig,
+    pub lexicon: LexiconConfig,
+    pub llm: LlmConfig,
+}
+
+impl Default for ZetaConfig {
+    fn default() -> Self {
+        Self {
+            general: GeneralConfig::default(),
+            shortcuts: ShortcutConfig::default(),
+            context: ContextConfig::default(),
+            lexicon: LexiconConfig::default(),
+            llm: LlmConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LexiconConfig {
+    /// Insert automatic space between CJK and Latin tokens during unspaced mixed splitting
+    /// (e.g. `查看 log 日志` when true, `查看log日志` when false).
+    pub auto_space_cjk_latin: bool,
+    /// Preserve exact user-typed letter casing for English tokens (e.g. `shangchuandaoGithub` -> `上传到 Github`).
+    pub preserve_case: bool,
+    /// Optional user custom word/phrase file (defaults to ~/.config/zeta/user_words.txt).
+    pub user_words_path: Option<PathBuf>,
+    /// Additional plain word-list files (one word per line) to merge into Tier 2/3.
+    pub extra_word_files: Vec<PathBuf>,
+    /// Additional phrase TSV files (`<spaced phrase>\t<optional compact>`) to load.
+    pub extra_phrase_files: Vec<PathBuf>,
+}
+
+impl Default for LexiconConfig {
+    fn default() -> Self {
+        Self {
+            auto_space_cjk_latin: true,
+            preserve_case: true,
+            user_words_path: None,
+            extra_word_files: Vec::new(),
+            extra_phrase_files: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GeneralConfig {
+    pub socket_path: Option<PathBuf>,
+    pub memory_db_path: Option<PathBuf>,
+    pub rime_schema: String,
+    pub rime_shared_data_dir: PathBuf,
+    pub rime_user_data_dir: Option<PathBuf>,
+}
+
+impl Default for GeneralConfig {
+    fn default() -> Self {
+        Self {
+            socket_path: None,
+            memory_db_path: None,
+            rime_schema: "pinyin_simp".to_string(),
+            rime_shared_data_dir: PathBuf::from("/usr/share/rime-data"),
+            rime_user_data_dir: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ShortcutConfig {
+    pub undo_flip: String,
+    pub toggle_candidate_lang: String,
+    pub commit_raw_english: String,
+    pub undo_window_ms: u64,
+}
+
+impl Default for ShortcutConfig {
+    fn default() -> Self {
+        Self {
+            undo_flip: "Alt+Backspace".to_string(),
+            toggle_candidate_lang: "Tab".to_string(),
+            commit_raw_english: "Return".to_string(),
+            undo_window_ms: 10_000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyCombo {
+    pub keyval: u32,
+    pub modifiers: KeyModifiers,
+}
+
+impl KeyCombo {
+    /// Parses strings like `"Alt+Backspace"`, `"Ctrl+Shift+U"`, `"Tab"`, `"Return"`.
+    pub fn parse(spec: &str) -> Result<Self> {
+        let mut modifiers = KeyModifiers::default();
+        let mut key_token: Option<&str> = None;
+
+        for part in spec.split('+').map(str::trim).filter(|p| !p.is_empty()) {
+            match part.to_ascii_lowercase().as_str() {
+                "alt" | "mod1" => modifiers.alt = true,
+                "ctrl" | "control" => modifiers.ctrl = true,
+                "shift" => modifiers.shift = true,
+                "super" | "meta" | "win" => modifiers.super_key = true,
+                _ => key_token = Some(part),
+            }
+        }
+
+        let token = key_token.ok_or_else(|| anyhow::anyhow!("missing key in shortcut: {spec}"))?;
+        let keyval = match token.to_ascii_lowercase().as_str() {
+            "backspace" => keysym::BACKSPACE,
+            "tab" => keysym::TAB,
+            "return" | "enter" => keysym::RETURN,
+            "escape" | "esc" => keysym::ESCAPE,
+            "space" => keysym::SPACE,
+            "delete" | "del" => keysym::DELETE,
+            s if s.len() == 1 => s.chars().next().unwrap() as u32,
+            other => anyhow::bail!("unsupported key name in shortcut: {other}"),
+        };
+
+        Ok(Self { keyval, modifiers })
+    }
+
+    pub fn matches(&self, ev: &KeyEvent) -> bool {
+        let ev_key = if (b'A' as u32..=b'Z' as u32).contains(&ev.keyval) {
+            ev.keyval + 32
+        } else {
+            ev.keyval
+        };
+        let self_key = if (b'A' as u32..=b'Z' as u32).contains(&self.keyval) {
+            self.keyval + 32
+        } else {
+            self.keyval
+        };
+        ev_key == self_key
+            && ev.modifiers.alt == self.modifiers.alt
+            && ev.modifiers.ctrl == self.modifiers.ctrl
+            && ev.modifiers.shift == self.modifiers.shift
+            && ev.modifiers.super_key == self.modifiers.super_key
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ContextConfig {
+    pub terminal_apps: Vec<String>,
+    pub editor_apps: Vec<String>,
+    pub markdown_apps: Vec<String>,
+}
+
+impl Default for ContextConfig {
+    fn default() -> Self {
+        Self {
+            terminal_apps: vec![
+                "kitty",
+                "alacritty",
+                "foot",
+                "ghostty",
+                "wezterm",
+                "konsole",
+                "gnome-terminal",
+                "xterm",
+                "tmux",
+                "st",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+            editor_apps: vec![
+                "code",
+                "cursor",
+                "zed",
+                "nvim",
+                "neovim",
+                "vim",
+                "helix",
+                "sublime",
+                "jetbrains",
+                "idea",
+                "clion",
+                "rustrover",
+                "pycharm",
+                "goland",
+                "emacs",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+            markdown_apps: vec!["obsidian", "typora", "logseq", "notion"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LlmStrategy {
+    Rerank,
+    Rewrite,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LlmProviderKind {
+    #[serde(rename = "local_llamacpp", alias = "local_llama_cpp")]
+    LocalLlamaCpp,
+    #[serde(rename = "ollama")]
+    Ollama,
+    #[serde(rename = "openai_compat", alias = "open_ai_compat")]
+    OpenAiCompat,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PrivacyConfig {
+    pub cloud_deny_apps: Vec<String>,
+    pub allow_lan_for_denied_apps: bool,
+    pub block_secret_patterns: bool,
+}
+
+impl Default for PrivacyConfig {
+    fn default() -> Self {
+        Self {
+            cloud_deny_apps: vec![
+                "keepassxc",
+                "1password",
+                "bitwarden",
+                "kitty",
+                "alacritty",
+                "foot",
+                "ghostty",
+                "wezterm",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+            allow_lan_for_denied_apps: false,
+            block_secret_patterns: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LlmProfile {
+    pub kind: LlmProviderKind,
+    pub base_url: String,
+    pub model: String,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub api_key_env: Option<String>,
+    #[serde(default)]
+    pub is_local: bool,
+    #[serde(default = "default_profile_timeout_ms")]
+    pub timeout_ms: u64,
+}
+
+fn default_profile_timeout_ms() -> u64 {
+    600
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LlmConfig {
+    pub active_profile: String,
+    pub strategy: LlmStrategy,
+    pub debounce_ms: u64,
+    pub timeout_ms: u64,
+    pub max_context_chars: usize,
+    pub privacy: PrivacyConfig,
+    pub profiles: HashMap<String, LlmProfile>,
+}
+
+impl Default for LlmConfig {
+    fn default() -> Self {
+        let mut profiles = HashMap::new();
+        profiles.insert(
+            "local_llamacpp".to_string(),
+            LlmProfile {
+                kind: LlmProviderKind::LocalLlamaCpp,
+                base_url: "http://127.0.0.1:8080/v1".to_string(),
+                model: "qwen2.5-0.5b-instruct".to_string(),
+                api_key: None,
+                api_key_env: None,
+                is_local: true,
+                timeout_ms: 250,
+            },
+        );
+        profiles.insert(
+            "remote_ollama".to_string(),
+            LlmProfile {
+                kind: LlmProviderKind::Ollama,
+                base_url: "http://192.168.1.100:11434".to_string(),
+                model: "qwen2.5:1.5b".to_string(),
+                api_key: None,
+                api_key_env: None,
+                is_local: false,
+                timeout_ms: 800,
+            },
+        );
+        profiles.insert(
+            "openrouter".to_string(),
+            LlmProfile {
+                kind: LlmProviderKind::OpenAiCompat,
+                base_url: "https://openrouter.ai/api/v1".to_string(),
+                model: "qwen/qwen-2.5-7b-instruct".to_string(),
+                api_key: None,
+                api_key_env: Some("OPENROUTER_API_KEY".to_string()),
+                is_local: false,
+                timeout_ms: 2500,
+            },
+        );
+        Self {
+            active_profile: "disabled".to_string(),
+            strategy: LlmStrategy::Rerank,
+            debounce_ms: 90,
+            timeout_ms: 600,
+            max_context_chars: 160,
+            privacy: PrivacyConfig::default(),
+            profiles,
+        }
+    }
+}
+
+impl ZetaConfig {
+    pub fn load_or_default(path: Option<&Path>) -> Result<Self> {
+        let candidate = match path {
+            Some(p) => Some(p.to_path_buf()),
+            None => dirs::config_dir().map(|d| d.join("zeta/config.toml")),
+        };
+        if let Some(p) = candidate {
+            if p.exists() {
+                let raw = std::fs::read_to_string(&p)
+                    .with_context(|| format!("reading config {}", p.display()))?;
+                let cfg: Self = toml::from_str(&raw)
+                    .with_context(|| format!("parsing config {}", p.display()))?;
+                return Ok(cfg);
+            }
+        }
+        Ok(Self::default())
+    }
+
+    pub fn resolved_socket_path(&self) -> PathBuf {
+        if let Some(ref p) = self.general.socket_path {
+            return p.clone();
+        }
+        if let Ok(runtime) = std::env::var("XDG_RUNTIME_DIR") {
+            return PathBuf::from(runtime).join("zeta.sock");
+        }
+        PathBuf::from("/tmp/zeta.sock")
+    }
+
+    pub fn resolved_memory_db_path(&self) -> PathBuf {
+        if let Some(ref p) = self.general.memory_db_path {
+            return p.clone();
+        }
+        if let Some(data_dir) = dirs::data_local_dir() {
+            return data_dir.join("zeta/memory.db");
+        }
+        PathBuf::from("/tmp/zeta-memory.db")
+    }
+
+    pub fn resolved_user_words_path(&self) -> PathBuf {
+        if let Some(ref p) = self.lexicon.user_words_path {
+            return p.clone();
+        }
+        if let Some(cfg_dir) = dirs::config_dir() {
+            return cfg_dir.join("zeta/user_words.txt");
+        }
+        PathBuf::from("/tmp/zeta-user-words.txt")
+    }
+
+    pub fn resolved_rime_user_dir(&self) -> PathBuf {
+        if let Some(ref p) = self.general.rime_user_data_dir {
+            return p.clone();
+        }
+        if let Some(data_dir) = dirs::data_local_dir() {
+            return data_dir.join("zeta/rime-user");
+        }
+        PathBuf::from("/tmp/zeta-rime-user")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_default_undo_shortcut() {
+        let combo = KeyCombo::parse("Alt+Backspace").unwrap();
+        let ev = KeyEvent::special(
+            keysym::BACKSPACE,
+            KeyModifiers {
+                alt: true,
+                ..Default::default()
+            },
+        );
+        assert!(combo.matches(&ev));
+        assert!(!combo.matches(&KeyEvent::special(keysym::BACKSPACE, KeyModifiers::none())));
+    }
+
+    #[test]
+    fn parse_custom_shortcut() {
+        let combo = KeyCombo::parse("Ctrl+Shift+U").unwrap();
+        let ev = KeyEvent::special(
+            'u' as u32,
+            KeyModifiers {
+                ctrl: true,
+                shift: true,
+                ..Default::default()
+            },
+        );
+        assert!(combo.matches(&ev));
+    }
+}

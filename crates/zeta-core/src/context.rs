@@ -1,0 +1,718 @@
+use std::collections::{HashMap, VecDeque};
+
+use crate::config::ContextConfig;
+use crate::lexicon::EnglishLexicon;
+use crate::types::{AppCategory, SubMode, WindowInfo};
+
+const MAX_LINE_CHARS: usize = 512;
+const MAX_RECENT_LINES: usize = 6;
+const MAX_SESSION_HOTWORDS: usize = 256;
+
+#[derive(Debug, Clone)]
+struct HotwordEntry {
+    canonical: String,
+    last_tick: u64,
+    hits: u32,
+}
+
+/// Extracts and remembers identifiers / literals / recent English words from the active session.
+/// Example: typing `print("aaa")` populates `print` and `aaa` so `// dayin aaa` recognizes `aaa`.
+#[derive(Debug, Default, Clone)]
+pub struct SessionLexicon {
+    entries: HashMap<String, HotwordEntry>,
+    tick: u64,
+}
+
+impl SessionLexicon {
+    pub fn observe_text(&mut self, text: &str) {
+        let mut token = String::new();
+        for ch in text.chars() {
+            if ch.is_ascii_alphanumeric() || ch == '_' {
+                token.push(ch);
+            } else {
+                self.record_token(&token);
+                token.clear();
+            }
+        }
+        self.record_token(&token);
+    }
+
+    fn record_token(&mut self, token: &str) {
+        if token.len() < 2 || token.len() > 32 {
+            return;
+        }
+        if !token.bytes().any(|b| b.is_ascii_alphabetic()) {
+            return;
+        }
+        self.tick = self.tick.saturating_add(1);
+        let key = token.to_ascii_lowercase();
+        let entry = self.entries.entry(key).or_insert_with(|| HotwordEntry {
+            canonical: token.to_string(),
+            last_tick: self.tick,
+            hits: 0,
+        });
+        entry.canonical = token.to_string();
+        entry.last_tick = self.tick;
+        entry.hits = entry.hits.saturating_add(1);
+
+        if self.entries.len() > MAX_SESSION_HOTWORDS {
+            if let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, v)| v.last_tick)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&oldest_key);
+            }
+        }
+    }
+
+    /// Returns `(canonical_casing, boost_score)` if `word` was seen recently in this session.
+    pub fn lookup(&self, word: &str) -> Option<(&str, f32)> {
+        let key = word.to_ascii_lowercase();
+        let entry = self.entries.get(&key)?;
+        let age = self.tick.saturating_sub(entry.last_tick);
+        let recency = if age <= 12 {
+            0.98
+        } else if age <= 40 {
+            0.92
+        } else {
+            0.84
+        };
+        Some((entry.canonical.as_str(), recency))
+    }
+
+    pub fn hotwords_iter(&self) -> impl Iterator<Item = (&str, &str, f32)> {
+        self.entries.iter().map(|(k, v)| {
+            let age = self.tick.saturating_sub(v.last_tick);
+            let score = if age <= 12 {
+                0.98
+            } else if age <= 40 {
+                0.92
+            } else {
+                0.84
+            };
+            (k.as_str(), v.canonical.as_str(), score)
+        })
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.tick = 0;
+    }
+}
+
+/// Tracks keystrokes Zeta observed on the current line plus recent lines for L2 prefix context.
+#[derive(Debug, Default, Clone)]
+pub struct LineContextBuffer {
+    current_line: String,
+    recent_lines: VecDeque<String>,
+    in_block_comment: bool,
+}
+
+impl LineContextBuffer {
+    pub fn push_char(&mut self, ch: char) {
+        if ch == '\n' || ch == '\r' {
+            self.newline();
+            return;
+        }
+        self.current_line.push(ch);
+        self.trim_line();
+        self.update_block_comment_state();
+    }
+
+    pub fn push_str(&mut self, s: &str) {
+        for ch in s.chars() {
+            self.push_char(ch);
+        }
+    }
+
+    pub fn backspace(&mut self, count: usize) {
+        for _ in 0..count {
+            self.current_line.pop();
+        }
+        self.update_block_comment_state();
+    }
+
+    pub fn newline(&mut self) {
+        if !self.current_line.is_empty() {
+            self.recent_lines.push_back(std::mem::take(&mut self.current_line));
+            while self.recent_lines.len() > MAX_RECENT_LINES {
+                self.recent_lines.pop_front();
+            }
+        }
+    }
+
+    pub fn reset_line(&mut self) {
+        self.current_line.clear();
+    }
+
+    pub fn reset_all(&mut self) {
+        self.current_line.clear();
+        self.recent_lines.clear();
+        self.in_block_comment = false;
+    }
+
+    /// Reconciles with Wayland/IME surrounding text when available and non-empty.
+    pub fn reconcile_surrounding(&mut self, surrounding_before: Option<&str>) {
+        let Some(before) = surrounding_before else {
+            return;
+        };
+        if before.is_empty() {
+            return;
+        }
+        let last_line = before.rsplit('\n').next().unwrap_or(before);
+        self.current_line = last_line.chars().rev().take(MAX_LINE_CHARS).collect::<Vec<_>>().into_iter().rev().collect();
+        self.update_block_comment_state();
+    }
+
+    pub fn current_line(&self) -> &str {
+        &self.current_line
+    }
+
+    pub fn in_block_comment(&self) -> bool {
+        self.in_block_comment
+    }
+
+    /// Builds a bounded prefix string (up to `max_chars`) for L2 LLM context.
+    pub fn prefix_context(&self, max_chars: usize) -> String {
+        let mut combined = String::new();
+        for line in &self.recent_lines {
+            combined.push_str(line);
+            combined.push('\n');
+        }
+        combined.push_str(&self.current_line);
+
+        let chars: Vec<char> = combined.chars().collect();
+        if chars.len() <= max_chars {
+            combined
+        } else {
+            chars[chars.len() - max_chars..].iter().collect()
+        }
+    }
+
+    fn trim_line(&mut self) {
+        let count = self.current_line.chars().count();
+        if count > MAX_LINE_CHARS {
+            let skip = count - MAX_LINE_CHARS;
+            self.current_line = self.current_line.chars().skip(skip).collect();
+        }
+    }
+
+    fn update_block_comment_state(&mut self) {
+        // Track /* ... */ balance within current line
+        let line = &self.current_line;
+        if let Some(open_pos) = line.rfind("/*") {
+            let close_pos = line.rfind("*/");
+            if close_pos.is_none_or(|c| c < open_pos) {
+                self.in_block_comment = true;
+                return;
+            }
+        }
+        if line.contains("*/") {
+            self.in_block_comment = false;
+        }
+    }
+}
+
+/// Standalone L0 context tracker combining window metadata, line buffer, and dynamic hotwords.
+#[derive(Debug, Clone)]
+pub struct ContextTracker {
+    pub window: WindowInfo,
+    pub app_category: AppCategory,
+    pub sub_mode: SubMode,
+    pub line_buf: LineContextBuffer,
+    pub session_lexicon: SessionLexicon,
+    /// Optional manual override within current line (e.g., user toggled soft bilingual in terminal).
+    manual_bilingual_override: bool,
+}
+
+impl Default for ContextTracker {
+    fn default() -> Self {
+        Self {
+            window: WindowInfo::default(),
+            app_category: AppCategory::ChatWriting,
+            sub_mode: SubMode::BilingualAuto,
+            line_buf: LineContextBuffer::default(),
+            session_lexicon: SessionLexicon::default(),
+            manual_bilingual_override: false,
+        }
+    }
+}
+
+impl ContextTracker {
+    pub fn set_window(&mut self, window: WindowInfo, cfg: &ContextConfig) {
+        let changed = self.window.app_class != window.app_class
+            || self.window.app_title != window.app_title;
+        self.window = window;
+        self.app_category = classify_window(&self.window, cfg);
+        if changed {
+            self.line_buf.reset_line();
+            self.manual_bilingual_override = false;
+        }
+        self.refresh_sub_mode();
+    }
+
+    pub fn reconcile_surrounding(&mut self, surrounding_before: Option<&str>) {
+        if let Some(before) = surrounding_before {
+            if !before.is_empty() {
+                self.line_buf.reconcile_surrounding(Some(before));
+                self.session_lexicon.observe_text(before);
+                self.refresh_sub_mode();
+            }
+        }
+    }
+
+    pub fn observe_committed(&mut self, text: &str) {
+        self.line_buf.push_str(text);
+        self.session_lexicon.observe_text(text);
+        if text.contains('\n') {
+            self.manual_bilingual_override = false;
+        }
+        self.refresh_sub_mode();
+    }
+
+    pub fn observe_passthrough_char(&mut self, ch: char) {
+        self.line_buf.push_char(ch);
+        if !ch.is_ascii_alphanumeric() && ch != '_' {
+            self.session_lexicon.observe_text(self.line_buf.current_line());
+        }
+        if ch == '\n' || ch == '\r' {
+            self.manual_bilingual_override = false;
+        }
+        self.refresh_sub_mode();
+    }
+
+    pub fn observe_backspace(&mut self, count: usize) {
+        self.line_buf.backspace(count);
+        self.refresh_sub_mode();
+    }
+
+    pub fn observe_cursor_jump(&mut self) {
+        self.line_buf.reset_line();
+        self.manual_bilingual_override = false;
+        self.refresh_sub_mode();
+    }
+
+    pub fn toggle_manual_bilingual(&mut self) {
+        self.manual_bilingual_override = !self.manual_bilingual_override;
+        self.refresh_sub_mode();
+    }
+
+    pub fn refresh_sub_mode(&mut self) {
+        if self.manual_bilingual_override {
+            self.sub_mode = SubMode::BilingualSoft;
+            return;
+        }
+        self.sub_mode = infer_sub_mode(
+            self.app_category,
+            self.line_buf.current_line(),
+            self.line_buf.in_block_comment(),
+        );
+    }
+
+    /// Returns the immediately preceding ASCII word before trailing whitespace on the current line
+    /// (e.g. `"帮我 check "` -> `Some("check")`) for English phrase Bigram boosting.
+    pub fn prev_ascii_word(&self) -> Option<&str> {
+        let line = self.line_buf.current_line();
+        let trimmed = line.trim_end_matches(|c: char| c == ' ' || c == '\t');
+        if trimmed.len() == line.len() {
+            // Require at least one space between previous word and current preedit
+            return None;
+        }
+        let word = trimmed
+            .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .next()?;
+        if word.len() >= 2 && word.bytes().all(|b| b.is_ascii_alphabetic()) {
+            Some(word)
+        } else {
+            None
+        }
+    }
+
+    /// Returns true if the current preedit + incoming char strongly indicates code/URL/CLI token
+    /// that should bypass Chinese composition.
+    pub fn should_force_english_token(
+        &self,
+        preedit: &str,
+        lexicon: &EnglishLexicon,
+    ) -> bool {
+        if preedit.is_empty() {
+            return false;
+        }
+        if preedit.starts_with("http://") || preedit.starts_with("https://") {
+            return true;
+        }
+        if preedit
+            .bytes()
+            .any(|b| matches!(b, b'_' | b'/' | b'\\' | b':' | b'.' | b'-'))
+        {
+            return true;
+        }
+        // camelCase / PascalCase with internal uppercase, UNLESS it is Chinese pinyin + Capitalized English
+        // (e.g. `shangchuandaoGithub`, `dakaiVSCode`, `woxielegePythonjiaoben`).
+        let has_upper_after_first = preedit.bytes().skip(1).any(|b| b.is_ascii_uppercase());
+        if has_upper_after_first && !lexicon.has_pinyin_case_boundary(preedit) {
+            return true;
+        }
+        if self.app_category == AppCategory::Terminal && lexicon.is_cli_command(preedit) {
+            return true;
+        }
+        false
+    }
+
+    /// Context-aware punctuation adaptation (full-width Chinese vs half-width ASCII).
+    pub fn adapt_punctuation(&self, ch: char, last_commit_was_chinese: bool) -> char {
+        if self.sub_mode.is_pass_through() {
+            return ch;
+        }
+
+        let line = self.line_buf.current_line();
+        let prev = line.chars().last();
+
+        // Keep ASCII punctuation immediately after digits, URL schemes, or code tokens
+        if let Some(p) = prev {
+            if p.is_ascii_digit() && matches!(ch, '.' | ':' | ',') {
+                return ch;
+            }
+            if matches!(p, '/' | ':' | '.' | '_' | '-' | '\\') {
+                return ch;
+            }
+            if p.is_ascii_alphabetic() && !last_commit_was_chinese && matches!(ch, '.' | ':' | '/' | '(' | ')') {
+                return ch;
+            }
+        }
+
+        // Only map to full-width when recent context is Chinese or we're in bilingual auto/comment
+        let line_has_cjk = line.chars().any(is_cjk);
+        if !last_commit_was_chinese && !line_has_cjk {
+            return ch;
+        }
+
+        match ch {
+            ',' => '，',
+            '.' => '。',
+            '?' => '？',
+            '!' => '！',
+            ':' => '：',
+            ';' => '；',
+            '(' => '（',
+            ')' => '）',
+            _ => ch,
+        }
+    }
+}
+
+pub fn is_cjk(ch: char) -> bool {
+    matches!(ch as u32, 0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0x3000..=0x303F | 0xFF00..=0xFFEF)
+}
+
+/// Classifies `AppCategory` purely from window class and title (standalone, no editor plugin).
+pub fn classify_window(win: &WindowInfo, cfg: &ContextConfig) -> AppCategory {
+    let class_l = win.app_class.to_ascii_lowercase();
+    let title_l = win.app_title.to_ascii_lowercase();
+
+    let title_is_markdown = has_any_ext(&title_l, &[".md", ".mdx", ".txt", ".rst", ".org"]);
+    let title_is_code = has_any_ext(
+        &title_l,
+        &[
+            ".rs", ".py", ".ts", ".tsx", ".js", ".jsx", ".go", ".c", ".cc", ".cpp", ".h", ".hpp",
+            ".java", ".kt", ".swift", ".zig", ".sh", ".zsh", ".bash", ".toml", ".yaml", ".yml",
+            ".json", ".sql", ".lua", ".css", ".html", ".nix", ".cmake",
+        ],
+    );
+    let title_is_tui_editor = title_l.contains("nvim")
+        || title_l.contains("neovim")
+        || title_l.contains("vim ")
+        || title_l.starts_with("vim")
+        || title_l.contains("helix")
+        || title_l.contains("hx ");
+
+    if cfg.markdown_apps.iter().any(|m| class_l.contains(m)) {
+        return AppCategory::MarkdownDoc;
+    }
+
+    if cfg.terminal_apps.iter().any(|t| class_l.contains(t)) {
+        if title_is_markdown {
+            return AppCategory::MarkdownDoc;
+        }
+        if title_is_tui_editor || title_is_code {
+            return AppCategory::CodeEditor;
+        }
+        return AppCategory::Terminal;
+    }
+
+    if cfg.editor_apps.iter().any(|e| class_l.contains(e)) {
+        if title_is_markdown {
+            return AppCategory::MarkdownDoc;
+        }
+        return AppCategory::CodeEditor;
+    }
+
+    if title_is_markdown {
+        return AppCategory::MarkdownDoc;
+    }
+
+    AppCategory::ChatWriting
+}
+
+fn has_any_ext(title_lower: &str, exts: &[&str]) -> bool {
+    for ext in exts {
+        if let Some(idx) = title_lower.find(ext) {
+            let end = idx + ext.len();
+            let boundary_ok = title_lower[end..]
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_ascii_alphanumeric());
+            if boundary_ok {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Standalone lexical sub-mode inference over the current line before cursor.
+pub fn infer_sub_mode(app: AppCategory, line: &str, in_block_comment: bool) -> SubMode {
+    match app {
+        AppCategory::CodeEditor => {
+            if in_block_comment || line_has_open_comment(line) {
+                SubMode::CommentBilingual
+            } else {
+                SubMode::CodePassThrough
+            }
+        }
+        AppCategory::Terminal => {
+            if terminal_line_in_message_quote(line) {
+                SubMode::BilingualSoft
+            } else {
+                SubMode::CodePassThrough
+            }
+        }
+        AppCategory::MarkdownDoc | AppCategory::ChatWriting => {
+            if writing_line_in_inline_code_or_url(line) {
+                SubMode::InlineCodePassThrough
+            } else {
+                SubMode::BilingualAuto
+            }
+        }
+    }
+}
+
+/// Checks whether the cursor at the end of `line` sits inside a line comment (`//`, `# `, `-- `)
+/// or an unclosed `/*` block comment, respecting string quotes like `print("http://a")`.
+fn line_has_open_comment(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut in_backtick = false;
+    let mut in_block = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_block {
+            if b == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                in_block = false;
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if in_single || in_double || in_backtick {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if in_single && b == b'\'' {
+                in_single = false;
+            } else if in_double && b == b'"' {
+                in_double = false;
+            } else if in_backtick && b == b'`' {
+                in_backtick = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        match b {
+            b'\'' => in_single = true,
+            b'"' => in_double = true,
+            b'`' => in_backtick = true,
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'/' => {
+                // `//` comment outside string quotes
+                return true;
+            }
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
+                in_block = true;
+                i += 2;
+                continue;
+            }
+            b'-' if i + 2 < bytes.len() && bytes[i + 1] == b'-' && bytes[i + 2] == b' ' => {
+                // SQL / Lua / Haskell `-- ` comment
+                return true;
+            }
+            b'#' => {
+                // Distinguish Python/Shell/YAML `# ` comment from `#include` / `#[derive]` / `#define`
+                let prev_ok = i == 0 || bytes[i - 1].is_ascii_whitespace();
+                let next_is_comment = i + 1 == bytes.len()
+                    || bytes[i + 1].is_ascii_whitespace()
+                    || bytes[i + 1] == b'#';
+                if prev_ok && next_is_comment {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    in_block
+}
+
+/// Detects terminal message contexts like `git commit -m "xiufu...` or `echo "nihao`.
+fn terminal_line_in_message_quote(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    let looks_like_message_cmd = trimmed.contains("commit -m")
+        || trimmed.contains("commit -am")
+        || trimmed.contains("--message")
+        || trimmed.starts_with("echo ")
+        || trimmed.starts_with("printf ");
+    if !looks_like_message_cmd {
+        return false;
+    }
+    // Check if there is an unclosed double or single quote
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for ch in line.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && in_double {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+        } else if ch == '\'' && !in_double {
+            in_single = !in_single;
+        }
+    }
+    in_double || in_single
+}
+
+/// Detects unclosed inline backtick `` `code `` or active URL without trailing space.
+fn writing_line_in_inline_code_or_url(line: &str) -> bool {
+    let backticks = line.bytes().filter(|&b| b == b'`').count();
+    if backticks % 2 == 1 {
+        return true;
+    }
+    if let Some(last_word) = line.split_whitespace().last() {
+        if !line.ends_with(char::is_whitespace)
+            && (last_word.starts_with("http://")
+                || last_word.starts_with("https://")
+                || last_word.starts_with("file://"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn print_aaa_comment_switches_mode_and_extracts_hotword() {
+        let cfg = ContextConfig::default();
+        let mut tracker = ContextTracker::default();
+        tracker.set_window(
+            WindowInfo {
+                app_class: "code".into(),
+                app_title: "main.py - Visual Studio Code".into(),
+            },
+            &cfg,
+        );
+        assert_eq!(tracker.app_category, AppCategory::CodeEditor);
+        assert_eq!(tracker.sub_mode, SubMode::CodePassThrough);
+
+        for ch in r#"print("aaa") "#.chars() {
+            tracker.observe_passthrough_char(ch);
+        }
+        assert_eq!(tracker.sub_mode, SubMode::CodePassThrough);
+        assert!(tracker.session_lexicon.lookup("aaa").is_some());
+        assert!(tracker.session_lexicon.lookup("print").is_some());
+
+        for ch in "// ".chars() {
+            tracker.observe_passthrough_char(ch);
+        }
+        assert_eq!(tracker.sub_mode, SubMode::CommentBilingual);
+
+        tracker.observe_passthrough_char('\n');
+        assert_eq!(tracker.sub_mode, SubMode::CodePassThrough);
+    }
+
+    #[test]
+    fn url_inside_string_is_not_comment() {
+        assert!(!line_has_open_comment(r#"const url = "https://example.com""#));
+        assert!(line_has_open_comment(r#"const url = "https://example.com" // "#));
+        assert!(!line_has_open_comment("#include <stdio.h>"));
+        assert!(!line_has_open_comment("#[derive(Debug)]"));
+        assert!(line_has_open_comment("x = 1  # "));
+    }
+
+    #[test]
+    fn terminal_commit_message_triggers_soft_bilingual() {
+        assert_eq!(
+            infer_sub_mode(AppCategory::Terminal, "git status", false),
+            SubMode::CodePassThrough
+        );
+        assert_eq!(
+            infer_sub_mode(AppCategory::Terminal, r#"git commit -m ""#, false),
+            SubMode::BilingualSoft
+        );
+        assert_eq!(
+            infer_sub_mode(AppCategory::Terminal, r#"git commit -m "done""#, false),
+            SubMode::CodePassThrough
+        );
+    }
+
+    #[test]
+    fn kitty_running_nvim_markdown_detected() {
+        let cfg = ContextConfig::default();
+        assert_eq!(
+            classify_window(
+                &WindowInfo {
+                    app_class: "kitty".into(),
+                    app_title: "nvim README.md".into(),
+                },
+                &cfg
+            ),
+            AppCategory::MarkdownDoc
+        );
+        assert_eq!(
+            classify_window(
+                &WindowInfo {
+                    app_class: "kitty".into(),
+                    app_title: "nvim main.rs".into(),
+                },
+                &cfg
+            ),
+            AppCategory::CodeEditor
+        );
+        assert_eq!(
+            classify_window(
+                &WindowInfo {
+                    app_class: "kitty".into(),
+                    app_title: "~/Projects/Zeta — zsh".into(),
+                },
+                &cfg
+            ),
+            AppCategory::Terminal
+        );
+    }
+}

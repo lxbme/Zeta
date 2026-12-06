@@ -1,0 +1,25 @@
+# Local Ollama test configuration for Zeta L2 benchmarking
+
+[general]
+rime_schema = "pinyin_simp"
+rime_shared_data_dir = "/usr/share/rime-data"
+
+[shortcuts]
+undo_flip = "Alt+Backspace"
+toggle_candidate_lang = "Tab"
+commit_raw_english = "Return"
+undo_window_ms = 10000
+
+[llm]
+active_profile = "local_qwen3_1_7b"
+strategy = "rerank"
+debounce_ms = 90
+timeout_ms = 5000
+max_context_chars = 160
+
+[llm.profiles.local_qwen3_1_7b]
+kind = "ollama"
+base_url = "http://127.0.0.1:11434"
+model = "qwen3:1.7b"
+is_local = true
+timeout_ms = 5000

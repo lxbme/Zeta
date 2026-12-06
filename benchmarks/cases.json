@@ -1,0 +1,82 @@
+[
+  {
+    "name": "Code + inline comment with dynamic hotword (spaced)",
+    "category": "coding",
+    "app_class": "code",
+    "app_title": "main.py - Visual Studio Code",
+    "keystrokes": "print(\"aaa\") // dayin  aaa ",
+    "expected": "print(\"aaa\") // 打印 aaa"
+  },
+  {
+    "name": "Code + inline comment with dynamic hotword (unspaced)",
+    "category": "coding",
+    "app_class": "code",
+    "app_title": "main.py - Visual Studio Code",
+    "keystrokes": "print(\"aaa\") // dayinaaa ",
+    "expected": "print(\"aaa\") // 打印 aaa"
+  },
+  {
+    "name": "URL inside string stays code, trailing comment switches to Chinese",
+    "category": "coding",
+    "app_class": "code",
+    "app_title": "config.ts - Visual Studio Code",
+    "keystrokes": "const url = \"https://example.com\" // peizhi  url ",
+    "expected": "const url = \"https://example.com\" // 配置 url"
+  },
+  {
+    "name": "Comment resets back to code pass-through after newline",
+    "category": "coding",
+    "app_class": "kitty",
+    "app_title": "nvim main.rs",
+    "keystrokes": "// ceshi <ENTER>let count = 42;",
+    "expected": "// 测试\nlet count = 42;"
+  },
+  {
+    "name": "Terminal shell commands pass through with zero interference",
+    "category": "terminal",
+    "app_class": "kitty",
+    "app_title": "~/Projects/Zeta — zsh",
+    "keystrokes": "git status && cargo build --release",
+    "expected": "git status && cargo build --release"
+  },
+  {
+    "name": "Terminal git commit message enters soft bilingual inside quotes",
+    "category": "terminal",
+    "app_class": "kitty",
+    "app_title": "~/Projects/Zeta — zsh",
+    "keystrokes": "git commit -m \"xiufu  bug \"",
+    "expected": "git commit -m \"修复 bug\""
+  },
+  {
+    "name": "Chat mixed Chinese and English tech words",
+    "category": "chat",
+    "app_class": "firefox",
+    "app_title": "Slack - Engineering",
+    "keystrokes": "zhege  bug  zenme  fix ",
+    "expected": "这个 bug 怎么 fix"
+  },
+  {
+    "name": "Chat unspaced mixed Chinese + python + Chinese",
+    "category": "chat",
+    "app_class": "telegram-desktop",
+    "app_title": "Telegram",
+    "keystrokes": "woxielegepythonjiaoben ",
+    "expected": "我写了个 python 脚本"
+  },
+  {
+    "name": "Post-commit Alt+Backspace Undo & Flip and local learning",
+    "category": "correction",
+    "app_class": "firefox",
+    "app_title": "Discord",
+    "keystrokes": "he <ALT+BS> he ",
+    "expected": "he he"
+  },
+  {
+    "name": "Pre-commit Return forces raw English in Chinese chat",
+    "category": "correction",
+    "app_class": "firefox",
+    "app_title": "Notion",
+    "keystrokes": "nihao<ENTER>",
+    "expected": "nihao"
+  }
+]

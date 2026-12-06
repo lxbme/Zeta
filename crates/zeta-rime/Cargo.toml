@@ -1,0 +1,14 @@
+[package]
+name = "zeta-rime"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+libc.workspace = true
+tracing.workspace = true
+zeta-core = { path = "../zeta-core" }
+
+[build-dependencies]
+cc = "1.2"
+pkg-config = "0.3"

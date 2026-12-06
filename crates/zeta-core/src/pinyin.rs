@@ -1,0 +1,101 @@
+use std::collections::HashMap;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PinyinCandidate {
+    pub text: String,
+    pub comment: Option<String>,
+    /// Rank score in (0.0, 1.0], higher is better.
+    pub score: f32,
+}
+
+/// Platform-agnostic pinyin decoding backend (implemented by `zeta-rime` via `librime`).
+pub trait PinyinEngine: Send + Sync {
+    fn query(&self, raw_pinyin: &str, limit: usize) -> Vec<PinyinCandidate>;
+    fn name(&self) -> &'static str;
+}
+
+/// Deterministic lightweight pinyin engine for unit tests & offline fallback.
+#[derive(Debug, Clone)]
+pub struct MockPinyinEngine {
+    entries: HashMap<String, Vec<String>>,
+}
+
+impl Default for MockPinyinEngine {
+    fn default() -> Self {
+        let mut entries: HashMap<String, Vec<String>> = HashMap::new();
+        let pairs: &[(&str, &[&str])] = &[
+            ("dayin", &["打印", "大印"]),
+            ("nihao", &["你好", "拟好"]),
+            ("xiufu", &["修复", "修补"]),
+            ("zhege", &["这个", "折个"]),
+            ("zenme", &["怎么"]),
+            ("wo", &["我"]),
+            ("woxielege", &["我写了个", "我写了歌"]),
+            ("jiaoben", &["脚本", "教本"]),
+            ("kaifa", &["开发", "开法"]),
+            ("shurufa", &["输入法"]),
+            ("ceshi", &["测试", "侧室"]),
+            ("wenti", &["问题", "文体"]),
+            ("baocuo", &["报错", "包错"]),
+            ("hanshu", &["函数", "寒暑"]),
+            ("bianliang", &["变量"]),
+            ("zhushi", &["注释", "注视"]),
+            ("daima", &["代码", "带吗"]),
+            ("he", &["和", "喝", "河"]),
+            ("ai", &["爱", "矮", "哀"]),
+            ("can", &["参", "残", "餐"]),
+            ("main", &["买呢", "麦呢"]),
+            ("aaa", &["啊啊啊"]),
+            ("shijian", &["时间", "事件"]),
+            ("jiejue", &["解决"]),
+            ("yige", &["一个"]),
+            ("xuyao", &["需要"]),
+            ("keyi", &["可以"]),
+            ("zhongwen", &["中文"]),
+            ("yingwen", &["英文"]),
+            ("qiehuan", &["切换"]),
+            ("zhuangtai", &["状态"]),
+            ("huancun", &["缓存"]),
+            ("yanchi", &["延迟"]),
+            ("moxing", &["模型"]),
+            ("peizhi", &["配置"]),
+            ("rizhi", &["日志"]),
+            ("tijiao", &["提交"]),
+            ("fenzhi", &["分支"]),
+            ("hebing", &["合并"]),
+            ("qingqiu", &["请求"]),
+            ("jiekou", &["接口"]),
+            ("shuju", &["数据"]),
+            ("fuwu", &["服务"]),
+            ("bendide", &["本地的"]),
+            ("yuancheng", &["远程"]),
+        ];
+        for (k, vs) in pairs {
+            entries.insert((*k).to_string(), vs.iter().map(|s| (*s).to_string()).collect());
+        }
+        Self { entries }
+    }
+}
+
+impl PinyinEngine for MockPinyinEngine {
+    fn query(&self, raw_pinyin: &str, limit: usize) -> Vec<PinyinCandidate> {
+        let key = raw_pinyin.to_ascii_lowercase();
+        let Some(items) = self.entries.get(&key) else {
+            return Vec::new();
+        };
+        items
+            .iter()
+            .take(limit)
+            .enumerate()
+            .map(|(idx, text)| PinyinCandidate {
+                text: text.clone(),
+                comment: None,
+                score: (0.95 - idx as f32 * 0.08).max(0.1),
+            })
+            .collect()
+    }
+
+    fn name(&self) -> &'static str {
+        "mock"
+    }
+}

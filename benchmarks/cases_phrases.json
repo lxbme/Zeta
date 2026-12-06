@@ -1,0 +1,146 @@
+[
+  {
+    "name": "Case-boundary brand: shangchuandaoGithub",
+    "category": "case_boundary",
+    "app_class": "firefox",
+    "app_title": "Slack - Engineering",
+    "keystrokes": "shangchuandaoGithub ",
+    "expected": "上传到 Github"
+  },
+  {
+    "name": "Case-boundary acronym+word: dakaiVSCode",
+    "category": "case_boundary",
+    "app_class": "firefox",
+    "app_title": "Slack - Engineering",
+    "keystrokes": "dakaiVSCode ",
+    "expected": "打开 VSCode"
+  },
+  {
+    "name": "Case-boundary mid-word: woxielegePythonjiaoben",
+    "category": "case_boundary",
+    "app_class": "telegram-desktop",
+    "app_title": "Telegram",
+    "keystrokes": "woxielegePythonjiaoben ",
+    "expected": "我写了个 Python 脚本"
+  },
+  {
+    "name": "Case-boundary unknown brand: peizhiHyprland",
+    "category": "case_boundary",
+    "app_class": "firefox",
+    "app_title": "Discord",
+    "keystrokes": "peizhiHyprland ",
+    "expected": "配置 Hyprland"
+  },
+  {
+    "name": "Unspaced short tech word: chakanlogrizhi",
+    "category": "mixed_tech",
+    "app_class": "firefox",
+    "app_title": "Slack - Engineering",
+    "keystrokes": "chakanlogrizhi ",
+    "expected": "查看 log 日志"
+  },
+  {
+    "name": "Unspaced 2-char non-pinyin tech: geiwotiyigepr",
+    "category": "mixed_tech",
+    "app_class": "firefox",
+    "app_title": "Slack - Engineering",
+    "keystrokes": "geiwotiyigepr ",
+    "expected": "给我提一个 pr"
+  },
+  {
+    "name": "Multi-English in one sequence: yongdockerbushuapi",
+    "category": "mixed_multi",
+    "app_class": "firefox",
+    "app_title": "Slack - Engineering",
+    "keystrokes": "yongdockerbushuapi ",
+    "expected": "用 docker 部署 api"
+  },
+  {
+    "name": "Compact phrase mid-sentence: zhegecodereviewzenmeyang",
+    "category": "phrase_compact",
+    "app_class": "firefox",
+    "app_title": "Slack - Engineering",
+    "keystrokes": "zhegecodereviewzenmeyang ",
+    "expected": "这个 code review 怎么样"
+  },
+  {
+    "name": "Compact phrase suffix: paoyixiaunittest",
+    "category": "phrase_compact",
+    "app_class": "firefox",
+    "app_title": "Slack - Engineering",
+    "keystrokes": "paoyixiaunittest ",
+    "expected": "跑一下 unit test"
+  },
+  {
+    "name": "Compact phrase with case preserved: zhegeCodeReviewzenmeyang",
+    "category": "phrase_compact",
+    "app_class": "firefox",
+    "app_title": "Slack - Engineering",
+    "keystrokes": "zhegeCodeReviewzenmeyang ",
+    "expected": "这个 Code Review 怎么样"
+  },
+  {
+    "name": "Spaced Bigram phrase: bangwo check in yixia",
+    "category": "phrase_bigram",
+    "app_class": "telegram-desktop",
+    "app_title": "Telegram",
+    "keystrokes": "bangwo  check  in  yixia ",
+    "expected": "帮我 check in 一下"
+  },
+  {
+    "name": "Spaced Bigram phrase: tiyige pull request",
+    "category": "phrase_bigram",
+    "app_class": "firefox",
+    "app_title": "Slack - Engineering",
+    "keystrokes": "tiyige  pull  request ",
+    "expected": "提一个 pull request"
+  },
+  {
+    "name": "True camelCase code identifier must NOT split: useState",
+    "category": "camelcase_guard",
+    "app_class": "firefox",
+    "app_title": "Slack - Engineering",
+    "keystrokes": "useState ",
+    "expected": "useState"
+  },
+  {
+    "name": "True camelCase code identifier must NOT split: getElementById",
+    "category": "camelcase_guard",
+    "app_class": "firefox",
+    "app_title": "Slack - Engineering",
+    "keystrokes": "getElementById ",
+    "expected": "getElementById"
+  },
+  {
+    "name": "Anti-oversplit negative: fangjian (must not split on fan/an)",
+    "category": "anti_oversplit",
+    "app_class": "obsidian",
+    "app_title": "Notes.md",
+    "keystrokes": "fangjian ",
+    "expected": "房间"
+  },
+  {
+    "name": "Anti-oversplit negative: shangban (must not split on ban)",
+    "category": "anti_oversplit",
+    "app_class": "obsidian",
+    "app_title": "Notes.md",
+    "keystrokes": "shangban ",
+    "expected": "上班"
+  },
+  {
+    "name": "Anti-oversplit negative: changsha (must not split on hang)",
+    "category": "anti_oversplit",
+    "app_class": "obsidian",
+    "app_title": "Notes.md",
+    "keystrokes": "changsha ",
+    "expected": "长沙"
+  },
+  {
+    "name": "Anti-oversplit negative: gongzuoanpai (must not split on an/ai)",
+    "category": "anti_oversplit",
+    "app_class": "obsidian",
+    "app_title": "Notes.md",
+    "keystrokes": "gongzuoanpai ",
+    "expected": "工作安排"
+  }
+]

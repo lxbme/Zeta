@@ -1,0 +1,10 @@
+# Zeta Tier 3: User Custom Lexicon (copy to ~/.config/zeta/user_words.txt)
+# Supports:
+#   - Single words (one per line), e.g.:
+#       zeta
+#       t3code
+#   - Phrases with optional compact trigger (tab-separated), e.g.:
+#       my project	myproject
+
+zeta
+t3code

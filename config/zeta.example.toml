@@ -1,0 +1,92 @@
+# Zeta MVP Configuration
+# Copy to ~/.config/zeta/config.toml
+
+[general]
+# Unix domain socket path (defaults to $XDG_RUNTIME_DIR/zeta.sock)
+# socket_path = "/run/user/1000/zeta.sock"
+# SQLite user memory path (defaults to ~/.local/share/zeta/memory.db)
+# memory_db_path = "/home/user/.local/share/zeta/memory.db"
+# Default Rime schema (installed via rime-pinyin-simp or rime-ice)
+rime_schema = "pinyin_simp"
+rime_shared_data_dir = "/usr/share/rime-data"
+
+[shortcuts]
+# Post-commit Undo & Flip shortcut (configurable)
+undo_flip = "Alt+Backspace"
+# Pre-commit language toggle
+toggle_candidate_lang = "Tab"
+# Pre-commit commit raw ASCII English
+commit_raw_english = "Return"
+# Undo window in milliseconds
+undo_window_ms = 10000
+
+[context]
+# App class overrides (lowercase substring matches)
+terminal_apps = ["kitty", "alacritty", "foot", "ghostty", "wezterm", "konsole", "gnome-terminal", "xterm", "tmux"]
+editor_apps = ["code", "cursor", "zed", "nvim", "neovim", "vim", "helix", "sublime", "jetbrains", "idea", "clion", "rustrover", "pycharm", "goland"]
+markdown_apps = ["obsidian", "typora", "logseq", "notion"]
+
+[lexicon]
+# Automatically insert space between CJK and Latin tokens during mixed splitting
+# true:  "chakanlogrizhi" -> "查看 log 日志", "shangchuandaoGithub" -> "上传到 Github"
+# false: "chakanlogrizhi" -> "查看log日志",  "shangchuandaoGithub" -> "上传到Github"
+auto_space_cjk_latin = true
+# Preserve user-typed casing (e.g. "shangchuandaoGithub" keeps "Github")
+preserve_case = true
+# Optional custom user word/phrase list (defaults to ~/.config/zeta/user_words.txt)
+# user_words_path = "/home/user/.config/zeta/user_words.txt"
+# Additional domain dictionaries (one word per line) & phrase TSV files
+extra_word_files = []
+extra_phrase_files = []
+
+[llm]
+# Active profile name from [llm.profiles.*], or "disabled" for L0+L1 only
+active_profile = "local_llamacpp"
+# Strategy: "rerank" (fast, zero-hallucination) | "rewrite" (direct mixed conversion)
+strategy = "rerank"
+# Debounce before firing async L2 request (ms)
+debounce_ms = 90
+# Request timeout (ms)
+timeout_ms = 600
+# Maximum surrounding/line prefix characters sent to L2
+max_context_chars = 160
+
+[llm.privacy]
+# Never send context from these app classes to non-local (remote/cloud) LLM backends
+cloud_deny_apps = [
+    "keepassxc",
+    "1password",
+    "bitwarden",
+    "kitty",
+    "alacritty",
+    "foot",
+    "ghostty",
+    "wezterm",
+]
+# Allow sending to LAN/private-IP Ollama even for denied apps? (default: false)
+allow_lan_for_denied_apps = false
+# Block prompts matching common secret patterns (API keys, Bearer tokens, sudo, passwords)
+block_secret_patterns = true
+
+[llm.profiles.local_llamacpp]
+kind = "local_llamacpp"
+base_url = "http://127.0.0.1:8080/v1"
+model = "qwen2.5-0.5b-instruct"
+is_local = true
+timeout_ms = 250
+
+[llm.profiles.remote_ollama]
+kind = "ollama"
+base_url = "http://192.168.1.100:11434"
+model = "qwen2.5:1.5b"
+is_local = false
+timeout_ms = 800
+
+[llm.profiles.openrouter]
+kind = "openai_compat"
+base_url = "https://openrouter.ai/api/v1"
+model = "qwen/qwen-2.5-7b-instruct"
+# Read API key from environment variable (never hardcode secrets in repo)
+api_key_env = "OPENROUTER_API_KEY"
+is_local = false
+timeout_ms = 2500

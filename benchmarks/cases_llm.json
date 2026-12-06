@@ -1,0 +1,114 @@
+[
+  {
+    "name": "Code + inline comment with hotword (spaced)",
+    "category": "coding",
+    "app_class": "code",
+    "app_title": "main.py - Visual Studio Code",
+    "keystrokes": "print(\"aaa\") // dayin  aaa ",
+    "expected": "print(\"aaa\") // 打印 aaa"
+  },
+  {
+    "name": "Code + inline comment with hotword (unspaced)",
+    "category": "coding",
+    "app_class": "code",
+    "app_title": "main.py - Visual Studio Code",
+    "keystrokes": "print(\"aaa\") // dayinaaa ",
+    "expected": "print(\"aaa\") // 打印 aaa"
+  },
+  {
+    "name": "Code + pure English comment stays English",
+    "category": "coding",
+    "app_class": "code",
+    "app_title": "main.rs - Visual Studio Code",
+    "keystrokes": "fn main() { // return  ok ",
+    "expected": "fn main() { // return ok"
+  },
+  {
+    "name": "Code + Chinese comment in Rust",
+    "category": "coding",
+    "app_class": "code",
+    "app_title": "main.rs - Visual Studio Code",
+    "keystrokes": "fn main() { // chushihua peizhi ",
+    "expected": "fn main() { // 初始化配置"
+  },
+  {
+    "name": "Ambiguous 'he' in English sentence (needs L2)",
+    "category": "ambiguous",
+    "app_class": "firefox",
+    "app_title": "Slack - Engineering",
+    "keystrokes": "ask  if  he  can  help ",
+    "expected": "ask if he can help"
+  },
+  {
+    "name": "Ambiguous 'he' in Chinese sentence (needs L2)",
+    "category": "ambiguous",
+    "app_class": "firefox",
+    "app_title": "Slack - Engineering",
+    "keystrokes": "wo he ni ",
+    "expected": "我和你"
+  },
+  {
+    "name": "Ambiguous 'ai' in tech context (needs L2)",
+    "category": "ambiguous",
+    "app_class": "telegram-desktop",
+    "app_title": "Telegram",
+    "keystrokes": "zhege  ai  moxing henkuai ",
+    "expected": "这个 ai 模型很快"
+  },
+  {
+    "name": "Ambiguous 'main' in git branch discussion (needs L2)",
+    "category": "ambiguous",
+    "app_class": "firefox",
+    "app_title": "Slack - Engineering",
+    "keystrokes": "qiehuan dao  main  fenzhi ",
+    "expected": "切换到 main 分支"
+  },
+  {
+    "name": "Ambiguous 'can' in English chat sentence (needs L2)",
+    "category": "ambiguous",
+    "app_class": "firefox",
+    "app_title": "Discord",
+    "keystrokes": "we  can  fix  it ",
+    "expected": "we can fix it"
+  },
+  {
+    "name": "Chat mixed Chinese and English tech words",
+    "category": "chat",
+    "app_class": "firefox",
+    "app_title": "Slack - Engineering",
+    "keystrokes": "zhege  bug  zenme  fix ",
+    "expected": "这个 bug 怎么 fix"
+  },
+  {
+    "name": "Unspaced mixed: woxielegepythonjiaoben",
+    "category": "unspaced",
+    "app_class": "telegram-desktop",
+    "app_title": "Telegram",
+    "keystrokes": "woxielegepythonjiaoben ",
+    "expected": "我写了个 python 脚本"
+  },
+  {
+    "name": "Unspaced mixed (non-strong-list English): chakanlogrizhi",
+    "category": "unspaced",
+    "app_class": "firefox",
+    "app_title": "Slack - Engineering",
+    "keystrokes": "chakanlogrizhi ",
+    "expected": "查看 log 日志"
+  },
+  {
+    "name": "Terminal git commit bilingual message",
+    "category": "terminal",
+    "app_class": "kitty",
+    "app_title": "~/Projects/Zeta — zsh",
+    "keystrokes": "git commit -m \"xiufu  bug \"",
+    "expected": "git commit -m \"修复 bug\""
+  },
+  {
+    "name": "Natural Chinese writing must stay intact",
+    "category": "chinese",
+    "app_class": "obsidian",
+    "app_title": "Notes.md - Obsidian",
+    "keystrokes": "jintian tianqi zhenbucuo ",
+    "expected": "今天天气真不错"
+  }
+]
