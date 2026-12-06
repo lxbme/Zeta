@@ -88,6 +88,7 @@ int zeta_rime_query(
                 if (iter.candidate.text && iter.candidate.text[0] != '\0') {
                     out_buf[count].text = dup_cstr(iter.candidate.text);
                     out_buf[count].comment = dup_cstr(iter.candidate.comment);
+                    out_buf[count].remaining = NULL;
                     count++;
                 }
             }
@@ -102,10 +103,32 @@ int zeta_rime_query(
                 if (ctx.menu.candidates[i].text) {
                     out_buf[count].text = dup_cstr(ctx.menu.candidates[i].text);
                     out_buf[count].comment = dup_cstr(ctx.menu.candidates[i].comment);
+                    out_buf[count].remaining = NULL;
                     count++;
                 }
             }
             api->free_context(&ctx);
+        }
+    }
+
+    /* Inspect each candidate's unconsumed raw pinyin suffix (`text_after_selection`)
+     * so callers can distinguish full-input candidates from partial-prefix candidates
+     * (e.g. `意见` + `chehui` inside `yijianchehui`) without mutating Rime's userdb. */
+    if (count > 0 &&
+        RIME_API_AVAILABLE(api, highlight_candidate) &&
+        RIME_API_AVAILABLE(api, get_candidate_preview) &&
+        RIME_API_AVAILABLE(api, free_candidate_preview)) {
+        for (int i = 0; i < count; i++) {
+            if (i > 0) {
+                api->highlight_candidate((RimeSessionId)session, (size_t)i);
+            }
+            RIME_STRUCT(RimeCandidatePreview, pv);
+            if (api->get_candidate_preview((RimeSessionId)session, &pv)) {
+                if (pv.text_after_selection && pv.text_after_selection[0] != '\0') {
+                    out_buf[i].remaining = dup_cstr(pv.text_after_selection);
+                }
+                api->free_candidate_preview(&pv);
+            }
         }
     }
 
@@ -118,8 +141,10 @@ void zeta_rime_free_candidates(ZetaRimeCandidate* buf, int count) {
     for (int i = 0; i < count; i++) {
         free(buf[i].text);
         free(buf[i].comment);
+        free(buf[i].remaining);
         buf[i].text = NULL;
         buf[i].comment = NULL;
+        buf[i].remaining = NULL;
     }
 }
 

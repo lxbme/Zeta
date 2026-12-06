@@ -124,7 +124,8 @@ pub const SEMANTIC_VERIFY_SYSTEM_PROMPT: &str = "\
 1. 如果当前词在语境下通顺合理，或者不确定，必须只输出：OK
 2. 只有在语境明显不通、且候选列表中有明显更合理的词时，输出：`id:目标词`（如 `1:语义`），不要输出任何解释或多余符号。
 3. 目标词必须来自该 id 的候选列表。
-4. 宁可漏改，绝不误改本来正确的词。";
+4. 替换中文词时必须与原输入完整对应（绝不能把四字词截断成两字词，也不能随意增删字数）。
+5. 宁可漏改，绝不误改本来正确的词。";
 
 pub fn build_semantic_verify_prompt(trigger: &SemanticVerifyTrigger) -> String {
     let glossary = if trigger.glossary.is_empty() {

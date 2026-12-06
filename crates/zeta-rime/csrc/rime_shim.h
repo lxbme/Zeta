@@ -11,6 +11,7 @@ extern "C" {
 typedef struct {
     char* text;
     char* comment;
+    char* remaining;
 } ZetaRimeCandidate;
 
 int zeta_rime_init(

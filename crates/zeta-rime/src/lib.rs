@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::path::Path;
 use std::sync::Mutex;
@@ -10,6 +11,94 @@ use zeta_core::{PinyinCandidate, PinyinEngine};
 struct ZetaRimeCandidate {
     text: *mut c_char,
     comment: *mut c_char,
+    remaining: *mut c_char,
+}
+
+#[derive(Debug, Clone)]
+struct RawRimeItem {
+    text: String,
+    comment: Option<String>,
+    remaining: Option<String>,
+}
+
+fn is_cjk(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF
+    )
+}
+
+fn has_cjk(s: &str) -> bool {
+    s.chars().any(is_cjk)
+}
+
+fn is_pure_cjk(s: &str) -> bool {
+    !s.is_empty() && s.chars().all(is_cjk)
+}
+
+fn is_emoji_or_symbol_only(s: &str) -> bool {
+    !s.is_empty() && !s.chars().any(|c| is_cjk(c) || c.is_ascii_alphanumeric())
+}
+
+fn query_raw(session: usize, raw_pinyin: &str, max: usize) -> Vec<RawRimeItem> {
+    if session == 0 || raw_pinyin.is_empty() || max == 0 {
+        return Vec::new();
+    }
+    let Ok(c_input) = CString::new(raw_pinyin) else {
+        return Vec::new();
+    };
+    let clamped = max.min(48);
+    let mut buf: Vec<ZetaRimeCandidate> = (0..clamped)
+        .map(|_| ZetaRimeCandidate {
+            text: std::ptr::null_mut(),
+            comment: std::ptr::null_mut(),
+            remaining: std::ptr::null_mut(),
+        })
+        .collect();
+
+    let count = unsafe {
+        zeta_rime_query(session, c_input.as_ptr(), clamped as c_int, buf.as_mut_ptr())
+    };
+    if count <= 0 {
+        return Vec::new();
+    }
+
+    let mut items = Vec::with_capacity(count as usize);
+    for item in buf.iter().take(count as usize) {
+        if item.text.is_null() {
+            continue;
+        }
+        let text = unsafe { CStr::from_ptr(item.text) }
+            .to_string_lossy()
+            .into_owned();
+        let comment = if item.comment.is_null() {
+            None
+        } else {
+            let c = unsafe { CStr::from_ptr(item.comment) }
+                .to_string_lossy()
+                .into_owned();
+            if c.is_empty() { None } else { Some(c) }
+        };
+        let remaining = if item.remaining.is_null() {
+            None
+        } else {
+            let r = unsafe { CStr::from_ptr(item.remaining) }
+                .to_string_lossy()
+                .into_owned();
+            if r.is_empty() { None } else { Some(r) }
+        };
+        items.push(RawRimeItem {
+            text,
+            comment,
+            remaining,
+        });
+    }
+
+    unsafe {
+        zeta_rime_free_candidates(buf.as_mut_ptr(), count);
+    }
+
+    items
 }
 
 unsafe extern "C" {
@@ -118,9 +207,6 @@ impl PinyinEngine for RimePinyinEngine {
         if raw_pinyin.is_empty() || limit == 0 {
             return Vec::new();
         }
-        let Ok(c_input) = CString::new(raw_pinyin) else {
-            return Vec::new();
-        };
         let Ok(guard) = self.session.lock() else {
             return Vec::new();
         };
@@ -129,54 +215,163 @@ impl PinyinEngine for RimePinyinEngine {
             return Vec::new();
         }
 
-        let max = limit.min(36);
-        let mut buf: Vec<ZetaRimeCandidate> = (0..max)
-            .map(|_| ZetaRimeCandidate {
-                text: std::ptr::null_mut(),
-                comment: std::ptr::null_mut(),
-            })
-            .collect();
-
-        let count = unsafe {
-            zeta_rime_query(session, c_input.as_ptr(), max as c_int, buf.as_mut_ptr())
+        let scan_limit = if limit <= 1 {
+            1
+        } else {
+            (limit + 14).min(48)
         };
-        if count <= 0 {
+        let raw_items = query_raw(session, raw_pinyin, scan_limit);
+        if raw_items.is_empty() {
             return Vec::new();
         }
 
-        let mut results = Vec::with_capacity(count as usize);
-        for (idx, item) in buf.iter().take(count as usize).enumerate() {
-            if item.text.is_null() {
-                continue;
-            }
-            let text = unsafe { CStr::from_ptr(item.text) }
-                .to_string_lossy()
-                .into_owned();
-            let comment = if item.comment.is_null() {
-                None
+        // Fast path for single-candidate lookups (e.g. mixed-DP pinyin segments)
+        if limit <= 1 {
+            let first = &raw_items[0];
+            let text = if let Some(ref rem) = first.remaining {
+                let tail_items = query_raw(session, rem, 2);
+                if let Some(tail) = tail_items
+                    .into_iter()
+                    .find(|t| t.remaining.is_none() && has_cjk(&t.text))
+                {
+                    format!("{}{}", first.text, tail.text)
+                } else {
+                    return Vec::new();
+                }
             } else {
-                let c = unsafe { CStr::from_ptr(item.comment) }
-                    .to_string_lossy()
-                    .into_owned();
-                if c.is_empty() { None } else { Some(c) }
+                first.text.clone()
             };
-            let score = if idx < 6 {
-                0.95 - idx as f32 * 0.03
-            } else {
-                (0.77 - (idx - 6) as f32 * 0.015).max(0.15)
-            };
-            results.push(PinyinCandidate {
+            return vec![PinyinCandidate {
                 text,
-                comment,
-                score,
-            });
+                comment: first.comment.clone(),
+                score: 0.95,
+            }];
         }
 
-        unsafe {
-            zeta_rime_free_candidates(buf.as_mut_ptr(), count);
+        // Collect up to 4 distinct unconsumed pinyin tails (`text_after_selection`) so partial-prefix
+        // Rime candidates (e.g. `一键` + `chehui` inside `yijianchehui`) are ALWAYS completed into
+        // full-input phrases (`一键撤回`), never emitted as truncated prefixes!
+        let mut unique_tails: Vec<String> = Vec::new();
+        for item in &raw_items {
+            if let Some(ref rem) = item.remaining {
+                if !unique_tails.contains(rem) {
+                    unique_tails.push(rem.clone());
+                    if unique_tails.len() >= 4 {
+                        break;
+                    }
+                }
+            }
         }
 
-        results
+        let mut tail_completions: HashMap<String, Vec<String>> = HashMap::new();
+        for tail in &unique_tails {
+            let sub = query_raw(session, tail, 6);
+            let mut full_cjk = Vec::new();
+            for s in sub {
+                if s.remaining.is_none()
+                    && has_cjk(&s.text)
+                    && !is_emoji_or_symbol_only(&s.text)
+                    && !full_cjk.contains(&s.text)
+                {
+                    full_cjk.push(s.text);
+                }
+            }
+            if !full_cjk.is_empty() {
+                tail_completions.insert(tail.clone(), full_cjk);
+            }
+        }
+
+        let top_text = if raw_items[0].remaining.is_none() {
+            raw_items[0].text.as_str()
+        } else {
+            ""
+        };
+        let top_cjk_len = if is_pure_cjk(top_text) {
+            top_text.chars().count()
+        } else {
+            0
+        };
+
+        let mut primary: Vec<(String, Option<String>)> = Vec::new();
+        let mut deferred: Vec<(String, Option<String>)> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut primary_split: Option<(String, String)> = None;
+
+        for (idx, item) in raw_items.iter().enumerate() {
+            if let Some(ref rem) = item.remaining {
+                // Skip emoji/symbol-only partial prefixes (prevents `🈚️赶方案`, `🪽验证`)
+                if !has_cjk(&item.text) {
+                    continue;
+                }
+                if primary_split.is_none() && !top_text.is_empty() && top_text.starts_with(&item.text)
+                {
+                    primary_split = Some((item.text.clone(), rem.clone()));
+                }
+                if let Some(best_tail) = tail_completions.get(rem).and_then(|v| v.first()) {
+                    let combined = format!("{}{}", item.text, best_tail);
+                    if seen.insert(combined.clone()) {
+                        primary.push((combined, None));
+                    }
+                }
+            } else {
+                let text = item.text.clone();
+                if idx == 0 {
+                    if seen.insert(text.clone()) {
+                        primary.push((text, item.comment.clone()));
+                    }
+                    continue;
+                }
+                let chars = text.chars().count();
+                let is_long_completion = top_cjk_len >= 2
+                    && is_pure_cjk(&text)
+                    && chars > top_cjk_len + 1
+                    && chars != raw_pinyin.len();
+                if is_emoji_or_symbol_only(&text) || is_long_completion {
+                    deferred.push((text, item.comment.clone()));
+                } else if seen.insert(text.clone()) {
+                    primary.push((text, item.comment.clone()));
+                }
+            }
+        }
+
+        // Synthesize tail-half homophones for the primary split (e.g. `予以` + `严正` for `yuyiyanzheng`)
+        if let Some((prefix, tail)) = primary_split {
+            if let Some(tails) = tail_completions.get(&tail) {
+                for alt_tail in tails.iter().skip(1).take(3) {
+                    let combined = format!("{prefix}{alt_tail}");
+                    if seen.insert(combined.clone()) {
+                        primary.push((combined, None));
+                    }
+                }
+            }
+        }
+
+        for (text, comment) in deferred {
+            if primary.len() >= limit {
+                break;
+            }
+            if seen.insert(text.clone()) {
+                primary.push((text, comment));
+            }
+        }
+
+        primary
+            .into_iter()
+            .take(limit)
+            .enumerate()
+            .map(|(idx, (text, comment))| {
+                let score = if idx < 6 {
+                    0.95 - idx as f32 * 0.03
+                } else {
+                    (0.77 - (idx - 6) as f32 * 0.015).max(0.15)
+                };
+                PinyinCandidate {
+                    text,
+                    comment,
+                    score,
+                }
+            })
+            .collect()
     }
 
     fn name(&self) -> &'static str {
@@ -209,6 +404,20 @@ mod tests {
         assert!(
             cands2.iter().any(|c| c.text == "你好"),
             "expected 你好 in {cands2:?}"
+        );
+        assert!(
+            !cands2.iter().any(|c| c.text == "你"),
+            "must NOT return partial single-char prefix `你` for `nihao`: {cands2:?}"
+        );
+
+        let cands3 = engine.query("yijianchehui", 15);
+        assert!(
+            !cands3.iter().any(|c| c.text == "意见" || c.text == "一键"),
+            "must NOT return truncated 2-char prefixes for `yijianchehui`: {cands3:?}"
+        );
+        assert!(
+            cands3.iter().all(|c| c.text.chars().count() >= 4),
+            "all candidates for `yijianchehui` must cover full 4-char input: {cands3:?}"
         );
 
         let _ = std::fs::remove_dir_all(&user);

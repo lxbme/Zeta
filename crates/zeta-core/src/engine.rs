@@ -1465,13 +1465,28 @@ impl ZetaEngine {
         if raw_input.len() < 2 || committed_text.is_empty() {
             return;
         }
-        let mut cands: Vec<String> = Vec::with_capacity(8);
+        let orig_cjk_len = if committed_text.chars().all(is_cjk) {
+            committed_text.chars().count()
+        } else {
+            0
+        };
+        let mut cands: Vec<String> = Vec::with_capacity(12);
         cands.push(committed_text.to_string());
-        for c in alternatives.iter().take(10) {
+        for c in alternatives.iter().take(18) {
+            if is_emoji_or_symbol_only(&c.text) {
+                continue;
+            }
+            if orig_cjk_len >= 3 && c.text.chars().all(is_cjk) {
+                let clen = c.text.chars().count();
+                // Exclude truncated prefixes (4->2) or oversized predictive completions (4->7)
+                if clen + 1 < orig_cjk_len || clen > orig_cjk_len + 2 {
+                    continue;
+                }
+            }
             if !cands.contains(&c.text) {
                 cands.push(c.text.clone());
             }
-            if cands.len() >= 8 {
+            if cands.len() >= 12 {
                 break;
             }
         }
@@ -1548,6 +1563,18 @@ impl ZetaEngine {
         let target = &self.semantic_window[pos];
         if target.committed_text == clean || !target.candidates.iter().any(|c| c == &clean) {
             return None;
+        }
+        // Hard safety guard: never allow pure-CJK length collapse (e.g. `一键撤回` -> `一键`)
+        // or runaway autocomplete expansion (e.g. `使用方法` -> `使用方法很简单`).
+        if !target.committed_text.is_empty()
+            && target.committed_text.chars().all(is_cjk)
+            && clean.chars().all(is_cjk)
+        {
+            let orig_len = target.committed_text.chars().count();
+            let new_len = clean.chars().count();
+            if orig_len >= 3 && (new_len + 1 < orig_len || new_len > orig_len + 2) {
+                return None;
+            }
         }
 
         // Compute exact suffix from `pos` through the end of `semantic_window`
@@ -1835,6 +1862,10 @@ fn extract_trailing_ascii_word(before: &str) -> &str {
     } else {
         ""
     }
+}
+
+fn is_emoji_or_symbol_only(s: &str) -> bool {
+    !s.is_empty() && !s.chars().any(|c| is_cjk(c) || c.is_ascii_alphanumeric())
 }
 
 fn is_sentence_boundary_punct(ch: char) -> bool {
@@ -2356,5 +2387,52 @@ mod tests {
                 .iter()
                 .any(|g| g == "nihao->拟好")
         );
+    }
+
+    #[test]
+    fn semantic_verifier_rejects_cjk_length_truncation() {
+        let mut cfg = ZetaConfig::default();
+        cfg.general.input_mode = InputMode::StreamReplace;
+        cfg.llm.semantic_verifier.enabled = true;
+        cfg.llm.semantic_verifier.profile = "openrouter".into();
+        let mut engine = ZetaEngine::new(
+            cfg,
+            Arc::new(MockPinyinEngine::default()),
+            Arc::new(MemoryStore::open_in_memory().unwrap()),
+        );
+        engine.set_window(WindowInfo {
+            app_class: "com.t3tools.T3Code".into(),
+            app_title: "Chat".into(),
+        });
+
+        // Simulate a 4-char CJK token whose candidate list accidentally contained a 2-char prefix
+        engine.semantic_window.push_back(SemanticTokenRecord {
+            id: 1,
+            raw_input: "yijianchehui".into(),
+            committed_text: "意见撤回".into(),
+            trailing_punct: None,
+            candidates: vec![
+                "意见撤回".into(),
+                "一键".into(),
+                "一键撤回".into(),
+                "yijianchehui".into(),
+            ],
+            lang: CandidateLang::Chinese,
+        });
+        let rev = engine.revision();
+
+        // Must REJECT 4-char -> 2-char truncation (`意见撤回` -> `一键`)
+        assert!(
+            engine
+                .prepare_semantic_suggestion(rev, 1, "一键".into())
+                .is_none(),
+            "must reject pure-CJK length truncation"
+        );
+        // Must ACCEPT full 4-char -> 4-char replacement (`意见撤回` -> `一键撤回`)
+        let ok = engine
+            .prepare_semantic_suggestion(rev, 1, "一键撤回".into())
+            .expect("full-length homophone replacement should be accepted");
+        assert_eq!(ok.full_replacement, "一键撤回");
+        assert_eq!(ok.delete_before_chars, 4);
     }
 }
