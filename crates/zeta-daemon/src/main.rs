@@ -1,10 +1,10 @@
 mod hyprland;
-mod protocol;
+mod window;
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result};
 use clap::Parser;
@@ -13,13 +13,20 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex, RwLock};
 use tokio::task::AbortHandle;
 use zeta_core::{
-    EngineAction, KeyEvent, LlmStrategy, MemoryStore, MockPinyinEngine, PinyinEngine,
-    SemanticApplyMode, WindowInfo, ZetaConfig, ZetaEngine,
+    EngineAction, EnglishLexicon, KeyEvent, LlmStrategy, MemoryStore, MockPinyinEngine,
+    PinyinEngine, SemanticApplyMode, TelemetryStore, WindowInfo, ZetaConfig, ZetaEngine, keysym,
 };
-use zeta_llm::LlmClient;
+use zeta_llm::{LlmClient, LlmError};
+use zeta_protocol::{
+    CheckSeverity, ConfigSummary, DaemonRequest, DaemonResponse, DoctorCheck, DoctorReport,
+    MemoryEntryDto, PROTOCOL_VERSION, RuntimeConfigPatch,
+};
 use zeta_rime::RimePinyinEngine;
 
-use crate::protocol::{DaemonRequest, DaemonResponse};
+use crate::window::{WindowTracker, detect_window_tracker};
+
+const SESSION_IDLE_TTL: Duration = Duration::from_secs(30 * 60);
+const MAX_ACTIVE_SESSIONS: usize = 64;
 
 #[derive(Parser, Debug)]
 #[command(name = "zeta-daemon", about = "Zeta LLM bilingual IME daemon")]
@@ -40,28 +47,61 @@ struct SessionEntry {
     pending_llm: Option<AbortHandle>,
     pending_semantic: Option<AbortHandle>,
     async_update: Option<DaemonResponse>,
+    last_active: Instant,
+}
+
+struct RuntimeBundle {
+    config: ZetaConfig,
+    lexicon: Arc<EnglishLexicon>,
+    llm: Arc<LlmClient>,
+    reload_count: u64,
+    last_reload_error: Option<String>,
 }
 
 struct DaemonState {
-    config: ZetaConfig,
+    config_path: Option<PathBuf>,
+    runtime: RwLock<RuntimeBundle>,
     pinyin: Arc<dyn PinyinEngine>,
     memory: Arc<MemoryStore>,
-    llm: Arc<LlmClient>,
-    hypr_window: Arc<RwLock<WindowInfo>>,
+    telemetry: Arc<TelemetryStore>,
+    window_tracker: Arc<dyn WindowTracker>,
+    active_window: Arc<RwLock<WindowInfo>>,
     sessions: Mutex<HashMap<String, SessionEntry>>,
 }
 
 impl DaemonState {
-    fn create_session_entry(&self) -> SessionEntry {
+    fn create_session_entry(&self, cfg: &ZetaConfig, lex: &Arc<EnglishLexicon>) -> SessionEntry {
         SessionEntry {
-            engine: ZetaEngine::new(
-                self.config.clone(),
+            engine: ZetaEngine::new_with_lexicon(
+                cfg.clone(),
                 self.pinyin.clone(),
+                lex.clone(),
                 self.memory.clone(),
             ),
             pending_llm: None,
             pending_semantic: None,
             async_update: None,
+            last_active: Instant::now(),
+        }
+    }
+
+    async fn config_summary(&self) -> ConfigSummary {
+        let rt = self.runtime.read().await;
+        ConfigSummary {
+            config_path: self
+                .config_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
+            input_mode: rt.config.general.input_mode,
+            rime_schema: rt.config.general.rime_schema.clone(),
+            llm_active_profile: rt.config.llm.active_profile.clone(),
+            semantic_enabled: rt.config.llm.semantic_verifier.enabled,
+            semantic_profile: rt.config.llm.semantic_verifier.profile.clone(),
+            semantic_apply_mode: rt.config.llm.semantic_verifier.apply_mode,
+            daily_max_requests: rt.config.llm.semantic_verifier.daily_max_requests,
+            daily_max_cost_usd: rt.config.llm.semantic_verifier.daily_max_cost_usd,
+            last_reload_error: rt.last_reload_error.clone(),
+            reload_count: rt.reload_count,
         }
     }
 
@@ -70,22 +110,396 @@ impl DaemonState {
         provided_class: &str,
         provided_title: &str,
     ) -> WindowInfo {
-        let hypr = self.hypr_window.read().await;
+        let tracked = self.active_window.read().await;
         let app_class = if !provided_class.is_empty() {
             provided_class.to_string()
         } else {
-            hypr.app_class.clone()
+            tracked.app_class.clone()
         };
         let app_title = if !provided_title.is_empty() {
             provided_title.to_string()
         } else {
-            hypr.app_title.clone()
+            tracked.app_title.clone()
         };
         WindowInfo {
             app_class,
             app_title,
         }
     }
+
+    /// Atomically reloads `config.toml` and user lexicon. Preserves previous live config on error.
+    async fn reload_from_disk(&self) -> (bool, u64, Option<String>) {
+        let loaded = ZetaConfig::load_or_default(self.config_path.as_deref());
+        match loaded {
+            Ok(new_cfg) => {
+                let new_lex = Arc::new(EnglishLexicon::from_config(&new_cfg));
+                let new_llm = Arc::new(LlmClient::new(new_cfg.llm.clone()));
+                let count = {
+                    let mut rt = self.runtime.write().await;
+                    rt.config = new_cfg.clone();
+                    rt.lexicon = new_lex.clone();
+                    rt.llm = new_llm;
+                    rt.reload_count += 1;
+                    rt.last_reload_error = None;
+                    rt.reload_count
+                };
+                self.propagate_hot_reload(&new_cfg, &new_lex).await;
+                tracing::info!(
+                    reload_count = count,
+                    input_mode = ?new_cfg.general.input_mode,
+                    llm_profile = %new_cfg.llm.active_profile,
+                    semantic_enabled = new_cfg.llm.semantic_verifier.enabled,
+                    "hot-reloaded configuration and user lexicon"
+                );
+                (true, count, None)
+            }
+            Err(e) => {
+                let msg = format!("{e:#}");
+                tracing::warn!(error = %msg, "config hot-reload rejected; keeping previous config");
+                let count = {
+                    let mut rt = self.runtime.write().await;
+                    rt.last_reload_error = Some(msg.clone());
+                    rt.reload_count
+                };
+                (false, count, Some(msg))
+            }
+        }
+    }
+
+    async fn apply_runtime_patch(
+        &self,
+        patch: RuntimeConfigPatch,
+        persist: bool,
+    ) -> Result<ConfigSummary> {
+        let mut next_cfg = self.runtime.read().await.config.clone();
+        if let Some(mode) = patch.input_mode {
+            next_cfg.general.input_mode = mode;
+        }
+        if let Some(prof) = patch.llm_active_profile {
+            next_cfg.llm.active_profile = prof;
+        }
+        if let Some(en) = patch.semantic_enabled {
+            next_cfg.llm.semantic_verifier.enabled = en;
+        }
+        if let Some(am) = patch.semantic_apply_mode {
+            next_cfg.llm.semantic_verifier.apply_mode = am;
+        }
+        if let Some(sp) = patch.semantic_profile {
+            next_cfg.llm.semantic_verifier.profile = sp;
+        }
+        next_cfg.validate()?;
+
+        if persist {
+            let target = self
+                .config_path
+                .clone()
+                .or_else(ZetaConfig::default_config_path)
+                .ok_or_else(|| anyhow::anyhow!("cannot determine config.toml path to persist"))?;
+            next_cfg.save_to(&target)?;
+        }
+
+        let new_lex = Arc::new(EnglishLexicon::from_config(&next_cfg));
+        let new_llm = Arc::new(LlmClient::new(next_cfg.llm.clone()));
+        {
+            let mut rt = self.runtime.write().await;
+            rt.config = next_cfg.clone();
+            rt.lexicon = new_lex.clone();
+            rt.llm = new_llm;
+            rt.reload_count += 1;
+            rt.last_reload_error = None;
+        }
+        self.propagate_hot_reload(&next_cfg, &new_lex).await;
+        Ok(self.config_summary().await)
+    }
+
+    async fn propagate_hot_reload(&self, cfg: &ZetaConfig, lex: &Arc<EnglishLexicon>) {
+        let mut sessions = self.sessions.lock().await;
+        for entry in sessions.values_mut() {
+            if let Some(h) = entry.pending_llm.take() {
+                h.abort();
+            }
+            if let Some(h) = entry.pending_semantic.take() {
+                h.abort();
+            }
+            entry.async_update = None;
+            entry.engine.apply_hot_reload(cfg.clone(), lex.clone());
+        }
+    }
+
+    async fn reap_stale_sessions(&self) -> usize {
+        let mut sessions = self.sessions.lock().await;
+        let before = sessions.len();
+        sessions.retain(|_, entry| {
+            let keep = entry.last_active.elapsed() <= SESSION_IDLE_TTL;
+            if !keep {
+                if let Some(h) = entry.pending_llm.take() {
+                    h.abort();
+                }
+                if let Some(h) = entry.pending_semantic.take() {
+                    h.abort();
+                }
+            }
+            keep
+        });
+        while sessions.len() > MAX_ACTIVE_SESSIONS {
+            let oldest = sessions
+                .iter()
+                .min_by_key(|(_, e)| e.last_active)
+                .map(|(k, _)| k.clone());
+            if let Some(key) = oldest {
+                if let Some(mut removed) = sessions.remove(&key) {
+                    if let Some(h) = removed.pending_llm.take() {
+                        h.abort();
+                    }
+                    if let Some(h) = removed.pending_semantic.take() {
+                        h.abort();
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+        before.saturating_sub(sessions.len())
+    }
+
+    async fn run_doctor(&self) -> DoctorReport {
+        let (cfg, llm, last_err) = {
+            let rt = self.runtime.read().await;
+            (rt.config.clone(), rt.llm.clone(), rt.last_reload_error.clone())
+        };
+        let mut checks = Vec::new();
+
+        // 1. Config & hot-reload health
+        if let Some(err) = last_err {
+            checks.push(DoctorCheck {
+                id: "config".into(),
+                title: "Configuration & Hot Reload".into(),
+                status: CheckSeverity::Warn,
+                detail: format!("Running last good config; latest reload failed: {err}"),
+                hint: Some("Fix config.toml syntax and run `zeta-cli reload`.".into()),
+            });
+        } else {
+            checks.push(DoctorCheck {
+                id: "config".into(),
+                title: "Configuration & Hot Reload".into(),
+                status: CheckSeverity::Ok,
+                detail: format!(
+                    "Valid (mode={:?}, schema={}, path={})",
+                    cfg.general.input_mode,
+                    cfg.general.rime_schema,
+                    self.config_path
+                        .as_deref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "default".into())
+                ),
+                hint: None,
+            });
+        }
+
+        // 2. Pinyin / Rime engine
+        let rime_ok = self.pinyin.name() == "librime";
+        checks.push(DoctorCheck {
+            id: "pinyin".into(),
+            title: "Pinyin Engine (librime)".into(),
+            status: if rime_ok {
+                CheckSeverity::Ok
+            } else {
+                CheckSeverity::Warn
+            },
+            detail: format!(
+                "engine={}, schema={}, shared_dir={}",
+                self.pinyin.name(),
+                cfg.general.rime_schema,
+                cfg.general.rime_shared_data_dir.display()
+            ),
+            hint: if rime_ok {
+                None
+            } else {
+                Some("Run `zeta-cli init` to install rime-ice & wanxiang grammar.".into())
+            },
+        });
+
+        // 3. Wanxiang N-gram grammar file (when using rime_ice)
+        let gram_path = cfg.general.rime_shared_data_dir.join("wanxiang-lts-zh-hans.gram");
+        let gram_user_path = cfg.resolved_rime_user_dir().join("wanxiang-lts-zh-hans.gram");
+        let has_gram = gram_path.exists() || gram_user_path.exists();
+        checks.push(DoctorCheck {
+            id: "grammar".into(),
+            title: "N-gram Language Model".into(),
+            status: if has_gram {
+                CheckSeverity::Ok
+            } else {
+                CheckSeverity::Warn
+            },
+            detail: if has_gram {
+                "wanxiang-lts-zh-hans.gram present".into()
+            } else {
+                "wanxiang-lts-zh-hans.gram not found".into()
+            },
+            hint: if has_gram {
+                None
+            } else {
+                Some("Optional but recommended for much higher Chinese phrase accuracy.".into())
+            },
+        });
+
+        // 4. Window tracker
+        let win = self.active_window.read().await.clone();
+        checks.push(DoctorCheck {
+            id: "window_tracker".into(),
+            title: "Active Window Tracker".into(),
+            status: CheckSeverity::Ok,
+            detail: format!(
+                "tracker={}, current_class='{}'",
+                self.window_tracker.name(),
+                win.app_class
+            ),
+            hint: None,
+        });
+
+        // 5. Fast-path L2 LLM probe
+        if cfg.llm.active_profile == "disabled" {
+            checks.push(DoctorCheck {
+                id: "llm_fast".into(),
+                title: "Fast-Path L2 LLM".into(),
+                status: CheckSeverity::Warn,
+                detail: "Disabled (running L0+L1 standalone)".into(),
+                hint: Some("Enable local Ollama/llama.cpp profile for contextual reranking.".into()),
+            });
+        } else {
+            match llm.probe_profile(&cfg.llm.active_profile).await {
+                Ok(msg) => checks.push(DoctorCheck {
+                    id: "llm_fast".into(),
+                    title: "Fast-Path L2 LLM".into(),
+                    status: CheckSeverity::Ok,
+                    detail: format!("profile={} — {msg}", cfg.llm.active_profile),
+                    hint: None,
+                }),
+                Err(e) => checks.push(DoctorCheck {
+                    id: "llm_fast".into(),
+                    title: "Fast-Path L2 LLM".into(),
+                    status: CheckSeverity::Fail,
+                    detail: format!("profile={} unreachable: {e}", cfg.llm.active_profile),
+                    hint: Some("Verify local Ollama / llama-server service is active.".into()),
+                }),
+            }
+        }
+
+        // 6. Async semantic verifier probe + budget status
+        let sv = &cfg.llm.semantic_verifier;
+        if !sv.enabled || sv.profile == "disabled" {
+            checks.push(DoctorCheck {
+                id: "semantic_verifier".into(),
+                title: "Async Semantic Verifier".into(),
+                status: CheckSeverity::Ok,
+                detail: "Disabled by configuration".into(),
+                hint: Some("Run `zeta-cli semantic suggest` to enable.".into()),
+            });
+        } else {
+            let budget_res = self
+                .telemetry
+                .check_cloud_budget(sv.daily_max_requests, sv.daily_max_cost_usd);
+            match llm.probe_profile(&sv.profile).await {
+                Ok(msg) => {
+                    let (status, detail, hint) = match budget_res {
+                        Ok(()) => (
+                            CheckSeverity::Ok,
+                            format!("profile={} ({:?}) — {msg}", sv.profile, sv.apply_mode),
+                            None,
+                        ),
+                        Err(b_err) => (
+                            CheckSeverity::Warn,
+                            format!("profile={} reachable, but paused: {b_err}", sv.profile),
+                            Some("Increase daily_max_requests / daily_max_cost_usd or reset stats.".into()),
+                        ),
+                    };
+                    checks.push(DoctorCheck {
+                        id: "semantic_verifier".into(),
+                        title: "Async Semantic Verifier".into(),
+                        status,
+                        detail,
+                        hint,
+                    });
+                }
+                Err(e) => checks.push(DoctorCheck {
+                    id: "semantic_verifier".into(),
+                    title: "Async Semantic Verifier".into(),
+                    status: CheckSeverity::Fail,
+                    detail: format!("profile={} failed: {e}", sv.profile),
+                    hint: Some("Check OPENROUTER_API_KEY in ~/.config/zeta/secrets.env and proxy.".into()),
+                }),
+            }
+        }
+
+        // 7. Memory DB
+        let mem_count = self.memory.list_entries(1000).map(|v| v.len()).unwrap_or(0);
+        checks.push(DoctorCheck {
+            id: "memory_db".into(),
+            title: "SQLite Correction Memory".into(),
+            status: CheckSeverity::Ok,
+            detail: format!(
+                "{} entry(s) at {}",
+                mem_count,
+                cfg.resolved_memory_db_path().display()
+            ),
+            hint: None,
+        });
+
+        let ok = checks.iter().all(|c| c.status != CheckSeverity::Fail);
+        DoctorReport {
+            ok,
+            protocol_version: PROTOCOL_VERSION,
+            daemon_version: env!("CARGO_PKG_VERSION").to_string(),
+            checks,
+        }
+    }
+}
+
+fn file_mtime(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).ok()?.modified().ok()
+}
+
+fn spawn_config_watcher(state: Arc<DaemonState>) {
+    tokio::spawn(async move {
+        let mut last_cfg_mtime = state.config_path.as_deref().and_then(file_mtime);
+        let words_path = {
+            let rt = state.runtime.read().await;
+            rt.config.resolved_user_words_path()
+        };
+        let mut last_words_mtime = file_mtime(&words_path);
+
+        let mut interval = tokio::time::interval(Duration::from_secs(2));
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            let cur_cfg_mtime = state.config_path.as_deref().and_then(file_mtime);
+            let cur_words_path = {
+                let rt = state.runtime.read().await;
+                rt.config.resolved_user_words_path()
+            };
+            let cur_words_mtime = file_mtime(&cur_words_path);
+
+            if cur_cfg_mtime != last_cfg_mtime || cur_words_mtime != last_words_mtime {
+                last_cfg_mtime = cur_cfg_mtime;
+                last_words_mtime = cur_words_mtime;
+                let _ = state.reload_from_disk().await;
+            }
+        }
+    });
+}
+
+fn spawn_session_reaper(state: Arc<DaemonState>) {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(60));
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            let reaped = state.reap_stale_sessions().await;
+            if reaped > 0 {
+                tracing::debug!(reaped, "reaped idle IME sessions");
+            }
+        }
+    });
 }
 
 #[tokio::main]
@@ -98,7 +512,8 @@ async fn main() -> Result<()> {
         .init();
 
     let args = Args::parse();
-    let config = ZetaConfig::load_or_default(args.config.as_deref())?;
+    let config_path = args.config.clone().or_else(ZetaConfig::default_config_path);
+    let config = ZetaConfig::load_or_default(config_path.as_deref())?;
     let socket_path = args.socket.unwrap_or_else(|| config.resolved_socket_path());
 
     let pinyin: Arc<dyn PinyinEngine> = if args.mock_pinyin {
@@ -121,18 +536,49 @@ async fn main() -> Result<()> {
 
     let db_path = config.resolved_memory_db_path();
     let memory = Arc::new(MemoryStore::open(&db_path)?);
+    let stats_path = config.resolved_stats_path();
+    let telemetry = Arc::new(TelemetryStore::open(Some(stats_path)));
+    let lexicon = Arc::new(EnglishLexicon::from_config(&config));
     let llm = Arc::new(LlmClient::new(config.llm.clone()));
-    let hypr_window = Arc::new(RwLock::new(WindowInfo::default()));
-    hyprland::spawn_hyprland_watcher(hypr_window.clone());
+
+    let active_window = Arc::new(RwLock::new(WindowInfo::default()));
+    let window_tracker = detect_window_tracker();
+    window_tracker.spawn(active_window.clone());
 
     let state = Arc::new(DaemonState {
-        config,
+        config_path,
+        runtime: RwLock::new(RuntimeBundle {
+            config: config.clone(),
+            lexicon,
+            llm,
+            reload_count: 0,
+            last_reload_error: None,
+        }),
         pinyin,
         memory,
-        llm,
-        hypr_window,
+        telemetry,
+        window_tracker,
+        active_window,
         sessions: Mutex::new(HashMap::new()),
     });
+
+    spawn_config_watcher(state.clone());
+    spawn_session_reaper(state.clone());
+
+    #[cfg(unix)]
+    {
+        let st_hup = state.clone();
+        if let Ok(mut hup) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+        {
+            tokio::spawn(async move {
+                while hup.recv().await.is_some() {
+                    tracing::info!("received SIGHUP; triggering config hot reload");
+                    let _ = st_hup.reload_from_disk().await;
+                }
+            });
+        }
+    }
 
     if let Some(parent) = socket_path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -145,8 +591,10 @@ async fn main() -> Result<()> {
         .with_context(|| format!("binding unix socket {}", socket_path.display()))?;
     tracing::info!(
         socket = %socket_path.display(),
+        protocol_version = PROTOCOL_VERSION,
         pinyin = state.pinyin.name(),
-        llm_profile = %state.config.llm.active_profile,
+        tracker = state.window_tracker.name(),
+        llm_profile = %config.llm.active_profile,
         "zeta-daemon listening"
     );
 
@@ -174,6 +622,7 @@ async fn main() -> Result<()> {
         }
     }
 
+    state.telemetry.flush();
     let _ = std::fs::remove_file(&socket_path);
     Ok(())
 }
@@ -202,37 +651,144 @@ async fn handle_connection(stream: UnixStream, state: Arc<DaemonState>) -> Resul
 
 async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> DaemonResponse {
     match req {
-        DaemonRequest::Ping => DaemonResponse::Pong {
-            version: env!("CARGO_PKG_VERSION").to_string(),
-            pinyin_engine: state.pinyin.name().to_string(),
-            llm_profile: state.config.llm.active_profile.clone(),
-        },
-        DaemonRequest::Status => {
-            let hypr = state.hypr_window.read().await;
-            let count = state.sessions.lock().await.len();
-            DaemonResponse::Status {
-                active_sessions: count,
-                hyprland_class: hypr.app_class.clone(),
-                hyprland_title: hypr.app_title.clone(),
+        DaemonRequest::Ping => {
+            let rt = state.runtime.read().await;
+            DaemonResponse::Pong {
+                protocol_version: PROTOCOL_VERSION,
+                version: env!("CARGO_PKG_VERSION").to_string(),
                 pinyin_engine: state.pinyin.name().to_string(),
-                llm_profile: state.config.llm.active_profile.clone(),
+                llm_profile: rt.config.llm.active_profile.clone(),
             }
+        }
+        DaemonRequest::Status => {
+            let tracked = state.active_window.read().await.clone();
+            let count = state.sessions.lock().await.len();
+            let rt = state.runtime.read().await;
+            let sv = &rt.config.llm.semantic_verifier;
+            let budget_tripped = state
+                .telemetry
+                .check_cloud_budget(sv.daily_max_requests, sv.daily_max_cost_usd)
+                .is_err();
+            DaemonResponse::Status {
+                protocol_version: PROTOCOL_VERSION,
+                active_sessions: count,
+                window_tracker: state.window_tracker.name().to_string(),
+                hyprland_class: tracked.app_class,
+                hyprland_title: tracked.app_title,
+                pinyin_engine: state.pinyin.name().to_string(),
+                llm_profile: rt.config.llm.active_profile.clone(),
+                input_mode: rt.config.general.input_mode,
+                semantic_enabled: sv.enabled,
+                semantic_apply_mode: sv.apply_mode,
+                cloud_budget_tripped: budget_tripped,
+                last_reload_error: rt.last_reload_error.clone(),
+            }
+        }
+        DaemonRequest::GetStats => {
+            let (max_req, max_cost) = {
+                let rt = state.runtime.read().await;
+                (
+                    rt.config.llm.semantic_verifier.daily_max_requests,
+                    rt.config.llm.semantic_verifier.daily_max_cost_usd,
+                )
+            };
+            DaemonResponse::Stats {
+                stats: state.telemetry.snapshot(max_req, max_cost),
+            }
+        }
+        DaemonRequest::ResetStats => {
+            state.telemetry.reset();
+            DaemonResponse::Ok
+        }
+        DaemonRequest::ReloadConfig => {
+            let (ok, reload_count, error) = state.reload_from_disk().await;
+            let config = state.config_summary().await;
+            DaemonResponse::Reloaded {
+                ok,
+                reload_count,
+                error,
+                config,
+            }
+        }
+        DaemonRequest::GetConfig => DaemonResponse::Config {
+            config: state.config_summary().await,
+        },
+        DaemonRequest::UpdateRuntimeConfig { patch, persist } => {
+            match state.apply_runtime_patch(patch, persist).await {
+                Ok(config) => DaemonResponse::Config { config },
+                Err(e) => DaemonResponse::Error {
+                    message: format!("updating runtime config failed: {e:#}"),
+                },
+            }
+        }
+        DaemonRequest::Doctor => DaemonResponse::Doctor {
+            report: state.run_doctor().await,
+        },
+        DaemonRequest::ListMemory { limit } => match state.memory.list_entries(limit) {
+            Ok(records) => DaemonResponse::MemoryList {
+                entries: records
+                    .into_iter()
+                    .map(|r| MemoryEntryDto {
+                        app_category: r.app_category,
+                        sub_mode: r.sub_mode,
+                        raw_input: r.raw_input,
+                        preferred_text: r.preferred_text,
+                        preferred_lang: r.preferred_lang,
+                        count: r.count,
+                        updated_at: r.updated_at,
+                    })
+                    .collect(),
+            },
+            Err(e) => DaemonResponse::Error {
+                message: format!("listing memory failed: {e}"),
+            },
+        },
+        DaemonRequest::ForgetMemory { raw } => match state.memory.forget(&raw) {
+            Ok(deleted) => DaemonResponse::MemoryModified { deleted },
+            Err(e) => DaemonResponse::Error {
+                message: format!("forgetting memory failed: {e}"),
+            },
+        },
+        DaemonRequest::ClearMemory => match state.memory.clear_all() {
+            Ok(deleted) => DaemonResponse::MemoryModified { deleted },
+            Err(e) => DaemonResponse::Error {
+                message: format!("clearing memory failed: {e}"),
+            },
+        },
+        DaemonRequest::CloseSession { session_id } => {
+            let mut sessions = state.sessions.lock().await;
+            if let Some(mut removed) = sessions.remove(&session_id) {
+                if let Some(h) = removed.pending_llm.take() {
+                    h.abort();
+                }
+                if let Some(h) = removed.pending_semantic.take() {
+                    h.abort();
+                }
+            }
+            DaemonResponse::Ok
         }
         DaemonRequest::FocusIn {
             session_id,
             app_class,
             app_title,
+            is_password,
         }
         | DaemonRequest::SetContext {
             session_id,
             app_class,
             app_title,
+            is_password,
         } => {
             let win = state.resolve_window(&app_class, &app_title).await;
+            let (cfg, lex) = {
+                let rt = state.runtime.read().await;
+                (rt.config.clone(), rt.lexicon.clone())
+            };
             let mut sessions = state.sessions.lock().await;
             let entry = sessions
                 .entry(session_id)
-                .or_insert_with(|| state.create_session_entry());
+                .or_insert_with(|| state.create_session_entry(&cfg, &lex));
+            entry.last_active = Instant::now();
             if let Some(handle) = entry.pending_llm.take() {
                 handle.abort();
             }
@@ -241,11 +797,13 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
             }
             entry.async_update = None;
             entry.engine.set_window(win);
+            entry.engine.set_password_field(is_password);
             DaemonResponse::Ok
         }
         DaemonRequest::Reset { session_id } => {
             let mut sessions = state.sessions.lock().await;
             if let Some(entry) = sessions.get_mut(&session_id) {
+                entry.last_active = Instant::now();
                 if let Some(handle) = entry.pending_llm.take() {
                     handle.abort();
                 }
@@ -284,8 +842,20 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
             surrounding_before,
             app_class,
             app_title,
+            is_password,
         } => {
-            // Refresh window info from Hyprland if the client didn't provide one or Hyprland moved
+            // Pure modifier keydowns (Alt_L, Shift_L, Ctrl_L, Super_L) must not abort in-flight
+            // async tasks or clear staged semantic suggestions/hints.
+            if keysym::is_modifier(keyval) {
+                return DaemonResponse::Action {
+                    action: EngineAction::PassThrough {
+                        mode_badge: String::new(),
+                        llm_trigger: None,
+                        semantic_trigger: None,
+                    },
+                };
+            }
+
             let maybe_win = if app_class.is_some() || app_title.is_some() {
                 Some(
                     state
@@ -296,36 +866,52 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
                         .await,
                 )
             } else {
-                let hypr = state.hypr_window.read().await;
-                if !hypr.app_class.is_empty() || !hypr.app_title.is_empty() {
-                    Some(hypr.clone())
+                let tracked = state.active_window.read().await;
+                if !tracked.app_class.is_empty() || !tracked.app_title.is_empty() {
+                    Some(tracked.clone())
                 } else {
                     None
                 }
+            };
+
+            let (cfg, lex, llm) = {
+                let rt = state.runtime.read().await;
+                (rt.config.clone(), rt.lexicon.clone(), rt.llm.clone())
             };
 
             let action = {
                 let mut sessions = state.sessions.lock().await;
                 let entry = sessions
                     .entry(session_id.clone())
-                    .or_insert_with(|| state.create_session_entry());
+                    .or_insert_with(|| state.create_session_entry(&cfg, &lex));
+                entry.last_active = Instant::now();
+
+                // Hard L0 privacy bypass for native password fields
+                if is_password {
+                    if let Some(handle) = entry.pending_llm.take() {
+                        handle.abort();
+                    }
+                    if let Some(handle) = entry.pending_semantic.take() {
+                        handle.abort();
+                    }
+                    entry.async_update = None;
+                    entry.engine.set_password_field(true);
+                    state.telemetry.record_password_bypass();
+                    return DaemonResponse::Action {
+                        action: EngineAction::PassThrough {
+                            mode_badge: "隐私直通".to_string(),
+                            llm_trigger: None,
+                            semantic_trigger: None,
+                        },
+                    };
+                } else if entry.engine.is_password_field() {
+                    entry.engine.set_password_field(false);
+                }
 
                 if let Some(win) = maybe_win {
                     if entry.engine.ctx.window != win && entry.engine.active_raw().is_empty() {
                         entry.engine.set_window(win);
                     }
-                }
-
-                // Pure modifier keydowns (Alt_L, Shift_L, Ctrl_L, Super_L) must not abort in-flight
-                // async tasks or clear staged semantic suggestions/hints.
-                if zeta_core::keysym::is_modifier(keyval) {
-                    return DaemonResponse::Action {
-                        action: EngineAction::PassThrough {
-                            mode_badge: String::new(),
-                            llm_trigger: None,
-                            semantic_trigger: None,
-                        },
-                    };
                 }
 
                 // Cancel any in-flight L2 or semantic verification request immediately on new keystroke
@@ -337,10 +923,53 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
                 }
                 entry.async_update = None;
 
-                let ev = KeyEvent { keyval, modifiers };
-                let action = entry.engine.process_key(&ev, surrounding_before.as_deref());
+                let had_pending_suggestion = entry.engine.pending_suggestion().is_some();
+                let was_semantic_fix = entry.engine.last_commit_was_semantic_fix();
+                let was_picker_active = entry.engine.is_stream_picker_active();
 
-                // Schedule debounced async L2 inference for BOTH PreeditPopup and StreamReplace modes
+                let ev = KeyEvent { keyval, modifiers };
+                let t0 = Instant::now();
+                let action = entry.engine.process_key(&ev, surrounding_before.as_deref());
+                let elapsed_us = t0.elapsed().as_micros() as u64;
+
+                // Record local zero-plaintext telemetry
+                let (is_passthrough, is_stream_replace, is_undo_flip, is_picker_commit) =
+                    match &action {
+                        EngineAction::PassThrough { .. } => (true, false, false, false),
+                        EngineAction::UpdatePreedit { .. } => (false, false, false, false),
+                        EngineAction::Commit {
+                            delete_before_chars,
+                            is_undo_flip,
+                            candidates,
+                            ..
+                        } => (
+                            false,
+                            *delete_before_chars > 0 && !*is_undo_flip && candidates.is_empty(),
+                            *is_undo_flip,
+                            !candidates.is_empty() || was_picker_active,
+                        ),
+                    };
+                state.telemetry.record_key_event(
+                    is_passthrough,
+                    elapsed_us,
+                    is_stream_replace,
+                    is_undo_flip,
+                );
+                if is_picker_commit {
+                    state.telemetry.record_tab_pick();
+                }
+                if had_pending_suggestion {
+                    if entry.engine.last_commit_was_semantic_fix() && !is_passthrough {
+                        state.telemetry.record_semantic_accept();
+                    } else {
+                        state.telemetry.record_semantic_ignore();
+                    }
+                }
+                if is_undo_flip && was_semantic_fix {
+                    state.telemetry.record_semantic_undo();
+                }
+
+                // Schedule debounced async L2 inference
                 let maybe_trigger = match &action {
                     EngineAction::UpdatePreedit { llm_trigger, .. }
                     | EngineAction::PassThrough { llm_trigger, .. } => llm_trigger.clone(),
@@ -355,21 +984,36 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
                     } => semantic_trigger.clone(),
                     EngineAction::UpdatePreedit { .. } => None,
                 };
+
                 if let Some(trig) = maybe_trigger {
-                    if state.llm.is_enabled() {
+                    if llm.is_enabled() {
                         let st = state.clone();
+                        let llm_c = llm.clone();
                         let sid = session_id.clone();
-                        let debounce = Duration::from_millis(state.config.llm.debounce_ms);
+                        let debounce = Duration::from_millis(cfg.llm.debounce_ms);
+                        let sv_max_req = cfg.llm.semantic_verifier.daily_max_requests;
+                        let sv_max_cost = cfg.llm.semantic_verifier.daily_max_cost_usd;
+                        let is_cloud = llm_c.is_profile_cloud(&cfg.llm.active_profile);
                         let join = tokio::spawn(async move {
                             tokio::time::sleep(debounce).await;
-                            match st.llm.infer(&trig, None, None).await {
+                            if is_cloud
+                                && st
+                                    .telemetry
+                                    .check_cloud_budget(sv_max_req, sv_max_cost)
+                                    .is_err()
+                            {
+                                return;
+                            }
+                            match llm_c.infer(&trig, None, None).await {
                                 Ok(outcome) => {
-                                    tracing::debug!(
-                                        rev = outcome.revision,
-                                        text = %outcome.text,
-                                        latency_ms = outcome.latency_ms,
-                                        "L2 async result ready"
-                                    );
+                                    st.telemetry.record_l2_result(outcome.latency_ms, true);
+                                    if outcome.is_cloud {
+                                        st.telemetry.record_cloud_usage(
+                                            &outcome.model,
+                                            outcome.prompt_tokens,
+                                            outcome.completion_tokens,
+                                        );
+                                    }
                                     let is_rewrite = outcome.strategy == LlmStrategy::Rewrite;
                                     let mut guard = st.sessions.lock().await;
                                     if let Some(sess) = guard.get_mut(&sid) {
@@ -395,7 +1039,11 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
                                         }
                                     }
                                 }
+                                Err(LlmError::PrivacyBlocked(reason)) => {
+                                    st.telemetry.record_privacy_block(&reason);
+                                }
                                 Err(e) => {
+                                    st.telemetry.record_l2_result(0, false);
                                     tracing::debug!(error = %e, "L2 async skipped/failed");
                                 }
                             }
@@ -406,23 +1054,41 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
 
                 // Schedule idle async high-intelligence sliding-window semantic verification
                 if let Some(sem_trig) = maybe_semantic {
-                    if state.llm.is_semantic_verifier_enabled() {
+                    if llm.is_semantic_verifier_enabled() {
                         let st = state.clone();
+                        let llm_c = llm.clone();
                         let sid = session_id.clone();
-                        let sv_cfg = state.config.llm.semantic_verifier.clone();
+                        let sv_cfg = cfg.llm.semantic_verifier.clone();
                         let idle = Duration::from_millis(sv_cfg.idle_ms);
+                        let is_cloud = llm_c.is_profile_cloud(&sv_cfg.profile);
                         let join = tokio::spawn(async move {
                             tokio::time::sleep(idle).await;
-                            match st.llm.verify_semantic(&sem_trig).await {
+                            if is_cloud
+                                && let Err(reason) = st.telemetry.check_cloud_budget(
+                                    sv_cfg.daily_max_requests,
+                                    sv_cfg.daily_max_cost_usd,
+                                )
+                            {
+                                tracing::warn!(reason = %reason, "semantic verifier paused by daily cloud budget guardrail");
+                                return;
+                            }
+                            st.telemetry.record_semantic_trigger();
+                            match llm_c.verify_semantic(&sem_trig).await {
                                 Ok(outcome) => {
-                                    tracing::debug!(
-                                        rev = outcome.revision,
-                                        fix = ?outcome.fix,
-                                        latency_ms = outcome.latency_ms,
-                                        profile = %outcome.provider_profile,
-                                        "semantic verifier finished"
-                                    );
+                                    if outcome.is_cloud {
+                                        st.telemetry.record_cloud_usage(
+                                            &outcome.model,
+                                            outcome.prompt_tokens,
+                                            outcome.completion_tokens,
+                                        );
+                                    }
                                     let Some((tok_id, replacement)) = outcome.fix else {
+                                        st.telemetry.record_semantic_outcome(
+                                            outcome.latency_ms,
+                                            false,
+                                            false,
+                                            true,
+                                        );
                                         return;
                                     };
                                     let mut guard = st.sessions.lock().await;
@@ -434,10 +1100,22 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
                                         tok_id,
                                         replacement,
                                     ) else {
+                                        st.telemetry.record_semantic_outcome(
+                                            outcome.latency_ms,
+                                            false,
+                                            false,
+                                            true,
+                                        );
                                         return;
                                     };
                                     match sv_cfg.apply_mode {
                                         SemanticApplyMode::Suggest => {
+                                            st.telemetry.record_semantic_outcome(
+                                                outcome.latency_ms,
+                                                true,
+                                                false,
+                                                true,
+                                            );
                                             sess.async_update =
                                                 Some(DaemonResponse::SemanticHint {
                                                     revision: sugg.revision,
@@ -455,6 +1133,12 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
                                                 ..
                                             }) = sess.engine.accept_pending_suggestion(None)
                                             {
+                                                st.telemetry.record_semantic_outcome(
+                                                    outcome.latency_ms,
+                                                    true,
+                                                    true,
+                                                    true,
+                                                );
                                                 sess.async_update =
                                                     Some(DaemonResponse::AsyncCommit {
                                                         revision: outcome.revision,
@@ -468,7 +1152,11 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
                                         }
                                     }
                                 }
+                                Err(LlmError::PrivacyBlocked(reason)) => {
+                                    st.telemetry.record_privacy_block(&reason);
+                                }
                                 Err(e) => {
+                                    st.telemetry.record_semantic_outcome(0, false, false, false);
                                     tracing::debug!(error = %e, "semantic verifier skipped/failed");
                                 }
                             }

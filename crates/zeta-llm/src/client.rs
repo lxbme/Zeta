@@ -37,6 +37,10 @@ pub struct LlmOutcome {
     pub text: String,
     pub strategy: LlmStrategy,
     pub provider_profile: String,
+    pub model: String,
+    pub is_cloud: bool,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
     pub latency_ms: u64,
 }
 
@@ -45,7 +49,17 @@ pub struct SemanticVerifyOutcome {
     pub revision: u64,
     pub fix: Option<(u64, String)>,
     pub provider_profile: String,
+    pub model: String,
+    pub is_cloud: bool,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
     pub latency_ms: u64,
+}
+
+struct RawCallReply {
+    text: String,
+    prompt_tokens: u64,
+    completion_tokens: u64,
 }
 
 pub struct LlmClient {
@@ -82,6 +96,49 @@ impl LlmClient {
         sv.enabled && sv.profile != "disabled" && self.config.profiles.contains_key(&sv.profile)
     }
 
+    pub fn is_profile_cloud(&self, profile_name: &str) -> bool {
+        self.config
+            .profiles
+            .get(profile_name)
+            .is_some_and(|p| !p.is_local && !crate::privacy::is_loopback_url(&p.base_url))
+    }
+
+    /// Lightweight connectivity & credential check for `zeta-cli doctor` and GUI health panel.
+    pub async fn probe_profile(&self, profile_name: &str) -> Result<String, LlmError> {
+        let profile = self
+            .config
+            .profiles
+            .get(profile_name)
+            .ok_or_else(|| LlmError::ProfileNotFound(profile_name.to_string()))?;
+        let key = resolve_api_key(profile)?;
+        let base = profile.base_url.trim_end_matches('/');
+        let url = match profile.kind {
+            LlmProviderKind::Ollama => format!("{base}/api/tags"),
+            LlmProviderKind::LocalLlamaCpp | LlmProviderKind::OpenAiCompat => {
+                if base.ends_with("/chat/completions") {
+                    base.trim_end_matches("/chat/completions").to_string() + "/models"
+                } else {
+                    format!("{base}/models")
+                }
+            }
+        };
+        let mut req = self.http.get(&url).timeout(Duration::from_secs(4));
+        if let Some(k) = key {
+            req = req.bearer_auth(k);
+        }
+        let start = Instant::now();
+        let resp = req.send().await?;
+        let status = resp.status();
+        let ms = start.elapsed().as_millis();
+        if status.is_success() {
+            Ok(format!("reachable ({ms}ms, model={})", profile.model))
+        } else {
+            Err(LlmError::BadResponse(format!(
+                "HTTP {status} from {url} ({ms}ms)"
+            )))
+        }
+    }
+
     pub async fn verify_semantic(
         &self,
         trigger: &SemanticVerifyTrigger,
@@ -115,8 +172,9 @@ impl LlmClient {
         }
 
         let user_prompt = build_semantic_verify_prompt(trigger);
+        let is_cloud = !profile.is_local && !crate::privacy::is_loopback_url(&profile.base_url);
         let start = Instant::now();
-        let raw_reply = match profile.kind {
+        let reply = match profile.kind {
             LlmProviderKind::LocalLlamaCpp => {
                 self.call_openai_compat(profile, SEMANTIC_VERIFY_SYSTEM_PROMPT, &user_prompt, 32, true)
                     .await?
@@ -131,12 +189,16 @@ impl LlmClient {
             }
         };
         let latency_ms = start.elapsed().as_millis() as u64;
-        let fix = parse_semantic_verify_response(&raw_reply, trigger);
+        let fix = parse_semantic_verify_response(&reply.text, trigger);
 
         Ok(SemanticVerifyOutcome {
             revision: trigger.revision,
             fix,
             provider_profile: profile_name.clone(),
+            model: profile.model.clone(),
+            is_cloud,
+            prompt_tokens: reply.prompt_tokens,
+            completion_tokens: reply.completion_tokens,
             latency_ms,
         })
     }
@@ -189,8 +251,9 @@ impl LlmClient {
             LlmStrategy::Rewrite => (REWRITE_SYSTEM_PROMPT, build_rewrite_prompt(trigger), 32u32),
         };
 
+        let is_cloud = !profile.is_local && !crate::privacy::is_loopback_url(&profile.base_url);
         let start = Instant::now();
-        let raw_reply = match profile.kind {
+        let reply = match profile.kind {
             LlmProviderKind::LocalLlamaCpp => {
                 self.call_openai_compat(profile, system_prompt, &user_prompt, max_tokens, true)
                     .await?
@@ -207,16 +270,20 @@ impl LlmClient {
         let latency_ms = start.elapsed().as_millis() as u64;
 
         let parsed = match strategy {
-            LlmStrategy::Rerank => parse_rerank_response(&raw_reply, &rerank_options),
-            LlmStrategy::Rewrite => parse_rewrite_response(&raw_reply),
+            LlmStrategy::Rerank => parse_rerank_response(&reply.text, &rerank_options),
+            LlmStrategy::Rewrite => parse_rewrite_response(&reply.text),
         }
-        .ok_or_else(|| LlmError::BadResponse(format!("unparseable reply: {raw_reply:?}")))?;
+        .ok_or_else(|| LlmError::BadResponse(format!("unparseable reply: {:?}", reply.text)))?;
 
         Ok(LlmOutcome {
             revision: trigger.revision,
             text: parsed,
             strategy,
             provider_profile: profile_name.to_string(),
+            model: profile.model.clone(),
+            is_cloud,
+            prompt_tokens: reply.prompt_tokens,
+            completion_tokens: reply.completion_tokens,
             latency_ms,
         })
     }
@@ -228,7 +295,7 @@ impl LlmClient {
         user_prompt: &str,
         max_tokens: u32,
         cache_prompt: bool,
-    ) -> Result<String, LlmError> {
+    ) -> Result<RawCallReply, LlmError> {
         let base = profile.base_url.trim_end_matches('/');
         let url = if base.ends_with("/chat/completions") {
             base.to_string()
@@ -274,8 +341,19 @@ impl LlmClient {
         let payload: Value = resp.json().await?;
         let text = payload["choices"][0]["message"]["content"]
             .as_str()
-            .ok_or_else(|| LlmError::BadResponse(payload.to_string()))?;
-        Ok(text.to_string())
+            .ok_or_else(|| LlmError::BadResponse(payload.to_string()))?
+            .to_string();
+        let prompt_tokens = payload["usage"]["prompt_tokens"]
+            .as_u64()
+            .unwrap_or_else(|| ((system_prompt.len() + user_prompt.len()) as u64 / 3).max(1));
+        let completion_tokens = payload["usage"]["completion_tokens"]
+            .as_u64()
+            .unwrap_or_else(|| (text.len() as u64 / 3).max(1));
+        Ok(RawCallReply {
+            text,
+            prompt_tokens,
+            completion_tokens,
+        })
     }
 
     async fn call_ollama(
@@ -284,7 +362,7 @@ impl LlmClient {
         system_prompt: &str,
         user_prompt: &str,
         max_tokens: u32,
-    ) -> Result<String, LlmError> {
+    ) -> Result<RawCallReply, LlmError> {
         let base = profile.base_url.trim_end_matches('/');
         let url = format!("{base}/api/chat");
 
@@ -312,8 +390,19 @@ impl LlmClient {
         let payload: Value = resp.json().await?;
         let text = payload["message"]["content"]
             .as_str()
-            .ok_or_else(|| LlmError::BadResponse(payload.to_string()))?;
-        Ok(text.to_string())
+            .ok_or_else(|| LlmError::BadResponse(payload.to_string()))?
+            .to_string();
+        let prompt_tokens = payload["prompt_eval_count"]
+            .as_u64()
+            .unwrap_or_else(|| ((system_prompt.len() + user_prompt.len()) as u64 / 3).max(1));
+        let completion_tokens = payload["eval_count"]
+            .as_u64()
+            .unwrap_or_else(|| (text.len() as u64 / 3).max(1));
+        Ok(RawCallReply {
+            text,
+            prompt_tokens,
+            completion_tokens,
+        })
     }
 }
 

@@ -86,12 +86,27 @@ pub struct ZetaEngine {
     next_token_id: u64,
     /// Pending suggestion produced by the async high-intelligence semantic verifier (`suggest` mode).
     pending_suggestion: Option<SemanticSuggestion>,
+    /// True when the active input field carries native OS/toolkit `Password` capability.
+    /// Enforces hard L0 pass-through with zero buffering and zero LLM/cloud traffic.
+    is_password_field: bool,
+    /// Tracks whether `last_commit` came from a semantic fix so `Alt+Backspace` can record `semantic_undos`.
+    last_commit_was_semantic_fix: bool,
 }
 
 impl ZetaEngine {
     pub fn new(
         config: ZetaConfig,
         pinyin: Arc<dyn PinyinEngine>,
+        memory: Arc<MemoryStore>,
+    ) -> Self {
+        let lexicon = Arc::new(EnglishLexicon::from_config(&config));
+        Self::new_with_lexicon(config, pinyin, lexicon, memory)
+    }
+
+    pub fn new_with_lexicon(
+        config: ZetaConfig,
+        pinyin: Arc<dyn PinyinEngine>,
+        lexicon: Arc<EnglishLexicon>,
         memory: Arc<MemoryStore>,
     ) -> Self {
         let undo_flip_combo = KeyCombo::parse(&config.shortcuts.undo_flip)
@@ -103,7 +118,6 @@ impl ZetaEngine {
         let accept_semantic_combo = KeyCombo::parse(&config.llm.semantic_verifier.accept_shortcut)
             .unwrap_or_else(|_| KeyCombo::parse("Alt+Return").unwrap());
 
-        let lexicon = Arc::new(EnglishLexicon::from_config(&config));
         Self {
             config,
             ctx: ContextTracker::default(),
@@ -128,7 +142,56 @@ impl ZetaEngine {
             semantic_window: VecDeque::new(),
             next_token_id: 1,
             pending_suggestion: None,
+            is_password_field: false,
+            last_commit_was_semantic_fix: false,
         }
+    }
+
+    /// Atomically applies hot-reloaded configuration and user lexicon without losing
+    /// active typing state or 30-minute session correction memory.
+    pub fn apply_hot_reload(&mut self, config: ZetaConfig, lexicon: Arc<EnglishLexicon>) {
+        if let Ok(c) = KeyCombo::parse(&config.shortcuts.undo_flip) {
+            self.undo_flip_combo = c;
+        }
+        if let Ok(c) = KeyCombo::parse(&config.shortcuts.toggle_candidate_lang) {
+            self.toggle_lang_combo = c;
+        }
+        if let Ok(c) = KeyCombo::parse(&config.shortcuts.commit_raw_english) {
+            self.commit_raw_combo = c;
+        }
+        if let Ok(c) = KeyCombo::parse(&config.llm.semantic_verifier.accept_shortcut) {
+            self.accept_semantic_combo = c;
+        }
+        let win = self.ctx.window.clone();
+        self.ctx.set_window(win, &config.context);
+        self.config = config;
+        self.lexicon = lexicon;
+        if !self.config.llm.semantic_verifier.enabled {
+            self.pending_suggestion = None;
+        }
+    }
+
+    pub fn set_password_field(&mut self, is_password: bool) {
+        self.is_password_field = is_password;
+        if is_password {
+            self.clear_active_composition();
+            self.semantic_window.clear();
+            self.pending_suggestion = None;
+            self.last_commit = None;
+            self.ctx.line_buf.reset_all();
+        }
+    }
+
+    pub fn is_password_field(&self) -> bool {
+        self.is_password_field
+    }
+
+    pub fn last_commit_was_semantic_fix(&self) -> bool {
+        self.last_commit_was_semantic_fix
+    }
+
+    pub fn is_stream_picker_active(&self) -> bool {
+        self.stream_picker_active
     }
 
     pub fn effective_input_mode(&self) -> InputMode {
@@ -203,6 +266,16 @@ impl ZetaEngine {
         event: &KeyEvent,
         surrounding_before: Option<&str>,
     ) -> EngineAction {
+        // Hard L0 privacy bypass for OS/toolkit-flagged password input fields:
+        // never buffer keystrokes, never trigger L1/L2/semantic LLM, never touch memory.
+        if self.is_password_field {
+            return EngineAction::PassThrough {
+                mode_badge: "隐私直通".to_string(),
+                llm_trigger: None,
+                semantic_trigger: None,
+            };
+        }
+
         // Pure modifier keydowns (Alt_L, Shift_L, Ctrl_L, Super_L) must NEVER cancel
         // pending semantic suggestions, active picker bars, or ongoing composition!
         if keysym::is_modifier(event.keyval) {
@@ -583,6 +656,7 @@ impl ZetaEngine {
         self.manual_backspace_count = 0;
         self.recently_deleted = None;
         self.stream_picker_active = false;
+        self.last_commit_was_semantic_fix = false;
         self.last_commit = Some(LastCommit {
             committed_text: committed.clone(),
             raw_input: raw,
@@ -1159,6 +1233,7 @@ impl ZetaEngine {
             self.record_semantic_token(&raw_input, &text, None, &alternatives, chosen_lang);
         }
 
+        self.last_commit_was_semantic_fix = false;
         self.last_commit = Some(LastCommit {
             committed_text: text.clone(),
             raw_input,
@@ -1655,6 +1730,7 @@ impl ZetaEngine {
         self.record_session_correction(&sugg.raw_input, &sugg.replacement_text, new_lang);
 
         // Allow Alt+Backspace to immediately revert this semantic fix if desired
+        self.last_commit_was_semantic_fix = true;
         self.last_commit = Some(LastCommit {
             committed_text: sugg.full_replacement.clone(),
             raw_input: sugg.raw_input.clone(),
@@ -2434,5 +2510,74 @@ mod tests {
             .expect("full-length homophone replacement should be accepted");
         assert_eq!(ok.full_replacement, "一键撤回");
         assert_eq!(ok.delete_before_chars, 4);
+    }
+
+    #[test]
+    fn password_field_enforces_hard_l0_passthrough_and_zero_buffering() {
+        let mut cfg = ZetaConfig::default();
+        cfg.general.input_mode = InputMode::StreamReplace;
+        cfg.llm.semantic_verifier.enabled = true;
+        let mut engine = ZetaEngine::new(
+            cfg,
+            Arc::new(MockPinyinEngine::default()),
+            Arc::new(MemoryStore::open_in_memory().unwrap()),
+        );
+        engine.set_window(WindowInfo {
+            app_class: "firefox".into(),
+            app_title: "Login".into(),
+        });
+        engine.set_password_field(true);
+
+        for ch in "nihao ".chars() {
+            let ev = if ch == ' ' {
+                KeyEvent::special(keysym::SPACE, KeyModifiers::none())
+            } else {
+                KeyEvent::from_char(ch)
+            };
+            match engine.process_key(&ev, Some("secret")) {
+                EngineAction::PassThrough {
+                    mode_badge,
+                    llm_trigger,
+                    semantic_trigger,
+                } => {
+                    assert_eq!(mode_badge, "隐私直通");
+                    assert!(llm_trigger.is_none());
+                    assert!(semantic_trigger.is_none());
+                }
+                other => panic!("password field must hard-passthrough, got {other:?}"),
+            }
+        }
+        assert!(engine.active_raw().is_empty());
+        assert!(engine.ctx.line_buf.prefix_context(64).is_empty());
+    }
+
+    #[test]
+    fn hot_reload_updates_mode_without_losing_session_memory() {
+        let mut cfg = ZetaConfig::default();
+        cfg.general.input_mode = InputMode::StreamReplace;
+        let mut engine = ZetaEngine::new(
+            cfg.clone(),
+            Arc::new(MockPinyinEngine::default()),
+            Arc::new(MemoryStore::open_in_memory().unwrap()),
+        );
+        engine.set_window(WindowInfo {
+            app_class: "firefox".into(),
+            app_title: "Chat".into(),
+        });
+
+        let _ = type_str(&mut engine, "nihao ");
+        let _ = engine.process_key(&KeyEvent::special(keysym::TAB, KeyModifiers::none()), None);
+        assert!(engine.recent_glossary(5).iter().any(|g| g == "nihao->拟好"));
+
+        let mut new_cfg = cfg;
+        new_cfg.general.input_mode = InputMode::PreeditPopup;
+        let new_lex = Arc::new(EnglishLexicon::from_config(&new_cfg));
+        engine.apply_hot_reload(new_cfg, new_lex);
+
+        assert_eq!(engine.effective_input_mode(), InputMode::PreeditPopup);
+        assert!(
+            engine.recent_glossary(5).iter().any(|g| g == "nihao->拟好"),
+            "hot reload must preserve 30m session corrections"
+        );
     }
 }

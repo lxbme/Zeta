@@ -8,7 +8,7 @@
 
 ---
 
-## Phase 2 — Core Interaction Overhaul & Semantic Intelligence (In Progress)
+## Phase 2 — Core Interaction Overhaul & Semantic Intelligence (Completed)
 
 ### Phase 2.1: Daily Usability Fixes (Completed — `ecba913`)
 1. **Inline Code Expression State Machine**:
@@ -47,11 +47,22 @@
    - `cargo test --workspace`: **32/32 passed**
    - Regression benchmarks (`rime_ice`): `cases.json` (**10/10**), `cases_phrases.json` (**18/18**), `cases_phase2.json --stream` (**8/8**) — **36/36 (100%)**, L1 sync P50 ~0.7–1.2ms.
 
-### Phase 2.3: Observability & Hot Reload (Next)
-- Config & user lexicon hot reload without restarting `zeta-daemon`
-- `zeta-cli stats` for L0/L1/L2/semantic hit rates, latency distributions, and correction rate
-- 50+ regression benchmark suite (including multi-syllable homophone & semantic verification cases)
-- Evaluate toggling `semantic_verifier.apply_mode = "auto_apply"` after real-world `suggest` soak testing
+### Phase 2.3: Productization Core & Unified Control Plane (Completed)
+Architectural principle: **One Control Plane, Many Frontends** — all observability, diagnostics, hot reload, runtime switching, memory management, and asset initialization live behind a versioned RPC & library API (`crates/zeta-protocol` + `zeta-daemon`), shared identically by `zeta-cli` (with `--json`) and the Phase 3 Desktop GUI.
+
+1. **Wave 1 — Shared Versioned Protocol, Native Password Bypass & Daemon Lifecycle**:
+   - Extracted `crates/zeta-protocol` (`PROTOCOL_VERSION = 1`, typed control-plane RPCs: `ReloadConfig`, `GetStats`, `ResetStats`, `Doctor`, `GetConfig`, `UpdateRuntimeConfig`, `ListMemory`, `ForgetMemory`, `ClearMemory`, `CloseSession`).
+   - Added Fcitx5 `CapabilityFlag::Password` (`is_password`) bypass in `frontends/fcitx5-zeta`, `zeta-daemon`, and `zeta-core`: hard L0 pass-through (`隐私直通`), zero buffering, zero surrounding-text read, zero LLM/cloud calls, tracked in privacy metrics.
+   - Added `CloseSession` RPC + 30-min idle-session LRU reaper (`MAX_ACTIVE_SESSIONS = 64`) in `zeta-daemon`.
+   - Abstracted `hyprland.rs` behind cross-platform `WindowTracker` trait (`HyprlandTracker`, `NoopWindowTracker`, ready for Sway/Niri/macOS/Windows).
+2. **Wave 2 — Atomic Hot Reload, Local Telemetry & Cloud Cost Guardrails**:
+   - Implemented atomic validate-then-swap hot reload for `config.toml`, `user_words.txt`, and `LlmClient` via `ReloadConfig` RPC, `SIGHUP`, and 2s mtime file watcher without dropping active sessions or 30-min session corrections; invalid configs preserve previous state and report `last_reload_error`.
+   - Added live runtime toggles (`input_mode`, `semantic_verifier.enabled`, `semantic_verifier.apply_mode`, `llm.active_profile`) with optional atomic persistence back to `config.toml`.
+   - Added zero-plaintext local telemetry (`zeta-core::telemetry::TelemetryStore`, persisted to `stats.json`): L0/L1/L2/semantic counts & P50/P99 latencies, semantic suggestion accept/ignore/undo rates, privacy block breakdown, and daily cloud request/token/USD soft circuit breaker (`daily_max_requests = 1500`, `daily_max_cost_usd = $0.50`).
+3. **Wave 3 — Product Operations CLI (`--json`), Asset Bootstrapper, 56-Case Regression Suite & CI**:
+   - Shipped `zeta-cli stats [--json] [--reset]`, `zeta-cli doctor [--json]`, `zeta-cli reload`, `zeta-cli mode <stream|popup> [--persist]`, `zeta-cli semantic <suggest|auto|off> [--persist]`, and `zeta-cli init [--check] [--json]`.
+   - Expanded regression benchmarks to **56 real-world cases** (`cases.json` 10 + `cases_phrases.json` 18 + `cases_phase2.json` 8 + `cases_phase23_regression.json` 20) — **56/56 (100%)** and fixed `std::vec::Vec` multi-segment scope chain pass-through.
+   - Added `.github/workflows/ci.yml` (`cargo test --workspace` + release build + offline regression gate); unit tests at **37/37 passed**.
 
 ---
 

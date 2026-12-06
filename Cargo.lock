@@ -1814,12 +1814,14 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "dirs",
  "serde",
  "serde_json",
  "tokio",
  "tracing",
  "zeta-core",
  "zeta-llm",
+ "zeta-protocol",
  "zeta-rime",
 ]
 
@@ -1831,6 +1833,7 @@ dependencies = [
  "dirs",
  "rusqlite",
  "serde",
+ "serde_json",
  "toml",
 ]
 
@@ -1847,6 +1850,7 @@ dependencies = [
  "tracing-subscriber",
  "zeta-core",
  "zeta-llm",
+ "zeta-protocol",
  "zeta-rime",
 ]
 
@@ -1862,6 +1866,15 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
+ "zeta-core",
+]
+
+[[package]]
+name = "zeta-protocol"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
  "zeta-core",
 ]
 

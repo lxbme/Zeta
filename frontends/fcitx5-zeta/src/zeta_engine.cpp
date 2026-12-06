@@ -73,11 +73,13 @@ std::optional<std::string> ZetaEngine::surroundingBeforeFor(fcitx::InputContext 
 void ZetaEngine::activate(const fcitx::InputMethodEntry &,
                           fcitx::InputContextEvent &event) {
     auto *ic = event.inputContext();
+    bool is_password = ic->capabilityFlags().test(fcitx::CapabilityFlag::Password);
     nlohmann::json req = {
         {"op", "focus_in"},
         {"session_id", sessionIdFor(ic)},
         {"app_class", ic->program()},
         {"app_title", ""},
+        {"is_password", is_password},
     };
     client_.request(req);
 }
@@ -336,11 +338,14 @@ void ZetaEngine::keyEvent(const fcitx::InputMethodEntry &,
     const auto key = keyEvent.key();
     const auto states = key.states();
     const std::string sid = sessionIdFor(ic);
+    const bool is_password = ic->capabilityFlags().test(fcitx::CapabilityFlag::Password);
 
+    // Hardware-level privacy fast-path: never send surrounding text or buffer password fields!
     nlohmann::json req = {
         {"op", "key_event"},
         {"session_id", sid},
         {"keyval", static_cast<uint32_t>(key.sym())},
+        {"is_password", is_password},
         {"modifiers",
          {
              {"shift", states.test(fcitx::KeyState::Shift)},
@@ -353,8 +358,10 @@ void ZetaEngine::keyEvent(const fcitx::InputMethodEntry &,
     if (!ic->program().empty()) {
         req["app_class"] = ic->program();
     }
-    if (auto sb = surroundingBeforeFor(ic)) {
-        req["surrounding_before"] = *sb;
+    if (!is_password) {
+        if (auto sb = surroundingBeforeFor(ic)) {
+            req["surrounding_before"] = *sb;
+        }
     }
 
     auto resp = client_.request(req);

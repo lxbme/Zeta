@@ -329,6 +329,10 @@ pub struct SemanticVerifierConfig {
     pub max_editable_tokens: usize,
     /// Shortcut to accept a pending semantic suggestion (default: `"Alt+Return"`).
     pub accept_shortcut: String,
+    /// Soft daily cap on cloud semantic requests (0 = unlimited).
+    pub daily_max_requests: u32,
+    /// Soft daily cap on estimated cloud USD spend (0.0 = unlimited).
+    pub daily_max_cost_usd: f64,
 }
 
 impl Default for SemanticVerifierConfig {
@@ -341,6 +345,8 @@ impl Default for SemanticVerifierConfig {
             window_chars: 200,
             max_editable_tokens: 3,
             accept_shortcut: "Alt+Return".to_string(),
+            daily_max_requests: 1500,
+            daily_max_cost_usd: 0.50,
         }
     }
 }
@@ -411,10 +417,14 @@ impl Default for LlmConfig {
 }
 
 impl ZetaConfig {
+    pub fn default_config_path() -> Option<PathBuf> {
+        dirs::config_dir().map(|d| d.join("zeta/config.toml"))
+    }
+
     pub fn load_or_default(path: Option<&Path>) -> Result<Self> {
         let candidate = match path {
             Some(p) => Some(p.to_path_buf()),
-            None => dirs::config_dir().map(|d| d.join("zeta/config.toml")),
+            None => Self::default_config_path(),
         };
         if let Some(p) = candidate {
             if p.exists() {
@@ -422,10 +432,77 @@ impl ZetaConfig {
                     .with_context(|| format!("reading config {}", p.display()))?;
                 let cfg: Self = toml::from_str(&raw)
                     .with_context(|| format!("parsing config {}", p.display()))?;
+                cfg.validate()?;
                 return Ok(cfg);
             }
         }
         Ok(Self::default())
+    }
+
+    /// Validates shortcut syntax and profile references before applying or hot-reloading.
+    pub fn validate(&self) -> Result<()> {
+        KeyCombo::parse(&self.shortcuts.undo_flip)
+            .with_context(|| format!("invalid shortcuts.undo_flip '{}'", self.shortcuts.undo_flip))?;
+        KeyCombo::parse(&self.shortcuts.toggle_candidate_lang).with_context(|| {
+            format!(
+                "invalid shortcuts.toggle_candidate_lang '{}'",
+                self.shortcuts.toggle_candidate_lang
+            )
+        })?;
+        KeyCombo::parse(&self.shortcuts.commit_raw_english).with_context(|| {
+            format!(
+                "invalid shortcuts.commit_raw_english '{}'",
+                self.shortcuts.commit_raw_english
+            )
+        })?;
+        KeyCombo::parse(&self.llm.semantic_verifier.accept_shortcut).with_context(|| {
+            format!(
+                "invalid llm.semantic_verifier.accept_shortcut '{}'",
+                self.llm.semantic_verifier.accept_shortcut
+            )
+        })?;
+        if self.llm.active_profile != "disabled"
+            && !self.llm.profiles.contains_key(&self.llm.active_profile)
+        {
+            anyhow::bail!(
+                "llm.active_profile '{}' not found in [llm.profiles]",
+                self.llm.active_profile
+            );
+        }
+        if self.llm.semantic_verifier.enabled
+            && self.llm.semantic_verifier.profile != "disabled"
+            && !self
+                .llm
+                .profiles
+                .contains_key(&self.llm.semantic_verifier.profile)
+        {
+            anyhow::bail!(
+                "llm.semantic_verifier.profile '{}' not found in [llm.profiles]",
+                self.llm.semantic_verifier.profile
+            );
+        }
+        Ok(())
+    }
+
+    pub fn save_to(&self, path: &Path) -> Result<()> {
+        self.validate()?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("creating config dir {}", parent.display()))?;
+        }
+        let body = toml::to_string_pretty(self).context("serializing ZetaConfig to TOML")?;
+        let tmp = path.with_extension("toml.tmp");
+        std::fs::write(&tmp, body).with_context(|| format!("writing temp config {}", tmp.display()))?;
+        std::fs::rename(&tmp, path)
+            .with_context(|| format!("atomically saving config {}", path.display()))?;
+        Ok(())
+    }
+
+    pub fn resolved_stats_path(&self) -> PathBuf {
+        if let Some(data_dir) = dirs::data_local_dir() {
+            return data_dir.join("zeta/stats.json");
+        }
+        PathBuf::from("/tmp/zeta-stats.json")
     }
 
     pub fn resolved_socket_path(&self) -> PathBuf {

@@ -1,0 +1,38 @@
+name: Zeta CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-test-and-bench:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system build dependencies (librime)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y librime-dev pkg-config cmake g++
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace unit tests
+        run: cargo test --workspace
+
+      - name: Build release binaries
+        run: cargo build --release
+
+      - name: Run offline regression benchmarks (mock pinyin)
+        run: |
+          ./target/release/zeta-cli --mock-pinyin bench -f benchmarks/cases.json
+          ./target/release/zeta-cli --mock-pinyin bench -f benchmarks/cases_phase2.json --stream

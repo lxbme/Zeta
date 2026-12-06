@@ -6,10 +6,12 @@ edition.workspace = true
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+dirs.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 zeta-core = { path = "../zeta-core" }
+zeta-protocol = { path = "../zeta-protocol" }
 zeta-rime = { path = "../zeta-rime" }
 zeta-llm = { path = "../zeta-llm" }

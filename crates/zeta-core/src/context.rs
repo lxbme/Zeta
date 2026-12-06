@@ -680,10 +680,13 @@ pub fn line_in_inline_code_expr(line: &str) -> bool {
             {
                 return true;
             }
-            // Member/scope/path access immediately following an ASCII identifier (e.g. `foo.`, `std::`, `obj->`)
-            if (last_word.ends_with("::") || last_word.ends_with("->"))
+            // Member/scope/path chain immediately following an ASCII identifier (e.g. `std::vec::Vec`, `obj->field`)
+            if (last_word.contains("::") || last_word.contains("->"))
                 && last_word.len() > 2
                 && last_word.as_bytes()[0].is_ascii_alphabetic()
+                && last_word.bytes().all(|b| {
+                    b.is_ascii_alphanumeric() || matches!(b, b'_' | b':' | b'-' | b'>' | b'.')
+                })
             {
                 return true;
             }

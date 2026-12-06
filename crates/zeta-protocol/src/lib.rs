@@ -1,0 +1,262 @@
+use serde::{Deserialize, Serialize};
+use zeta_core::{
+    Candidate, CandidateLang, EngineAction, InputMode, KeyModifiers, SemanticApplyMode,
+    StatsSnapshot,
+};
+
+/// Wire protocol version between `zeta-daemon` and all frontends / CLI / Phase 3 GUI.
+pub const PROTOCOL_VERSION: u32 = 1;
+
+fn default_memory_limit() -> usize {
+    50
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RuntimeConfigPatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_mode: Option<InputMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llm_active_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub semantic_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub semantic_apply_mode: Option<SemanticApplyMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub semantic_profile: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConfigSummary {
+    pub config_path: Option<String>,
+    pub input_mode: InputMode,
+    pub rime_schema: String,
+    pub llm_active_profile: String,
+    pub semantic_enabled: bool,
+    pub semantic_profile: String,
+    pub semantic_apply_mode: SemanticApplyMode,
+    pub daily_max_requests: u32,
+    pub daily_max_cost_usd: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_reload_error: Option<String>,
+    pub reload_count: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckSeverity {
+    Ok,
+    Warn,
+    Fail,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DoctorCheck {
+    pub id: String,
+    pub title: String,
+    pub status: CheckSeverity,
+    pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DoctorReport {
+    pub ok: bool,
+    pub protocol_version: u32,
+    pub daemon_version: String,
+    pub checks: Vec<DoctorCheck>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryEntryDto {
+    pub app_category: String,
+    pub sub_mode: String,
+    pub raw_input: String,
+    pub preferred_text: String,
+    pub preferred_lang: CandidateLang,
+    pub count: u32,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum DaemonRequest {
+    Ping,
+    Status,
+    FocusIn {
+        session_id: String,
+        #[serde(default)]
+        app_class: String,
+        #[serde(default)]
+        app_title: String,
+        #[serde(default)]
+        is_password: bool,
+    },
+    SetContext {
+        session_id: String,
+        app_class: String,
+        #[serde(default)]
+        app_title: String,
+        #[serde(default)]
+        is_password: bool,
+    },
+    KeyEvent {
+        session_id: String,
+        keyval: u32,
+        #[serde(default)]
+        modifiers: KeyModifiers,
+        #[serde(default)]
+        surrounding_before: Option<String>,
+        #[serde(default)]
+        app_class: Option<String>,
+        #[serde(default)]
+        app_title: Option<String>,
+        #[serde(default)]
+        is_password: bool,
+    },
+    PollAsync {
+        session_id: String,
+        revision: u64,
+    },
+    Reset {
+        session_id: String,
+    },
+    CloseSession {
+        session_id: String,
+    },
+    GetStats,
+    ResetStats,
+    ReloadConfig,
+    GetConfig,
+    UpdateRuntimeConfig {
+        patch: RuntimeConfigPatch,
+        #[serde(default)]
+        persist: bool,
+    },
+    Doctor,
+    ListMemory {
+        #[serde(default = "default_memory_limit")]
+        limit: usize,
+    },
+    ForgetMemory {
+        raw: String,
+    },
+    ClearMemory,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum DaemonResponse {
+    Pong {
+        protocol_version: u32,
+        version: String,
+        pinyin_engine: String,
+        llm_profile: String,
+    },
+    Status {
+        protocol_version: u32,
+        active_sessions: usize,
+        window_tracker: String,
+        hyprland_class: String,
+        hyprland_title: String,
+        pinyin_engine: String,
+        llm_profile: String,
+        input_mode: InputMode,
+        semantic_enabled: bool,
+        semantic_apply_mode: SemanticApplyMode,
+        cloud_budget_tripped: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last_reload_error: Option<String>,
+    },
+    Action {
+        action: EngineAction,
+    },
+    AsyncUpdate {
+        revision: u64,
+        preedit: String,
+        candidates: Vec<Candidate>,
+        selected_index: usize,
+        mode_badge: String,
+    },
+    SemanticHint {
+        revision: u64,
+        hint: String,
+        mode_badge: String,
+    },
+    AsyncCommit {
+        revision: u64,
+        text: String,
+        delete_before_chars: usize,
+        expected_suffix: String,
+        mode_badge: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hint: Option<String>,
+    },
+    Stats {
+        stats: StatsSnapshot,
+    },
+    Config {
+        config: ConfigSummary,
+    },
+    Reloaded {
+        ok: bool,
+        reload_count: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+        config: ConfigSummary,
+    },
+    Doctor {
+        report: DoctorReport,
+    },
+    MemoryList {
+        entries: Vec<MemoryEntryDto>,
+    },
+    MemoryModified {
+        deleted: usize,
+    },
+    NoUpdate,
+    Ok,
+    Error {
+        message: String,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backwards_compatible_key_event_without_is_password_deserializes() {
+        let json = r#"{"op":"key_event","session_id":"abc","keyval":97}"#;
+        let req: DaemonRequest = serde_json::from_str(json).unwrap();
+        match req {
+            DaemonRequest::KeyEvent {
+                session_id,
+                keyval,
+                is_password,
+                ..
+            } => {
+                assert_eq!(session_id, "abc");
+                assert_eq!(keyval, 97);
+                assert!(!is_password);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn runtime_config_patch_roundtrips() {
+        let req = DaemonRequest::UpdateRuntimeConfig {
+            patch: RuntimeConfigPatch {
+                input_mode: Some(InputMode::StreamReplace),
+                semantic_enabled: Some(true),
+                semantic_apply_mode: Some(SemanticApplyMode::AutoApply),
+                ..Default::default()
+            },
+            persist: true,
+        };
+        let encoded = serde_json::to_string(&req).unwrap();
+        let decoded: DaemonRequest = serde_json::from_str(&encoded).unwrap();
+        assert!(matches!(decoded, DaemonRequest::UpdateRuntimeConfig { persist: true, .. }));
+    }
+}

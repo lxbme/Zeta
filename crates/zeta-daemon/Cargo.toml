@@ -12,5 +12,6 @@ tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 zeta-core = { path = "../zeta-core" }
+zeta-protocol = { path = "../zeta-protocol" }
 zeta-rime = { path = "../zeta-rime" }
 zeta-llm = { path = "../zeta-llm" }

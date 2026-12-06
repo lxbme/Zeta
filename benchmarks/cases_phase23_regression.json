@@ -1,0 +1,162 @@
+[
+  {
+    "name": "English word `replace` must never split into `replac 额`",
+    "category": "english_integrity",
+    "app_class": "com.t3tools.T3Code",
+    "app_title": "Chat",
+    "keystrokes": "replace ",
+    "expected": "replace "
+  },
+  {
+    "name": "English phrase `hello world` stays completely untouched",
+    "category": "english_integrity",
+    "app_class": "com.t3tools.T3Code",
+    "app_title": "Chat",
+    "keystrokes": "hello world ",
+    "expected": "hello world "
+  },
+  {
+    "name": "Doubled-vowel English words stay English (`foo loop root see`)",
+    "category": "english_integrity",
+    "app_class": "firefox",
+    "app_title": "Chat",
+    "keystrokes": "foo loop root see ",
+    "expected": "foo loop root see "
+  },
+  {
+    "name": "Single-letter ASCII vowels never auto-replace in stream mode",
+    "category": "english_integrity",
+    "app_class": "com.t3tools.T3Code",
+    "app_title": "Chat",
+    "keystrokes": "a e o ",
+    "expected": "a e o "
+  },
+  {
+    "name": "Inline C++/Rust path `std::vec::Vec` stays half-width before Chinese",
+    "category": "inline_code",
+    "app_class": "com.t3tools.T3Code",
+    "app_title": "Chat",
+    "keystrokes": "std::vec::Vec ceshi ",
+    "expected": "std::vec::Vec 测试"
+  },
+  {
+    "name": "Inline bracket indexing `arr[0]` stays half-width before Chinese",
+    "category": "inline_code",
+    "app_class": "com.t3tools.T3Code",
+    "app_title": "Chat",
+    "keystrokes": "arr[0] ceshi ",
+    "expected": "arr[0] 测试"
+  },
+  {
+    "name": "Version number `v1.2.3` stays half-width before Chinese",
+    "category": "inline_code",
+    "app_class": "com.t3tools.T3Code",
+    "app_title": "Chat",
+    "keystrokes": "v1.2.3 fabu ",
+    "expected": "v1.2.3 发布"
+  },
+  {
+    "name": "Single English word inside Chinese sentence does not cause English stickiness",
+    "category": "anti_stickiness",
+    "app_class": "com.t3tools.T3Code",
+    "app_title": "Chat",
+    "keystrokes": "zhege replace ceshi.",
+    "expected": "这个replace 测试。"
+  },
+  {
+    "name": "Multi-syllable `houxushuru` commits full 4-char phrase",
+    "category": "full_phrase",
+    "app_class": "com.t3tools.T3Code",
+    "app_title": "Chat",
+    "keystrokes": "houxushuru ",
+    "expected": "后续输入"
+  },
+  {
+    "name": "Multi-syllable `zengjiayige` commits full 4-char phrase",
+    "category": "full_phrase",
+    "app_class": "com.t3tools.T3Code",
+    "app_title": "Chat",
+    "keystrokes": "zengjiayige ",
+    "expected": "增加一个"
+  },
+  {
+    "name": "Multi-syllable `shiyongfangfa` commits exact 4-char phrase",
+    "category": "full_phrase",
+    "app_class": "com.t3tools.T3Code",
+    "app_title": "Chat",
+    "keystrokes": "shiyongfangfa ",
+    "expected": "使用方法"
+  },
+  {
+    "name": "Long sentence `xianzaiyouyigewenti` commits full 7-char sentence",
+    "category": "full_phrase",
+    "app_class": "com.t3tools.T3Code",
+    "app_title": "Chat",
+    "keystrokes": "xianzaiyouyigewenti ",
+    "expected": "现在有一个问题"
+  },
+  {
+    "name": "Case-boundary `dakaiVSCode` in stream mode",
+    "category": "mixed_stream",
+    "app_class": "com.t3tools.T3Code",
+    "app_title": "Chat",
+    "keystrokes": "dakaiVSCode ",
+    "expected": "打开 VSCode"
+  },
+  {
+    "name": "Case-boundary mid-word `woxielegePythonjiaoben` in stream mode",
+    "category": "mixed_stream",
+    "app_class": "com.t3tools.T3Code",
+    "app_title": "Chat",
+    "keystrokes": "woxielegePythonjiaoben ",
+    "expected": "我写了个 Python 脚本"
+  },
+  {
+    "name": "Multi-English unspaced `yongdockerbushuapi` in stream mode",
+    "category": "mixed_stream",
+    "app_class": "com.t3tools.T3Code",
+    "app_title": "Chat",
+    "keystrokes": "yongdockerbushuapi ",
+    "expected": "用 docker 部署 api"
+  },
+  {
+    "name": "Compact phrase expansion `zhegecodereviewzenmeyang` in stream mode",
+    "category": "mixed_stream",
+    "app_class": "com.t3tools.T3Code",
+    "app_title": "Chat",
+    "keystrokes": "zhegecodereviewzenmeyang ",
+    "expected": "这个 code review 怎么样"
+  },
+  {
+    "name": "Compact phrase suffix `paoyixiaunittest` in stream mode",
+    "category": "mixed_stream",
+    "app_class": "com.t3tools.T3Code",
+    "app_title": "Chat",
+    "keystrokes": "paoyixiaunittest ",
+    "expected": "跑一下 unit test"
+  },
+  {
+    "name": "Tab homophone pick is remembered immediately in 30m session memory",
+    "category": "session_memory",
+    "app_class": "com.t3tools.T3Code",
+    "app_title": "Chat",
+    "keystrokes": "nihao <TAB>nihao ",
+    "expected": "拟好拟好"
+  },
+  {
+    "name": "Manual backspace retype of pure Chinese demotes wrong word instead of forcing English",
+    "category": "retype_demotion",
+    "app_class": "com.t3tools.T3Code",
+    "app_title": "Chat",
+    "keystrokes": "nihao <BS><BS>nihao ",
+    "expected": "拟好"
+  },
+  {
+    "name": "Terminal shell commands pass through with zero interference in stream mode",
+    "category": "terminal_stream",
+    "app_class": "kitty",
+    "app_title": "zsh",
+    "keystrokes": "cargo test --workspace",
+    "expected": "cargo test --workspace"
+  }
+]

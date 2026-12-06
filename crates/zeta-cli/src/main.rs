@@ -1,18 +1,24 @@
+mod init;
+
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand, ValueEnum};
 use serde::Deserialize;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use zeta_core::{
     EngineAction, InputMode, KeyEvent, KeyModifiers, LlmStrategy, LlmTrigger, MemoryStore,
-    MockPinyinEngine, PinyinEngine, WindowInfo, ZetaConfig, ZetaEngine, keysym,
+    MockPinyinEngine, PinyinEngine, SemanticApplyMode, WindowInfo, ZetaConfig, ZetaEngine, keysym,
 };
 use zeta_llm::LlmClient;
+use zeta_protocol::{
+    CheckSeverity, DaemonRequest, DaemonResponse, DoctorCheck, DoctorReport, PROTOCOL_VERSION,
+    RuntimeConfigPatch,
+};
 use zeta_rime::RimePinyinEngine;
 
 #[derive(Parser, Debug)]
@@ -60,11 +66,82 @@ enum Commands {
         #[command(subcommand)]
         action: MemoryCmd,
     },
-    /// Ping running zeta-daemon over Unix socket
+    /// Ping running zeta-daemon and show live runtime status
     Ping {
         #[arg(short, long)]
         socket: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
     },
+    /// Show live telemetry metrics, latency P50/P99, semantic adoption rate, and cloud budget
+    Stats {
+        #[arg(short, long)]
+        socket: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+        /// Reset accumulated counters
+        #[arg(long)]
+        reset: bool,
+    },
+    /// Run full system & daemon health diagnostics (shared schema with future GUI)
+    Doctor {
+        #[arg(short, long)]
+        socket: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Atomically hot-reload config.toml and user_words.txt without restarting zeta-daemon
+    Reload {
+        #[arg(short, long)]
+        socket: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Switch active input mode live (`stream` or `popup`)
+    Mode {
+        #[arg(value_enum)]
+        target: ModeArg,
+        /// Also persist the change back to config.toml
+        #[arg(long)]
+        persist: bool,
+        #[arg(short, long)]
+        socket: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Switch async semantic verifier live (`suggest`, `auto`, or `off`)
+    Semantic {
+        #[arg(value_enum)]
+        target: SemanticArg,
+        /// Also persist the change back to config.toml
+        #[arg(long)]
+        persist: bool,
+        #[arg(short, long)]
+        socket: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Bootstrap or verify local Zeta configuration and Rime/Fcitx5 assets
+    Init {
+        /// Check only without creating missing files
+        #[arg(long)]
+        check: bool,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug)]
+enum ModeArg {
+    Stream,
+    Popup,
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug)]
+enum SemanticArg {
+    Suggest,
+    Auto,
+    Off,
 }
 
 #[derive(Subcommand, Debug)]
@@ -73,6 +150,8 @@ enum MemoryCmd {
     List {
         #[arg(short, long, default_value_t = 30)]
         limit: usize,
+        #[arg(long)]
+        json: bool,
     },
     /// Forget all entries for a raw input key
     Forget { raw: String },
@@ -117,8 +196,62 @@ async fn main() -> Result<()> {
     let config = ZetaConfig::load_or_default(cli.config.as_deref())?;
 
     match cli.command {
-        Commands::Ping { socket } => cmd_ping(&config, socket).await,
-        Commands::Memory { action } => cmd_memory(&config, action),
+        Commands::Ping { socket, json } => cmd_ping(&config, socket, json).await,
+        Commands::Stats {
+            socket,
+            json,
+            reset,
+        } => cmd_stats(&config, socket, json, reset).await,
+        Commands::Doctor { socket, json } => cmd_doctor(&config, socket, json).await,
+        Commands::Reload { socket, json } => cmd_reload(&config, socket, json).await,
+        Commands::Mode {
+            target,
+            persist,
+            socket,
+            json,
+        } => {
+            let input_mode = match target {
+                ModeArg::Stream => InputMode::StreamReplace,
+                ModeArg::Popup => InputMode::PreeditPopup,
+            };
+            cmd_update_runtime(
+                &config,
+                socket,
+                RuntimeConfigPatch {
+                    input_mode: Some(input_mode),
+                    ..Default::default()
+                },
+                persist,
+                json,
+            )
+            .await
+        }
+        Commands::Semantic {
+            target,
+            persist,
+            socket,
+            json,
+        } => {
+            let patch = match target {
+                SemanticArg::Suggest => RuntimeConfigPatch {
+                    semantic_enabled: Some(true),
+                    semantic_apply_mode: Some(SemanticApplyMode::Suggest),
+                    ..Default::default()
+                },
+                SemanticArg::Auto => RuntimeConfigPatch {
+                    semantic_enabled: Some(true),
+                    semantic_apply_mode: Some(SemanticApplyMode::AutoApply),
+                    ..Default::default()
+                },
+                SemanticArg::Off => RuntimeConfigPatch {
+                    semantic_enabled: Some(false),
+                    ..Default::default()
+                },
+            };
+            cmd_update_runtime(&config, socket, patch, persist, json).await
+        }
+        Commands::Init { check, json } => cmd_init(&config, cli.config, check, json),
+        Commands::Memory { action } => cmd_memory(&config, action).await,
         Commands::Sandbox {
             app_class,
             app_title,
@@ -145,12 +278,75 @@ async fn main() -> Result<()> {
     }
 }
 
-fn cmd_memory(config: &ZetaConfig, action: MemoryCmd) -> Result<()> {
+async fn send_daemon_request(
+    config: &ZetaConfig,
+    socket: Option<PathBuf>,
+    req: &DaemonRequest,
+) -> Result<DaemonResponse> {
+    let path = socket.unwrap_or_else(|| config.resolved_socket_path());
+    let stream = UnixStream::connect(&path)
+        .await
+        .with_context(|| format!("connecting to zeta-daemon at {}", path.display()))?;
+    let (reader, mut writer) = stream.into_split();
+    let mut encoded = serde_json::to_string(req)?;
+    encoded.push('\n');
+    writer.write_all(encoded.as_bytes()).await?;
+    writer.flush().await?;
+    let mut line = String::new();
+    let mut br = BufReader::new(reader);
+    br.read_line(&mut line).await?;
+    let resp: DaemonResponse =
+        serde_json::from_str(line.trim()).context("parsing zeta-daemon response")?;
+    Ok(resp)
+}
+
+async fn cmd_memory(config: &ZetaConfig, action: MemoryCmd) -> Result<()> {
     let db_path = config.resolved_memory_db_path();
     let store = MemoryStore::open(&db_path)?;
     match action {
-        MemoryCmd::List { limit } => {
+        MemoryCmd::List { limit, json } => {
+            if let Ok(DaemonResponse::MemoryList { entries }) =
+                send_daemon_request(config, None, &DaemonRequest::ListMemory { limit }).await
+            {
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&entries)?);
+                    return Ok(());
+                }
+                if entries.is_empty() {
+                    println!("Memory DB ({}) is empty.", db_path.display());
+                } else {
+                    println!("Memory DB: {}", db_path.display());
+                    for e in entries {
+                        println!(
+                            "  [{}/{}] {:?} -> {:?} ({:?}, count={})",
+                            e.app_category,
+                            e.sub_mode,
+                            e.raw_input,
+                            e.preferred_text,
+                            e.preferred_lang,
+                            e.count
+                        );
+                    }
+                }
+                return Ok(());
+            }
             let entries = store.list_entries(limit)?;
+            if json {
+                let dtos: Vec<_> = entries
+                    .into_iter()
+                    .map(|e| zeta_protocol::MemoryEntryDto {
+                        app_category: e.app_category,
+                        sub_mode: e.sub_mode,
+                        raw_input: e.raw_input,
+                        preferred_text: e.preferred_text,
+                        preferred_lang: e.preferred_lang,
+                        count: e.count,
+                        updated_at: e.updated_at,
+                    })
+                    .collect();
+                println!("{}", serde_json::to_string_pretty(&dtos)?);
+                return Ok(());
+            }
             if entries.is_empty() {
                 println!("Memory DB ({}) is empty.", db_path.display());
             } else {
@@ -169,29 +365,278 @@ fn cmd_memory(config: &ZetaConfig, action: MemoryCmd) -> Result<()> {
             }
         }
         MemoryCmd::Forget { raw } => {
-            let n = store.forget(&raw)?;
+            let n = match send_daemon_request(
+                config,
+                None,
+                &DaemonRequest::ForgetMemory { raw: raw.clone() },
+            )
+            .await
+            {
+                Ok(DaemonResponse::MemoryModified { deleted }) => deleted,
+                _ => store.forget(&raw)?,
+            };
             println!("Deleted {n} memory entry(s) for {:?}.", raw);
         }
         MemoryCmd::Clear => {
-            let n = store.clear_all()?;
+            let n = match send_daemon_request(config, None, &DaemonRequest::ClearMemory).await {
+                Ok(DaemonResponse::MemoryModified { deleted }) => deleted,
+                _ => store.clear_all()?,
+            };
             println!("Cleared {n} memory entry(s) from {}.", db_path.display());
         }
     }
     Ok(())
 }
 
-async fn cmd_ping(config: &ZetaConfig, socket: Option<PathBuf>) -> Result<()> {
-    let path = socket.unwrap_or_else(|| config.resolved_socket_path());
-    let stream = UnixStream::connect(&path)
-        .await
-        .with_context(|| format!("connecting to zeta-daemon at {}", path.display()))?;
-    let (reader, mut writer) = stream.into_split();
-    writer.write_all(b"{\"op\":\"status\"}\n").await?;
-    writer.flush().await?;
-    let mut line = String::new();
-    let mut br = BufReader::new(reader);
-    br.read_line(&mut line).await?;
-    println!("{}", line.trim());
+async fn cmd_ping(config: &ZetaConfig, socket: Option<PathBuf>, json: bool) -> Result<()> {
+    let resp = send_daemon_request(config, socket, &DaemonRequest::Status).await?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&resp)?);
+        return Ok(());
+    }
+    match resp {
+        DaemonResponse::Status {
+            protocol_version,
+            active_sessions,
+            window_tracker,
+            hyprland_class,
+            pinyin_engine,
+            llm_profile,
+            input_mode,
+            semantic_enabled,
+            semantic_apply_mode,
+            cloud_budget_tripped,
+            last_reload_error,
+            ..
+        } => {
+            println!("Zeta Daemon Online (protocol v{protocol_version})");
+            println!("  Mode:     {input_mode:?} | Pinyin: {pinyin_engine} | Tracker: {window_tracker}");
+            println!("  L2 Fast:  {llm_profile} | Semantic: enabled={semantic_enabled} ({semantic_apply_mode:?})");
+            println!("  Sessions: {active_sessions} | Active Window: '{hyprland_class}'");
+            if cloud_budget_tripped {
+                println!("  [WARN]    Cloud daily budget guardrail tripped");
+            }
+            if let Some(err) = last_reload_error {
+                println!("  [WARN]    Last config reload error: {err}");
+            }
+        }
+        other => println!("{}", serde_json::to_string_pretty(&other)?),
+    }
+    Ok(())
+}
+
+async fn cmd_stats(
+    config: &ZetaConfig,
+    socket: Option<PathBuf>,
+    json: bool,
+    reset: bool,
+) -> Result<()> {
+    if reset {
+        let resp = send_daemon_request(config, socket.clone(), &DaemonRequest::ResetStats).await?;
+        if json {
+            println!("{}", serde_json::to_string_pretty(&resp)?);
+        } else {
+            println!("Telemetry counters reset.");
+        }
+        return Ok(());
+    }
+    let resp = send_daemon_request(config, socket, &DaemonRequest::GetStats).await?;
+    let DaemonResponse::Stats { stats } = resp else {
+        bail!("unexpected daemon response: {resp:?}");
+    };
+    if json {
+        println!("{}", serde_json::to_string_pretty(&stats)?);
+        return Ok(());
+    }
+    let accept_denom = stats.semantic_accepts + stats.semantic_ignores;
+    let accept_rate = if accept_denom > 0 {
+        (stats.semantic_accepts as f64 / accept_denom as f64) * 100.0
+    } else {
+        0.0
+    };
+    println!("=== Zeta Telemetry Dashboard (day={}, uptime={}s) ===", stats.day_key, stats.uptime_secs);
+    println!(
+        "  Keystrokes:  total={} | L0={} | L1={} (P50={}µs, P99={}µs)",
+        stats.total_keystrokes,
+        stats.l0_passthrough,
+        stats.l1_sync_evals,
+        stats.l1_latency_p50_us,
+        stats.l1_latency_p99_us
+    );
+    println!(
+        "  Actions:     stream_replace={} | tab_picks={} | undo_flips={}",
+        stats.stream_replaces, stats.tab_picks, stats.undo_flips
+    );
+    println!(
+        "  L2 Local:    requests={} | errors={} | latency P50={}ms, P99={}ms",
+        stats.l2_requests, stats.l2_errors, stats.l2_latency_p50_ms, stats.l2_latency_p99_ms
+    );
+    println!(
+        "  Semantic:    triggers={} | suggestions={} | accepts={} ({:.1}%) | auto_apply={} | ignores={} | undos={} | errors={} | P50={}ms, P99={}ms",
+        stats.semantic_triggers,
+        stats.semantic_suggestions,
+        stats.semantic_accepts,
+        accept_rate,
+        stats.semantic_auto_applies,
+        stats.semantic_ignores,
+        stats.semantic_undos,
+        stats.semantic_errors,
+        stats.semantic_latency_p50_ms,
+        stats.semantic_latency_p99_ms
+    );
+    println!(
+        "  Privacy:     password_bypass={} | app_blocks={} | secret_blocks={}",
+        stats.privacy_password_blocks, stats.privacy_app_blocks, stats.privacy_secret_blocks
+    );
+    println!(
+        "  Cloud Daily: req={}/{} | tokens={}+{} | est_cost=${:.4}/${:.2} | tripped={}",
+        stats.cloud_daily_requests,
+        stats.daily_max_requests,
+        stats.cloud_daily_prompt_tokens,
+        stats.cloud_daily_completion_tokens,
+        stats.cloud_daily_estimated_cost_usd,
+        stats.daily_max_cost_usd,
+        stats.cloud_budget_tripped
+    );
+    Ok(())
+}
+
+async fn cmd_doctor(config: &ZetaConfig, socket: Option<PathBuf>, json: bool) -> Result<()> {
+    let report = match send_daemon_request(config, socket.clone(), &DaemonRequest::Doctor).await {
+        Ok(DaemonResponse::Doctor { report }) => report,
+        Err(e) => {
+            let sock = socket.unwrap_or_else(|| config.resolved_socket_path());
+            DoctorReport {
+                ok: false,
+                protocol_version: PROTOCOL_VERSION,
+                daemon_version: env!("CARGO_PKG_VERSION").to_string(),
+                checks: vec![DoctorCheck {
+                    id: "daemon".into(),
+                    title: "Zeta Daemon Socket".into(),
+                    status: CheckSeverity::Fail,
+                    detail: format!("Cannot reach daemon at {}: {e}", sock.display()),
+                    hint: Some("Start daemon with `systemctl --user start zeta-daemon`.".into()),
+                }],
+            }
+        }
+        Ok(other) => bail!("unexpected doctor response: {other:?}"),
+    };
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+    println!(
+        "=== Zeta Doctor (daemon={}, protocol=v{}, overall={}) ===",
+        report.daemon_version,
+        report.protocol_version,
+        if report.ok { "HEALTHY" } else { "ISSUES FOUND" }
+    );
+    for c in &report.checks {
+        let tag = match c.status {
+            CheckSeverity::Ok => "[ OK ]",
+            CheckSeverity::Warn => "[WARN]",
+            CheckSeverity::Fail => "[FAIL]",
+        };
+        println!("  {tag} {}: {}", c.title, c.detail);
+        if let Some(ref hint) = c.hint {
+            println!("         -> {hint}");
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_reload(config: &ZetaConfig, socket: Option<PathBuf>, json: bool) -> Result<()> {
+    let resp = send_daemon_request(config, socket, &DaemonRequest::ReloadConfig).await?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&resp)?);
+        return Ok(());
+    }
+    match resp {
+        DaemonResponse::Reloaded {
+            ok,
+            reload_count,
+            error,
+            config: summary,
+        } => {
+            if ok {
+                println!(
+                    "Hot-reloaded config (#{reload_count}): mode={:?}, llm={}, semantic={} ({:?})",
+                    summary.input_mode,
+                    summary.llm_active_profile,
+                    summary.semantic_enabled,
+                    summary.semantic_apply_mode
+                );
+            } else {
+                println!(
+                    "Reload REJECTED (kept previous live config): {}",
+                    error.unwrap_or_else(|| "unknown error".into())
+                );
+            }
+        }
+        other => println!("{}", serde_json::to_string_pretty(&other)?),
+    }
+    Ok(())
+}
+
+async fn cmd_update_runtime(
+    config: &ZetaConfig,
+    socket: Option<PathBuf>,
+    patch: RuntimeConfigPatch,
+    persist: bool,
+    json: bool,
+) -> Result<()> {
+    let resp = send_daemon_request(
+        config,
+        socket,
+        &DaemonRequest::UpdateRuntimeConfig { patch, persist },
+    )
+    .await?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&resp)?);
+        return Ok(());
+    }
+    match resp {
+        DaemonResponse::Config { config: summary } => {
+            println!(
+                "Updated live runtime config (persisted={persist}): mode={:?}, llm={}, semantic={} ({:?})",
+                summary.input_mode,
+                summary.llm_active_profile,
+                summary.semantic_enabled,
+                summary.semantic_apply_mode
+            );
+        }
+        DaemonResponse::Error { message } => bail!("{message}"),
+        other => println!("{}", serde_json::to_string_pretty(&other)?),
+    }
+    Ok(())
+}
+
+fn cmd_init(
+    config: &ZetaConfig,
+    config_path: Option<PathBuf>,
+    check_only: bool,
+    json: bool,
+) -> Result<()> {
+    let report = init::run_init(config, config_path, check_only)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+    println!(
+        "=== Zeta Environment Init (ready={}, check_only={}) ===",
+        report.ready, report.check_only
+    );
+    for s in &report.steps {
+        let tag = match s.status {
+            init::InitStepStatus::Present => "[ OK ]",
+            init::InitStepStatus::Created => "[NEW ]",
+            init::InitStepStatus::Missing => "[MISS]",
+        };
+        println!("  {tag} {:16} {} — {}", s.id, s.path, s.detail);
+        if let Some(ref hint) = s.hint {
+            println!("         -> {hint}");
+        }
+    }
     Ok(())
 }
 
