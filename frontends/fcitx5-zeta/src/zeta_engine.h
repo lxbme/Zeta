@@ -33,14 +33,19 @@ private:
     std::string sessionIdFor(fcitx::InputContext *ic) const;
     std::optional<std::string> surroundingBeforeFor(fcitx::InputContext *ic) const;
     void applyPreeditUpdate(fcitx::InputContext *ic, const nlohmann::json &payload);
+    void applyCandidateBar(fcitx::InputContext *ic, const nlohmann::json &payload);
+    void applyDeleteAndCommit(fcitx::InputContext *ic, int del_chars, const std::string &text);
     void clearPanel(fcitx::InputContext *ic);
     void scheduleAsyncPoll(fcitx::InputContext *ic, const std::string &session_id,
                            uint64_t revision);
+    void scheduleSemanticPoll(fcitx::InputContext *ic, const std::string &session_id,
+                              uint64_t revision, int remaining_ticks);
 
     fcitx::Instance *instance_;
     DaemonClient client_;
     std::string last_mode_badge_ = "Zeta";
     std::unique_ptr<fcitx::EventSourceTime> async_poll_timer_;
+    std::unique_ptr<fcitx::EventSourceTime> semantic_poll_timer_;
 };
 
 class ZetaFactory final : public fcitx::AddonFactory {

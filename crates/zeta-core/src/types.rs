@@ -212,19 +212,60 @@ pub struct LlmTrigger {
     pub candidates: Vec<Candidate>,
 }
 
+/// Snapshot of a recently committed token stored inside the session sliding semantic window.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SemanticTokenRecord {
+    pub id: u64,
+    pub raw_input: String,
+    pub committed_text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trailing_punct: Option<char>,
+    pub candidates: Vec<String>,
+    pub lang: CandidateLang,
+}
+
+/// Async high-intelligence sliding-window verification request emitted after a word/clause commits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SemanticVerifyTrigger {
+    pub revision: u64,
+    pub window_text: String,
+    pub glossary: Vec<String>,
+    pub editable_tokens: Vec<SemanticTokenRecord>,
+    pub app_class: String,
+    pub app_category: AppCategory,
+    pub sub_mode: SubMode,
+}
+
+/// Actionable suggestion returned by the async semantic verifier (applied on Alt+Return or AutoApply).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SemanticSuggestion {
+    pub revision: u64,
+    pub token_id: u64,
+    pub original_text: String,
+    pub replacement_text: String,
+    pub raw_input: String,
+    pub delete_before_chars: usize,
+    pub expected_suffix: String,
+    pub full_replacement: String,
+    pub hint: String,
+}
+
 /// Action returned by `ZetaEngine::process_key`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum EngineAction {
     /// Forward keystroke directly to the target application (<1ms path).
     /// In `stream_replace` mode, may also carry a silent background `llm_trigger` to pre-score
-    /// the active word before the user presses Space.
+    /// the active word before the user presses Space, or a `semantic_trigger` after word boundary.
     PassThrough {
         mode_badge: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         llm_trigger: Option<LlmTrigger>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        semantic_trigger: Option<SemanticVerifyTrigger>,
     },
-    /// Update IME preedit and candidate popup.
+    /// Update IME preedit and candidate popup (when `preedit` is empty and `candidates` is non-empty,
+    /// renders a candidate picker bar without modifying client preedit).
     UpdatePreedit {
         revision: u64,
         preedit: String,
@@ -234,6 +275,8 @@ pub enum EngineAction {
         mode_badge: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         llm_trigger: Option<LlmTrigger>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hint: Option<String>,
     },
     /// Commit text (optionally deleting characters before cursor for StreamReplace / Undo & Flip).
     Commit {
@@ -244,5 +287,11 @@ pub enum EngineAction {
         is_undo_flip: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         hint: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        candidates: Vec<Candidate>,
+        #[serde(default)]
+        selected_index: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        semantic_trigger: Option<SemanticVerifyTrigger>,
     },
 }

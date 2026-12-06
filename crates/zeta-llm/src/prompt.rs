@@ -1,11 +1,11 @@
-use zeta_core::{Candidate, CandidateLang, LlmTrigger};
+use zeta_core::{Candidate, CandidateLang, LlmTrigger, SemanticVerifyTrigger};
 
 pub const RERANK_SYSTEM_PROMPT: &str = "\
 你是一个中英文自动切换输入法的候选选择引擎。根据光标前文（Context）和当前选项，只输出最符合语境的选项编号（单个数字，如 1 或 2），不要输出任何其他字符。
 规则：
-- 前文是英文句子（如 \"ask if \"、\"we \"、\"return \"）时，优先选英文词；
+- 仅当前文是连续英文句子（至少包含 2 个以上连续英文单词且无中文，如 \"ask if \"、\"we should \"）时，才优先选英文词；
+- 中文句子里夹杂了单个英文技术词（如 \"这个 bug \"、\"用 API \"）后继续打拼音时，仍属于中文语境，优先选中文词（除非当前词本身是明确的技术词或上下文代码标识符）；
 - 前文是中文且在聊技术/编程/AI/Git（如 \"切换到 \" + main、\"这个 \" + ai、\"print(\\\"aaa\\\") // 打印 \" + aaa）时，技术词和上下文出现过的标识符优先选英文；
-- 前文是普通中文句子（如 \"我\" + he）时，优先选中文词；
 - 如果存在自然的中英混排选项（如 \"打印 aaa\"、\"我写了个 python 脚本\"），优先于纯拼音原文。";
 
 pub const REWRITE_SYSTEM_PROMPT: &str = "\
@@ -112,6 +112,79 @@ pub fn parse_rewrite_response(reply: &str) -> Option<String> {
     }
 }
 
+pub const SEMANTIC_VERIFY_SYSTEM_PROMPT: &str = "\
+你是中英文输入法的异步语义校验器。
+你会收到：
+- Window：用户刚输入的最近上下文（可能包含同音错词或中英文误判）
+- Glossary：用户本会话最近手动改过的词（强参考）
+- Editable：窗口末尾可修改的词列表，格式为 `id: 当前词 (原输入=raw | 候选=[...])`
+
+任务：判断 Editable 中是否有**明显的**同音错词或中英文误判。
+严格规则：
+1. 如果当前词在语境下通顺合理，或者不确定，必须只输出：OK
+2. 只有在语境明显不通、且候选列表中有明显更合理的词时，输出：`id:目标词`（如 `1:语义`），不要输出任何解释或多余符号。
+3. 目标词必须来自该 id 的候选列表。
+4. 宁可漏改，绝不误改本来正确的词。";
+
+pub fn build_semantic_verify_prompt(trigger: &SemanticVerifyTrigger) -> String {
+    let glossary = if trigger.glossary.is_empty() {
+        "无".to_string()
+    } else {
+        trigger.glossary.join(", ")
+    };
+    let mut out = String::new();
+    out.push_str(&format!("Window: {}\n", trigger.window_text));
+    out.push_str(&format!("Glossary: {glossary}\n"));
+    out.push_str("Editable:\n");
+    for tok in &trigger.editable_tokens {
+        let cands = tok
+            .candidates
+            .iter()
+            .map(|c| format!("\"{c}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push_str(&format!(
+            "{}: {} (原输入={} | 候选=[{}])\n",
+            tok.id, tok.committed_text, tok.raw_input, cands
+        ));
+    }
+    out.push_str("输出:");
+    out
+}
+
+/// Parses a semantic verification reply (`OK` or `<id>:<replacement>`).
+/// Enforces strict candidate-membership validation to guarantee zero hallucinations.
+pub fn parse_semantic_verify_response(
+    reply: &str,
+    trigger: &SemanticVerifyTrigger,
+) -> Option<(u64, String)> {
+    let first_line = reply.trim().lines().next()?.trim();
+    if first_line.is_empty() || first_line.to_ascii_uppercase().starts_with("OK") {
+        return None;
+    }
+    let (left, right) = first_line
+        .split_once(':')
+        .or_else(|| first_line.split_once('：'))?;
+    let digits: String = left.chars().filter(|c| c.is_ascii_digit()).collect();
+    let token_id: u64 = digits.parse().ok()?;
+    let target = right
+        .trim()
+        .trim_matches(|c| matches!(c, '`' | '"' | '\'' | ' '))
+        .to_string();
+    if target.is_empty() {
+        return None;
+    }
+    let tok = trigger.editable_tokens.iter().find(|t| t.id == token_id)?;
+    if tok.committed_text == target {
+        return None;
+    }
+    if tok.candidates.iter().any(|c| c == &target) {
+        Some((token_id, target))
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -146,5 +219,39 @@ mod tests {
             parse_rerank_response("aaa", &cands).as_deref(),
             Some("aaa")
         );
+    }
+
+    #[test]
+    fn parses_semantic_verify_and_rejects_hallucinations() {
+        use zeta_core::{AppCategory, SemanticTokenRecord, SubMode};
+
+        let trigger = SemanticVerifyTrigger {
+            revision: 7,
+            window_text: "增加一个予以验证步骤".into(),
+            glossary: vec!["yuyi->语义".into()],
+            editable_tokens: vec![SemanticTokenRecord {
+                id: 3,
+                raw_input: "yuyi".into(),
+                committed_text: "予以".into(),
+                trailing_punct: None,
+                candidates: vec!["予以".into(), "语义".into(), "寓意".into(), "yuyi".into()],
+                lang: CandidateLang::Chinese,
+            }],
+            app_class: "firefox".into(),
+            app_category: AppCategory::ChatWriting,
+            sub_mode: SubMode::BilingualAuto,
+        };
+        assert_eq!(parse_semantic_verify_response("OK", &trigger), None);
+        assert_eq!(
+            parse_semantic_verify_response("3:语义", &trigger),
+            Some((3, "语义".into()))
+        );
+        assert_eq!(
+            parse_semantic_verify_response("3： 语义", &trigger),
+            Some((3, "语义".into()))
+        );
+        // Must reject candidate not in pool or unchanged text
+        assert_eq!(parse_semantic_verify_response("3:予以", &trigger), None);
+        assert_eq!(parse_semantic_verify_response("3:胡说八道", &trigger), None);
     }
 }

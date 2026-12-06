@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -10,8 +10,13 @@ use crate::memory::MemoryStore;
 use crate::pinyin::PinyinEngine;
 use crate::types::{
     AppCategory, Candidate, CandidateLang, CandidateSource, EngineAction, KeyEvent, LlmTrigger,
-    SubMode, WindowInfo, keysym,
+    SemanticSuggestion, SemanticTokenRecord, SemanticVerifyTrigger, SubMode, WindowInfo, keysym,
 };
+
+const CANDIDATE_PAGE_SIZE: usize = 9;
+const SESSION_CORRECTION_TTL_SECS: u64 = 1800;
+const MAX_SESSION_CORRECTIONS: usize = 128;
+const MAX_SEMANTIC_WINDOW_TOKENS: usize = 10;
 
 #[derive(Debug, Clone)]
 pub struct LastCommit {
@@ -30,6 +35,7 @@ pub struct LastCommit {
 #[derive(Debug, Clone)]
 struct DeletedCommit {
     raw_input: String,
+    failed_text: String,
     failed_lang: CandidateLang,
     timestamp: Instant,
 }
@@ -43,8 +49,9 @@ struct SessionCorrection {
 
 /// Stateful per-session IME engine supporting both:
 /// - `InputMode::PreeditPopup`: traditional candidate popup with inline code-expression protection
-/// - `InputMode::StreamReplace`: English-default continuous typing with silent L1+L2 tracking and
-///   in-place boundary replacement (`Space`/punctuation) + `Tab` cycling + `Alt+Backspace` undo.
+/// - `InputMode::StreamReplace`: English-default continuous typing with silent L1+L2 tracking,
+///   in-place boundary replacement (`Space`/punctuation), visible `Tab` candidate picker,
+///   `Alt+Backspace` undo, 30-min session correction memory, and async semantic verification.
 pub struct ZetaEngine {
     pub config: ZetaConfig,
     pub ctx: ContextTracker,
@@ -55,6 +62,7 @@ pub struct ZetaEngine {
     undo_flip_combo: KeyCombo,
     toggle_lang_combo: KeyCombo,
     commit_raw_combo: KeyCombo,
+    accept_semantic_combo: KeyCombo,
 
     /// Preedit text (used in `PreeditPopup` mode).
     preedit: String,
@@ -66,11 +74,18 @@ pub struct ZetaEngine {
     last_commit_was_chinese: bool,
 
     last_commit: Option<LastCommit>,
+    /// True when the user opened the post-replace candidate picker via `Tab` in `StreamReplace`.
+    stream_picker_active: bool,
     manual_backspace_count: usize,
     recently_deleted: Option<DeletedCommit>,
-    /// Short-lived (60s) session correction cache so immediate retypes respect a fresh Undo & Flip
-    /// without permanently locking SQLite memory.
+    /// Session-lived (30m) correction cache so manual homophone fixes (`予以` -> `语义`)
+    /// immediately apply for the rest of the session and feed the semantic verifier glossary.
     recent_corrections: HashMap<String, SessionCorrection>,
+    /// Sliding window of recently committed tokens on the current line for async semantic checking.
+    semantic_window: VecDeque<SemanticTokenRecord>,
+    next_token_id: u64,
+    /// Pending suggestion produced by the async high-intelligence semantic verifier (`suggest` mode).
+    pending_suggestion: Option<SemanticSuggestion>,
 }
 
 impl ZetaEngine {
@@ -85,6 +100,8 @@ impl ZetaEngine {
             .unwrap_or_else(|_| KeyCombo::parse("Tab").unwrap());
         let commit_raw_combo = KeyCombo::parse(&config.shortcuts.commit_raw_english)
             .unwrap_or_else(|_| KeyCombo::parse("Return").unwrap());
+        let accept_semantic_combo = KeyCombo::parse(&config.llm.semantic_verifier.accept_shortcut)
+            .unwrap_or_else(|_| KeyCombo::parse("Alt+Return").unwrap());
 
         let lexicon = Arc::new(EnglishLexicon::from_config(&config));
         Self {
@@ -96,6 +113,7 @@ impl ZetaEngine {
             undo_flip_combo,
             toggle_lang_combo,
             commit_raw_combo,
+            accept_semantic_combo,
             preedit: String::new(),
             stream_word: String::new(),
             candidates: Vec::new(),
@@ -103,9 +121,13 @@ impl ZetaEngine {
             revision: 0,
             last_commit_was_chinese: false,
             last_commit: None,
+            stream_picker_active: false,
             manual_backspace_count: 0,
             recently_deleted: None,
             recent_corrections: HashMap::new(),
+            semantic_window: VecDeque::new(),
+            next_token_id: 1,
+            pending_suggestion: None,
         }
     }
 
@@ -129,6 +151,8 @@ impl ZetaEngine {
 
     pub fn set_window(&mut self, window: WindowInfo) {
         self.clear_active_composition();
+        self.semantic_window.clear();
+        self.pending_suggestion = None;
         self.ctx.set_window(window, &self.config.context);
     }
 
@@ -166,6 +190,11 @@ impl ZetaEngine {
         self.stream_word.clear();
         self.candidates.clear();
         self.selected_index = 0;
+        self.stream_picker_active = false;
+    }
+
+    pub fn pending_suggestion(&self) -> Option<&SemanticSuggestion> {
+        self.pending_suggestion.as_ref()
     }
 
     /// Processes a single key event synchronously (L0 + L1).
@@ -180,15 +209,36 @@ impl ZetaEngine {
             }
         }
 
+        // 0. Accept pending async semantic suggestion (default: Alt+Return)
+        if self.pending_suggestion.is_some() && self.accept_semantic_combo.matches(event) {
+            self.stream_word.clear();
+            self.stream_picker_active = false;
+            if let Some(action) = self.accept_pending_suggestion(surrounding_before) {
+                return action;
+            }
+            return EngineAction::PassThrough {
+                mode_badge: self.mode_badge(),
+                llm_trigger: None,
+                semantic_trigger: None,
+            };
+        }
+
+        // Any other key clears stale semantic suggestion
+        if self.pending_suggestion.is_some() {
+            self.pending_suggestion = None;
+        }
+
         // 1. Post-commit Undo & Flip shortcut (default: Alt+Backspace) — works in BOTH modes
         if self.preedit.is_empty() && self.undo_flip_combo.matches(event) {
             self.stream_word.clear();
+            self.stream_picker_active = false;
             if let Some(action) = self.try_undo_and_flip() {
                 return action;
             }
             return EngineAction::PassThrough {
                 mode_badge: self.mode_badge(),
                 llm_trigger: None,
+                semantic_trigger: None,
             };
         }
 
@@ -207,6 +257,14 @@ impl ZetaEngine {
         event: &KeyEvent,
         surrounding_before: Option<&str>,
     ) -> EngineAction {
+        // If the post-replace candidate picker is open (triggered via Tab), handle 1..9 / - / = / arrows / Esc
+        if self.stream_picker_active {
+            if let Some(action) = self.handle_stream_picker_key(event) {
+                return action;
+            }
+            self.stream_picker_active = false;
+        }
+
         // Rehydrate `stream_word` from `surrounding_before` if an Electron/Wayland client
         // fired a spurious `reset()` mid-word (prevents `hello` -> `hell 哦` / `replace` -> `replac 额`).
         if self.stream_word.is_empty() {
@@ -224,17 +282,19 @@ impl ZetaEngine {
             return EngineAction::PassThrough {
                 mode_badge: self.mode_badge(),
                 llm_trigger: None,
+                semantic_trigger: None,
             };
         }
 
-        // Post-replace Tab homophone cycling (within short window, when not mid-word)
+        // Post-replace Tab homophone cycling + visible candidate picker (within cycle window)
         if self.stream_word.is_empty() && self.toggle_lang_combo.matches(event) {
-            if let Some(action) = self.try_cycle_stream_alternative() {
+            if let Some(action) = self.try_cycle_stream_alternative(1) {
                 return action;
             }
             return EngineAction::PassThrough {
                 mode_badge: self.mode_badge(),
                 llm_trigger: None,
+                semantic_trigger: None,
             };
         }
 
@@ -243,10 +303,12 @@ impl ZetaEngine {
                 self.clear_active_composition();
                 self.ctx.observe_passthrough_char('\n');
                 self.last_commit = None;
+                self.semantic_window.clear();
                 self.manual_backspace_count = 0;
                 return EngineAction::PassThrough {
                     mode_badge: self.mode_badge(),
                     llm_trigger: None,
+                    semantic_trigger: None,
                 };
             }
             keysym::ESCAPE => {
@@ -254,6 +316,7 @@ impl ZetaEngine {
                 return EngineAction::PassThrough {
                     mode_badge: self.mode_badge(),
                     llm_trigger: None,
+                    semantic_trigger: None,
                 };
             }
             keysym::BACKSPACE => {
@@ -266,11 +329,13 @@ impl ZetaEngine {
                         let _ = self.recompute_stream_word();
                     }
                 } else {
+                    self.semantic_window.clear();
                     self.track_manual_backspace_retype();
                 }
                 return EngineAction::PassThrough {
                     mode_badge: self.mode_badge(),
                     llm_trigger: None,
+                    semantic_trigger: None,
                 };
             }
             keysym::LEFT | keysym::RIGHT | keysym::UP | keysym::DOWN | keysym::HOME
@@ -278,9 +343,11 @@ impl ZetaEngine {
                 self.clear_active_composition();
                 self.ctx.observe_cursor_jump();
                 self.last_commit = None;
+                self.semantic_window.clear();
                 return EngineAction::PassThrough {
                     mode_badge: self.mode_badge(),
                     llm_trigger: None,
+                    semantic_trigger: None,
                 };
             }
             keysym::SPACE => {
@@ -291,6 +358,7 @@ impl ZetaEngine {
                 return EngineAction::PassThrough {
                     mode_badge: self.mode_badge(),
                     llm_trigger: None,
+                    semantic_trigger: None,
                 };
             }
             _ => {}
@@ -301,6 +369,7 @@ impl ZetaEngine {
             return EngineAction::PassThrough {
                 mode_badge: self.mode_badge(),
                 llm_trigger: None,
+                semantic_trigger: None,
             };
         };
 
@@ -312,6 +381,7 @@ impl ZetaEngine {
             return EngineAction::PassThrough {
                 mode_badge: self.mode_badge(),
                 llm_trigger: None,
+                semantic_trigger: None,
             };
         }
 
@@ -326,6 +396,7 @@ impl ZetaEngine {
             return EngineAction::PassThrough {
                 mode_badge: self.mode_badge(),
                 llm_trigger,
+                semantic_trigger: None,
             };
         }
 
@@ -339,6 +410,7 @@ impl ZetaEngine {
             return EngineAction::PassThrough {
                 mode_badge: self.mode_badge(),
                 llm_trigger: None,
+                semantic_trigger: None,
             };
         }
 
@@ -354,12 +426,21 @@ impl ZetaEngine {
             if adapted != ch {
                 let s = adapted.to_string();
                 self.ctx.observe_committed(&s);
+                if let Some(last_tok) = self.semantic_window.back_mut() {
+                    if last_tok.trailing_punct.is_none() {
+                        last_tok.trailing_punct = Some(adapted);
+                    }
+                }
+                let semantic_trigger = self.build_semantic_trigger();
                 return EngineAction::Commit {
                     text: s,
                     delete_before_chars: 0,
                     mode_badge: self.mode_badge(),
                     is_undo_flip: false,
                     hint: None,
+                    candidates: Vec::new(),
+                    selected_index: 0,
+                    semantic_trigger,
                 };
             }
         }
@@ -368,6 +449,7 @@ impl ZetaEngine {
         EngineAction::PassThrough {
             mode_badge: self.mode_badge(),
             llm_trigger: None,
+            semantic_trigger: None,
         }
     }
 
@@ -398,6 +480,7 @@ impl ZetaEngine {
             &self.config.lexicon,
             forced_lang,
         );
+        self.apply_deleted_text_demotion(&raw, &mut fusion.candidates);
         self.apply_session_correction_boost(&raw, &mut fusion.candidates);
         self.candidates = fusion.candidates;
         self.selected_index = 0;
@@ -444,6 +527,7 @@ impl ZetaEngine {
             let boundary_ch = punct.unwrap_or(' ');
             self.ctx.observe_passthrough_char(boundary_ch);
             self.last_commit_was_chinese = false;
+            self.record_semantic_token(&raw, &raw, Some(boundary_ch), &alts, CandidateLang::English);
             self.last_commit = Some(LastCommit {
                 committed_text: raw.clone(),
                 raw_input: raw,
@@ -457,9 +541,11 @@ impl ZetaEngine {
                 timestamp: Instant::now(),
             });
             self.bump_revision();
+            let semantic_trigger = self.build_semantic_trigger();
             return EngineAction::PassThrough {
                 mode_badge: self.mode_badge(),
                 llm_trigger: None,
+                semantic_trigger,
             };
         }
 
@@ -482,9 +568,11 @@ impl ZetaEngine {
         };
 
         let hint = build_stream_hint(&top.text, &alts);
+        self.record_semantic_token(&raw, &top.text, trailing, &alts, top.lang);
 
         self.manual_backspace_count = 0;
         self.recently_deleted = None;
+        self.stream_picker_active = false;
         self.last_commit = Some(LastCommit {
             committed_text: committed.clone(),
             raw_input: raw,
@@ -498,6 +586,7 @@ impl ZetaEngine {
             timestamp: Instant::now(),
         });
         self.bump_revision();
+        let semantic_trigger = self.build_semantic_trigger();
 
         EngineAction::Commit {
             text: committed,
@@ -505,18 +594,39 @@ impl ZetaEngine {
             mode_badge: self.mode_badge(),
             is_undo_flip: false,
             hint,
+            candidates: Vec::new(),
+            selected_index: 0,
+            semantic_trigger,
         }
     }
 
     /// In `StreamReplace` mode, pressing `Tab` within `stream_cycle_window_ms` cycles
-    /// alternative homophones in-place (`你好` -> `拟好` -> `nihao`).
-    fn try_cycle_stream_alternative(&mut self) -> Option<EngineAction> {
+    /// alternative homophones in-place (`予以` -> `语义` -> `寓意`) AND opens the visible
+    /// 9-item candidate picker (`1-9` direct select, `-`/`=` pagination) while remembering
+    /// the correction for the rest of the session.
+    fn try_cycle_stream_alternative(&mut self, delta: isize) -> Option<EngineAction> {
         let window = Duration::from_millis(self.config.general.stream_cycle_window_ms);
+        let (len, cur_idx) = {
+            let last = self.last_commit.as_ref()?;
+            if !last.from_stream_replace || last.timestamp.elapsed() > window {
+                return None;
+            }
+            if last.alternatives.len() < 2 {
+                return None;
+            }
+            (last.alternatives.len(), last.alt_cursor)
+        };
+        let next_idx = ((cur_idx as isize + delta).rem_euclid(len as isize)) as usize;
+        self.apply_stream_alternative_index(next_idx, true)
+    }
+
+    fn apply_stream_alternative_index(
+        &mut self,
+        target_idx: usize,
+        keep_picker_open: bool,
+    ) -> Option<EngineAction> {
         let last = self.last_commit.as_mut()?;
-        if !last.from_stream_replace || last.timestamp.elapsed() > window {
-            return None;
-        }
-        if last.alternatives.len() < 2 {
+        if target_idx >= last.alternatives.len() {
             return None;
         }
 
@@ -524,8 +634,7 @@ impl ZetaEngine {
         let trailing = last.trailing_punct;
         let prev_chars = prev_committed.chars().count();
 
-        let next_idx = (last.alt_cursor + 1) % last.alternatives.len();
-        let next_cand = last.alternatives[next_idx].clone();
+        let next_cand = last.alternatives[target_idx].clone();
         let mut next_text = next_cand.text.clone();
         if let Some(p) = trailing {
             next_text.push(p);
@@ -535,17 +644,38 @@ impl ZetaEngine {
         self.ctx.observe_committed(&next_text);
         self.last_commit_was_chinese = next_text.chars().any(is_cjk);
 
-        last.alt_cursor = next_idx;
+        let raw_clone = last.raw_input.clone();
+        last.alt_cursor = target_idx;
         last.committed_text = next_text.clone();
         last.chosen_lang = next_cand.lang;
         last.timestamp = Instant::now();
 
-        let hint = Some(format!(
-            "{} ({}/{}) · Tab切换 · Alt+BS撤回",
-            next_cand.text,
-            next_idx + 1,
-            last.alternatives.len()
-        ));
+        let (page_cands, page_rel_idx, page_num, total_pages) =
+            slice_candidate_page(&last.alternatives, target_idx);
+        let total_alts = last.alternatives.len();
+
+        // Update tail of semantic window & record instant 30-min session correction (`予以` -> `语义`)!
+        if let Some(tok) = self.semantic_window.back_mut() {
+            if tok.raw_input.eq_ignore_ascii_case(&raw_clone) {
+                tok.committed_text = next_cand.text.clone();
+                tok.lang = next_cand.lang;
+            }
+        }
+        self.record_session_correction(&raw_clone, &next_cand.text, next_cand.lang);
+        self.stream_picker_active = keep_picker_open;
+        self.bump_revision();
+
+        let hint = if keep_picker_open {
+            Some(format!(
+                "[选词 {}/{} · 第{}/{}页] 1-9直选 · -/=翻页 · Tab下一个",
+                target_idx + 1,
+                total_alts,
+                page_num,
+                total_pages
+            ))
+        } else {
+            Some(format!("已选 {} (本轮已记住)", next_cand.text))
+        };
 
         Some(EngineAction::Commit {
             text: next_text,
@@ -553,7 +683,72 @@ impl ZetaEngine {
             mode_badge: self.mode_badge(),
             is_undo_flip: false,
             hint,
+            candidates: if keep_picker_open { page_cands } else { Vec::new() },
+            selected_index: if keep_picker_open { page_rel_idx } else { 0 },
+            semantic_trigger: None,
         })
+    }
+
+    fn handle_stream_picker_key(&mut self, event: &KeyEvent) -> Option<EngineAction> {
+        if event.modifiers.has_non_shift() {
+            return None;
+        }
+        let Some(last) = self.last_commit.as_ref() else {
+            return None;
+        };
+        if last.alternatives.len() < 2 {
+            return None;
+        }
+        let total = last.alternatives.len();
+        let cur_idx = last.alt_cursor;
+        let cur_page = cur_idx / CANDIDATE_PAGE_SIZE;
+        let total_pages = total.div_ceil(CANDIDATE_PAGE_SIZE);
+
+        if self.toggle_lang_combo.matches(event)
+            || matches!(event.keyval, keysym::DOWN | keysym::RIGHT)
+        {
+            return self.try_cycle_stream_alternative(1);
+        }
+        if matches!(event.keyval, keysym::UP | keysym::LEFT) {
+            return self.try_cycle_stream_alternative(-1);
+        }
+        if matches!(event.keyval, keysym::ESCAPE | keysym::RETURN) {
+            self.stream_picker_active = false;
+            return Some(EngineAction::UpdatePreedit {
+                revision: self.bump_revision(),
+                preedit: String::new(),
+                cursor: 0,
+                candidates: Vec::new(),
+                selected_index: 0,
+                mode_badge: self.mode_badge(),
+                llm_trigger: None,
+                hint: None,
+            });
+        }
+        if event.keyval == keysym::PAGE_DOWN || event.as_ascii_char() == Some('=') {
+            if cur_page + 1 < total_pages {
+                let target = ((cur_page + 1) * CANDIDATE_PAGE_SIZE).min(total - 1);
+                return self.apply_stream_alternative_index(target, true);
+            }
+            return self.apply_stream_alternative_index(cur_idx, true);
+        }
+        if event.keyval == keysym::PAGE_UP || event.as_ascii_char() == Some('-') {
+            if cur_page > 0 {
+                let target = (cur_page - 1) * CANDIDATE_PAGE_SIZE;
+                return self.apply_stream_alternative_index(target, true);
+            }
+            return self.apply_stream_alternative_index(cur_idx, true);
+        }
+        if let Some(ch) = event.as_ascii_char() {
+            if ('1'..='9').contains(&ch) {
+                let offset = (ch as usize) - ('1' as usize);
+                let target = cur_page * CANDIDATE_PAGE_SIZE + offset;
+                if target < total {
+                    return self.apply_stream_alternative_index(target, false);
+                }
+            }
+        }
+        None
     }
 
     // =========================================================================
@@ -569,6 +764,7 @@ impl ZetaEngine {
             return EngineAction::PassThrough {
                 mode_badge: self.mode_badge(),
                 llm_trigger: None,
+                semantic_trigger: None,
             };
         }
 
@@ -576,27 +772,33 @@ impl ZetaEngine {
             keysym::RETURN => {
                 self.ctx.observe_passthrough_char('\n');
                 self.last_commit = None;
+                self.semantic_window.clear();
                 self.manual_backspace_count = 0;
                 return EngineAction::PassThrough {
                     mode_badge: self.mode_badge(),
                     llm_trigger: None,
+                    semantic_trigger: None,
                 };
             }
             keysym::BACKSPACE => {
                 self.ctx.observe_backspace(1);
+                self.semantic_window.clear();
                 self.track_manual_backspace_retype();
                 return EngineAction::PassThrough {
                     mode_badge: self.mode_badge(),
                     llm_trigger: None,
+                    semantic_trigger: None,
                 };
             }
             keysym::LEFT | keysym::RIGHT | keysym::UP | keysym::DOWN | keysym::HOME
             | keysym::END => {
                 self.ctx.observe_cursor_jump();
                 self.last_commit = None;
+                self.semantic_window.clear();
                 return EngineAction::PassThrough {
                     mode_badge: self.mode_badge(),
                     llm_trigger: None,
+                    semantic_trigger: None,
                 };
             }
             _ => {}
@@ -606,6 +808,7 @@ impl ZetaEngine {
             return EngineAction::PassThrough {
                 mode_badge: self.mode_badge(),
                 llm_trigger: None,
+                semantic_trigger: None,
             };
         };
 
@@ -615,6 +818,7 @@ impl ZetaEngine {
             return EngineAction::PassThrough {
                 mode_badge: self.mode_badge(),
                 llm_trigger: None,
+                semantic_trigger: None,
             };
         }
 
@@ -628,12 +832,21 @@ impl ZetaEngine {
             if adapted != ch {
                 let s = adapted.to_string();
                 self.ctx.observe_committed(&s);
+                if let Some(last_tok) = self.semantic_window.back_mut() {
+                    if last_tok.trailing_punct.is_none() {
+                        last_tok.trailing_punct = Some(adapted);
+                    }
+                }
+                let semantic_trigger = self.build_semantic_trigger();
                 return EngineAction::Commit {
                     text: s,
                     delete_before_chars: 0,
                     mode_badge: self.mode_badge(),
                     is_undo_flip: false,
                     hint: None,
+                    candidates: Vec::new(),
+                    selected_index: 0,
+                    semantic_trigger,
                 };
             }
         }
@@ -642,6 +855,7 @@ impl ZetaEngine {
         EngineAction::PassThrough {
             mode_badge: self.mode_badge(),
             llm_trigger: None,
+            semantic_trigger: None,
         }
     }
 
@@ -673,6 +887,7 @@ impl ZetaEngine {
                     selected_index: 0,
                     mode_badge: self.mode_badge(),
                     llm_trigger: None,
+                    hint: None,
                 };
             }
             keysym::BACKSPACE => {
@@ -687,19 +902,21 @@ impl ZetaEngine {
                         selected_index: 0,
                         mode_badge: self.mode_badge(),
                         llm_trigger: None,
+                        hint: None,
                     };
                 }
                 return self.recompute_preedit();
             }
             keysym::SPACE => {
-                // Only record memory if user explicitly switched language away from #1 via Tab/arrows
+                // Record SQLite memory only on cross-language override; always record 30m session
+                // preference if the user picked a non-#1 homophone (e.g. `予以` -> `语义`).
                 let cross_lang_override = self.selected_index != 0
                     && self
                         .candidates
                         .first()
                         .zip(self.candidates.get(self.selected_index))
                         .is_some_and(|(a, b)| a.lang != b.lang);
-                return self.commit_selected_candidate(cross_lang_override);
+                return self.commit_selected_candidate(cross_lang_override, self.selected_index != 0);
             }
             keysym::DOWN | keysym::RIGHT => {
                 if !self.candidates.is_empty() {
@@ -717,6 +934,14 @@ impl ZetaEngine {
                 }
                 return self.make_update_action(None);
             }
+            keysym::PAGE_DOWN => {
+                self.step_candidate_page(1);
+                return self.make_update_action(None);
+            }
+            keysym::PAGE_UP => {
+                self.step_candidate_page(-1);
+                return self.make_update_action(None);
+            }
             _ => {}
         }
 
@@ -725,10 +950,21 @@ impl ZetaEngine {
         }
 
         if let Some(ch) = event.as_ascii_char() {
-            // Digit 1..=9 selects candidate — do NOT lock homophone choice into SQLite!
-            // Only record gentle memory if user picked a DIFFERENT language from candidate #1.
+            // `-` / `=` pagination when candidate pool exceeds 1 page
+            if ch == '=' && self.candidates.len() > CANDIDATE_PAGE_SIZE {
+                self.step_candidate_page(1);
+                return self.make_update_action(None);
+            }
+            if ch == '-' && self.candidates.len() > CANDIDATE_PAGE_SIZE && self.selected_index >= CANDIDATE_PAGE_SIZE {
+                self.step_candidate_page(-1);
+                return self.make_update_action(None);
+            }
+
+            // Digit 1..=9 selects within the current candidate page — records instant 30m session
+            // preference on homophone change (`予以` -> `语义`) without locking SQLite memory.
             if ('1'..='9').contains(&ch) {
-                let idx = (ch as usize) - ('1' as usize);
+                let page_start = (self.selected_index / CANDIDATE_PAGE_SIZE) * CANDIDATE_PAGE_SIZE;
+                let idx = page_start + ((ch as usize) - ('1' as usize));
                 if idx < self.candidates.len() {
                     self.selected_index = idx;
                     let cross_lang = idx != 0
@@ -737,7 +973,7 @@ impl ZetaEngine {
                             .first()
                             .zip(self.candidates.get(idx))
                             .is_some_and(|(a, b)| a.lang != b.lang);
-                    return self.commit_selected_candidate(cross_lang);
+                    return self.commit_selected_candidate(cross_lang, idx != 0);
                 }
             }
 
@@ -755,16 +991,25 @@ impl ZetaEngine {
                 raw.push(ch);
                 let orig = self.preedit.clone();
                 let alts = self.candidates.clone();
-                return self.finish_commit(raw, orig, CandidateLang::English, alts, false, false);
+                return self.finish_commit(raw, orig, CandidateLang::English, alts, false, false, false);
             }
 
             // Other punctuation commits current top candidate + adapted punctuation
             if ch.is_ascii_punctuation() {
-                let mut action = self.commit_selected_candidate(false);
-                if let EngineAction::Commit { ref mut text, .. } = action {
+                let mut action = self.commit_selected_candidate(false, self.selected_index != 0);
+                if let EngineAction::Commit {
+                    ref mut text,
+                    ref mut semantic_trigger,
+                    ..
+                } = action
+                {
                     let adapted = self.ctx.adapt_punctuation(ch, self.last_commit_was_chinese);
                     text.push(adapted);
                     self.ctx.observe_passthrough_char(adapted);
+                    if let Some(last_tok) = self.semantic_window.back_mut() {
+                        last_tok.trailing_punct = Some(adapted);
+                    }
+                    *semantic_trigger = self.build_semantic_trigger();
                 }
                 return action;
             }
@@ -801,6 +1046,7 @@ impl ZetaEngine {
             &self.config.lexicon,
             forced_lang,
         );
+        self.apply_deleted_text_demotion(&raw, &mut fusion.candidates);
         self.apply_session_correction_boost(&raw, &mut fusion.candidates);
         self.candidates = fusion.candidates;
         self.selected_index = 0;
@@ -825,7 +1071,11 @@ impl ZetaEngine {
         self.make_update_action(trigger)
     }
 
-    fn commit_selected_candidate(&mut self, record_preference: bool) -> EngineAction {
+    fn commit_selected_candidate(
+        &mut self,
+        record_memory: bool,
+        record_session: bool,
+    ) -> EngineAction {
         let raw = self.preedit.clone();
         let chosen = self
             .candidates
@@ -840,7 +1090,15 @@ impl ZetaEngine {
                 comment: None,
             });
         let alts = self.candidates.clone();
-        self.finish_commit(chosen.text, raw, chosen.lang, alts, record_preference, false)
+        self.finish_commit(
+            chosen.text,
+            raw,
+            chosen.lang,
+            alts,
+            record_memory,
+            record_session,
+            false,
+        )
     }
 
     fn commit_explicit_text(
@@ -851,29 +1109,45 @@ impl ZetaEngine {
     ) -> EngineAction {
         let raw = self.preedit.clone();
         let alts = self.candidates.clone();
-        self.finish_commit(text, raw, lang, alts, record_preference, false)
+        self.finish_commit(
+            text,
+            raw,
+            lang,
+            alts,
+            record_preference,
+            record_preference,
+            false,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn finish_commit(
         &mut self,
         text: String,
         raw_input: String,
         chosen_lang: CandidateLang,
         alternatives: Vec<Candidate>,
-        record_preference: bool,
+        record_memory: bool,
+        record_session: bool,
         from_stream_replace: bool,
     ) -> EngineAction {
         let app_category = self.ctx.app_category;
         let sub_mode = self.ctx.sub_mode;
 
-        if record_preference && !raw_input.is_empty() {
+        if record_memory && !raw_input.is_empty() {
             self.record_gentle_correction(app_category, sub_mode, &raw_input, &text, chosen_lang);
+        } else if record_session && !raw_input.is_empty() {
+            self.record_session_correction(&raw_input, &text, chosen_lang);
         }
 
         self.last_commit_was_chinese = text.chars().any(is_cjk);
         self.ctx.observe_committed(&text);
         self.manual_backspace_count = 0;
         self.recently_deleted = None;
+
+        if !raw_input.is_empty() {
+            self.record_semantic_token(&raw_input, &text, None, &alternatives, chosen_lang);
+        }
 
         self.last_commit = Some(LastCommit {
             committed_text: text.clone(),
@@ -890,6 +1164,7 @@ impl ZetaEngine {
 
         self.clear_active_composition();
         self.bump_revision();
+        let semantic_trigger = self.build_semantic_trigger();
 
         EngineAction::Commit {
             text,
@@ -897,6 +1172,9 @@ impl ZetaEngine {
             mode_badge: self.mode_badge(),
             is_undo_flip: false,
             hint: None,
+            candidates: Vec::new(),
+            selected_index: 0,
+            semantic_trigger,
         }
     }
 
@@ -915,14 +1193,37 @@ impl ZetaEngine {
             preferred_text,
             preferred_lang,
         );
+        self.record_session_correction(raw_input, preferred_text, preferred_lang);
+    }
+
+    fn record_session_correction(
+        &mut self,
+        raw_input: &str,
+        preferred_text: &str,
+        preferred_lang: CandidateLang,
+    ) {
+        if raw_input.is_empty() || preferred_text.is_empty() {
+            return;
+        }
+        let key = raw_input.to_ascii_lowercase();
         self.recent_corrections.insert(
-            raw_input.to_ascii_lowercase(),
+            key,
             SessionCorrection {
                 preferred_text: preferred_text.to_string(),
                 preferred_lang,
                 timestamp: Instant::now(),
             },
         );
+        if self.recent_corrections.len() > MAX_SESSION_CORRECTIONS {
+            if let Some(oldest) = self
+                .recent_corrections
+                .iter()
+                .min_by_key(|(_, v)| v.timestamp)
+                .map(|(k, _)| k.clone())
+            {
+                self.recent_corrections.remove(&oldest);
+            }
+        }
     }
 
     fn apply_session_correction_boost(&self, raw: &str, candidates: &mut [Candidate]) {
@@ -930,15 +1231,33 @@ impl ZetaEngine {
         let Some(sc) = self.recent_corrections.get(&key) else {
             return;
         };
-        if sc.timestamp.elapsed() > Duration::from_secs(60) {
+        if sc.timestamp.elapsed() > Duration::from_secs(SESSION_CORRECTION_TTL_SECS) {
             return;
         }
+        let top_score = candidates.first().map(|c| c.score).unwrap_or(0.95);
         if let Some(c) = candidates.iter_mut().find(|c| c.text == sc.preferred_text) {
-            c.score = (c.score + 0.14).max(1.04);
+            c.score = (c.score + 0.16).max(top_score + 0.08).max(1.06);
+            c.comment = Some("本轮偏好".to_string());
         } else if let Some(c) = candidates.iter_mut().find(|c| c.lang == sc.preferred_lang) {
             c.score += 0.10;
         }
         candidates.sort_by(|a, b| b.score.total_cmp(&a.score));
+    }
+
+    /// Exports recent session corrections (e.g. `yuyi->语义`) for the semantic verifier glossary.
+    pub fn recent_glossary(&self, limit: usize) -> Vec<String> {
+        let ttl = Duration::from_secs(SESSION_CORRECTION_TTL_SECS);
+        let mut items: Vec<(&String, &SessionCorrection)> = self
+            .recent_corrections
+            .iter()
+            .filter(|(_, sc)| sc.timestamp.elapsed() <= ttl)
+            .collect();
+        items.sort_by(|a, b| b.1.timestamp.cmp(&a.1.timestamp));
+        items
+            .into_iter()
+            .take(limit)
+            .map(|(k, sc)| format!("{k}->{}", sc.preferred_text))
+            .collect()
     }
 
     /// Post-commit Undo & Flip (`Alt+Backspace` by default):
@@ -1022,6 +1341,9 @@ impl ZetaEngine {
             mode_badge: self.mode_badge(),
             is_undo_flip: true,
             hint: Some(format!("已切换 → {}", replacement.text)),
+            candidates: Vec::new(),
+            selected_index: 0,
+            semantic_trigger: None,
         })
     }
 
@@ -1041,6 +1363,16 @@ impl ZetaEngine {
         }
     }
 
+    fn step_candidate_page(&mut self, delta_pages: isize) {
+        if self.candidates.is_empty() {
+            return;
+        }
+        let total_pages = self.candidates.len().div_ceil(CANDIDATE_PAGE_SIZE);
+        let cur_page = self.selected_index / CANDIDATE_PAGE_SIZE;
+        let next_page = (cur_page as isize + delta_pages).clamp(0, total_pages as isize - 1) as usize;
+        self.selected_index = (next_page * CANDIDATE_PAGE_SIZE).min(self.candidates.len() - 1);
+    }
+
     fn track_manual_backspace_retype(&mut self) {
         let Some(ref last) = self.last_commit else {
             return;
@@ -1050,8 +1382,17 @@ impl ZetaEngine {
         }
         self.manual_backspace_count += 1;
         if self.manual_backspace_count >= last.committed_text.chars().count() {
+            let core_text = if let Some(p) = last.trailing_punct {
+                last.committed_text
+                    .strip_suffix(p)
+                    .unwrap_or(&last.committed_text)
+                    .to_string()
+            } else {
+                last.committed_text.clone()
+            };
             self.recently_deleted = Some(DeletedCommit {
                 raw_input: last.raw_input.clone(),
+                failed_text: core_text,
                 failed_lang: last.chosen_lang,
                 timestamp: Instant::now(),
             });
@@ -1060,15 +1401,267 @@ impl ZetaEngine {
         }
     }
 
+    /// Only force-flips language on delete+retype when:
+    /// - User deleted an unwanted English word (`failed_lang == English`) -> prefer Chinese; OR
+    /// - User deleted a Chinese word whose raw input is an ambiguous real English word (e.g. `he`, `ai`, `main`) -> prefer English.
+    /// Deleting a pure Chinese pinyin word like `予以` (`yuyi`) does NOT force English — instead
+    /// `apply_deleted_text_demotion` demotes `予以` so #2 Chinese (`语义`) rises to #1!
     fn check_retype_forced_lang(&self, raw: &str) -> Option<CandidateLang> {
         let del = self.recently_deleted.as_ref()?;
         if del.timestamp.elapsed() > Duration::from_secs(8) {
             return None;
         }
-        if del.raw_input.eq_ignore_ascii_case(raw) {
-            return Some(del.failed_lang.opposite());
+        if !del.raw_input.eq_ignore_ascii_case(raw) {
+            return None;
         }
-        None
+        match del.failed_lang {
+            CandidateLang::English => Some(CandidateLang::Chinese),
+            CandidateLang::Chinese | CandidateLang::Mixed => {
+                let lower = raw.to_ascii_lowercase();
+                if self.lexicon.contains(&lower) {
+                    Some(CandidateLang::English)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    fn apply_deleted_text_demotion(&self, raw: &str, candidates: &mut [Candidate]) {
+        let Some(del) = self.recently_deleted.as_ref() else {
+            return;
+        };
+        if del.timestamp.elapsed() > Duration::from_secs(8)
+            || !del.raw_input.eq_ignore_ascii_case(raw)
+        {
+            return;
+        }
+        if del.failed_lang != CandidateLang::English && !self.lexicon.contains(&raw.to_ascii_lowercase()) {
+            if let Some(c) = candidates.iter_mut().find(|c| c.text == del.failed_text) {
+                c.score = (c.score - 0.40).max(0.01);
+            }
+            candidates.sort_by(|a, b| b.score.total_cmp(&a.score));
+        }
+    }
+
+    fn record_semantic_token(
+        &mut self,
+        raw_input: &str,
+        committed_text: &str,
+        trailing_punct: Option<char>,
+        alternatives: &[Candidate],
+        lang: CandidateLang,
+    ) {
+        if raw_input.len() < 2 || committed_text.is_empty() {
+            return;
+        }
+        let mut cands: Vec<String> = Vec::with_capacity(8);
+        cands.push(committed_text.to_string());
+        for c in alternatives.iter().take(10) {
+            if !cands.contains(&c.text) {
+                cands.push(c.text.clone());
+            }
+            if cands.len() >= 8 {
+                break;
+            }
+        }
+        if !cands.iter().any(|c| c.eq_ignore_ascii_case(raw_input)) {
+            cands.push(raw_input.to_string());
+        }
+
+        let id = self.next_token_id;
+        self.next_token_id = self.next_token_id.wrapping_add(1).max(1);
+        self.semantic_window.push_back(SemanticTokenRecord {
+            id,
+            raw_input: raw_input.to_string(),
+            committed_text: committed_text.to_string(),
+            trailing_punct,
+            candidates: cands,
+            lang,
+        });
+        while self.semantic_window.len() > MAX_SEMANTIC_WINDOW_TOKENS {
+            self.semantic_window.pop_front();
+        }
+    }
+
+    fn build_semantic_trigger(&self) -> Option<SemanticVerifyTrigger> {
+        let sv = &self.config.llm.semantic_verifier;
+        if !sv.enabled || sv.profile == "disabled" || self.ctx.sub_mode.is_pass_through() {
+            return None;
+        }
+        let max_edit = sv.max_editable_tokens.clamp(1, 5);
+        let tail: Vec<SemanticTokenRecord> = self
+            .semantic_window
+            .iter()
+            .rev()
+            .take(max_edit)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        if tail.is_empty() || !tail.iter().any(|t| t.candidates.len() >= 2) {
+            return None;
+        }
+        let window_text = self.ctx.line_buf.prefix_context(sv.window_chars.max(60));
+        if window_text.chars().count() < 4 {
+            return None;
+        }
+        Some(SemanticVerifyTrigger {
+            revision: self.revision,
+            window_text,
+            glossary: self.recent_glossary(12),
+            editable_tokens: tail,
+            app_class: self.ctx.window.app_class.clone(),
+            app_category: self.ctx.app_category,
+            sub_mode: self.ctx.sub_mode,
+        })
+    }
+
+    /// Validates an asynchronous semantic verifier output (`token_id`, `replacement`) against the
+    /// current revision and constrained candidate pool, staging a `SemanticSuggestion` ready for
+    /// one-key acceptance (`Alt+Return`) or immediate `AutoApply`.
+    pub fn prepare_semantic_suggestion(
+        &mut self,
+        revision: u64,
+        token_id: u64,
+        replacement: String,
+    ) -> Option<SemanticSuggestion> {
+        if revision != self.revision || !self.active_raw().is_empty() {
+            return None;
+        }
+        let clean = replacement.trim().to_string();
+        if clean.is_empty() {
+            return None;
+        }
+        let pos = self.semantic_window.iter().position(|t| t.id == token_id)?;
+        let target = &self.semantic_window[pos];
+        if target.committed_text == clean || !target.candidates.iter().any(|c| c == &clean) {
+            return None;
+        }
+
+        // Compute exact suffix from `pos` through the end of `semantic_window`
+        let mut expected_suffix = String::new();
+        let mut full_replacement = String::new();
+        for (i, tok) in self.semantic_window.iter().enumerate().skip(pos) {
+            expected_suffix.push_str(&tok.committed_text);
+            if i == pos {
+                full_replacement.push_str(&clean);
+            } else {
+                full_replacement.push_str(&tok.committed_text);
+            }
+            if let Some(p) = tok.trailing_punct {
+                expected_suffix.push(p);
+                full_replacement.push(p);
+            }
+        }
+        let delete_before_chars = expected_suffix.chars().count();
+        if delete_before_chars == 0 || delete_before_chars > 24 {
+            return None;
+        }
+
+        let accept_key = &self.config.llm.semantic_verifier.accept_shortcut;
+        let suggestion = SemanticSuggestion {
+            revision,
+            token_id,
+            original_text: target.committed_text.clone(),
+            replacement_text: clean.clone(),
+            raw_input: target.raw_input.clone(),
+            delete_before_chars,
+            expected_suffix,
+            full_replacement,
+            hint: format!(
+                "语义建议: {} → {} ({} 采纳)",
+                target.committed_text, clean, accept_key
+            ),
+        };
+        self.pending_suggestion = Some(suggestion.clone());
+        Some(suggestion)
+    }
+
+    /// Applies the currently staged `SemanticSuggestion` (via `Alt+Return` in `Suggest` mode or
+    /// automatically in `AutoApply` mode), verifying `surrounding_before` when available and
+    /// immediately teaching the 30-min session correction cache (`raw -> replacement`).
+    pub fn accept_pending_suggestion(
+        &mut self,
+        surrounding_before: Option<&str>,
+    ) -> Option<EngineAction> {
+        let sugg = self.pending_suggestion.take()?;
+        if sugg.revision != self.revision || !self.active_raw().is_empty() {
+            return None;
+        }
+        if let Some(before) = surrounding_before {
+            if !before.is_empty() && !before.ends_with(&sugg.expected_suffix) {
+                return None;
+            }
+        }
+
+        let new_lang = if sugg.replacement_text.chars().any(is_cjk) {
+            if sugg.replacement_text.bytes().any(|b| b.is_ascii_alphabetic()) {
+                CandidateLang::Mixed
+            } else {
+                CandidateLang::Chinese
+            }
+        } else {
+            CandidateLang::English
+        };
+
+        // Update semantic window record in place
+        if let Some(tok) = self.semantic_window.iter_mut().find(|t| t.id == sugg.token_id) {
+            tok.committed_text = sugg.replacement_text.clone();
+            tok.lang = new_lang;
+        }
+
+        self.ctx.observe_backspace(sugg.delete_before_chars);
+        self.ctx.observe_committed(&sugg.full_replacement);
+        self.last_commit_was_chinese = sugg.full_replacement.chars().any(is_cjk);
+        self.record_session_correction(&sugg.raw_input, &sugg.replacement_text, new_lang);
+
+        // Allow Alt+Backspace to immediately revert this semantic fix if desired
+        self.last_commit = Some(LastCommit {
+            committed_text: sugg.full_replacement.clone(),
+            raw_input: sugg.raw_input.clone(),
+            chosen_lang: new_lang,
+            alternatives: vec![
+                Candidate {
+                    text: sugg.full_replacement.clone(),
+                    raw_input: sugg.raw_input.clone(),
+                    lang: new_lang,
+                    score: 1.0,
+                    source: CandidateSource::LlmRerank,
+                    comment: Some("语义修正".to_string()),
+                },
+                Candidate {
+                    text: sugg.expected_suffix.clone(),
+                    raw_input: sugg.raw_input.clone(),
+                    lang: new_lang.opposite(),
+                    score: 0.9,
+                    source: CandidateSource::RawFallback,
+                    comment: Some("原文本".to_string()),
+                },
+            ],
+            alt_cursor: 0,
+            app_category: self.ctx.app_category,
+            sub_mode: self.ctx.sub_mode,
+            from_stream_replace: true,
+            trailing_punct: None,
+            timestamp: Instant::now(),
+        });
+        self.bump_revision();
+
+        Some(EngineAction::Commit {
+            text: sugg.full_replacement,
+            delete_before_chars: sugg.delete_before_chars,
+            mode_badge: self.mode_badge(),
+            is_undo_flip: false,
+            hint: Some(format!(
+                "已修正: {} → {} (Alt+BS撤回)",
+                sugg.original_text, sugg.replacement_text
+            )),
+            candidates: Vec::new(),
+            selected_index: 0,
+            semantic_trigger: None,
+        })
     }
 
     /// Applies an asynchronous L2 LLM result if the revision still matches current preedit/stream_word.
@@ -1119,7 +1712,7 @@ impl ZetaEngine {
                 comment: Some("AI混排".to_string()),
             };
             self.candidates.insert(0, item);
-            self.candidates.truncate(8);
+            self.candidates.truncate(27);
             self.selected_index = 0;
             true
         } else {
@@ -1150,16 +1743,39 @@ impl ZetaEngine {
     }
 
     fn make_update_action(&self, llm_trigger: Option<LlmTrigger>) -> EngineAction {
+        let (page_cands, page_rel_idx, page_num, total_pages) =
+            slice_candidate_page(&self.candidates, self.selected_index);
+        let hint = if total_pages > 1 {
+            Some(format!("第{page_num}/{total_pages}页 (-/=翻页)"))
+        } else {
+            None
+        };
         EngineAction::UpdatePreedit {
             revision: self.revision,
             preedit: self.preedit.clone(),
             cursor: self.preedit.len(),
-            candidates: self.candidates.clone(),
-            selected_index: self.selected_index,
+            candidates: page_cands,
+            selected_index: page_rel_idx,
             mode_badge: self.mode_badge(),
             llm_trigger,
+            hint,
         }
     }
+}
+
+fn slice_candidate_page(
+    all: &[Candidate],
+    selected_index: usize,
+) -> (Vec<Candidate>, usize, usize, usize) {
+    if all.is_empty() {
+        return (Vec::new(), 0, 1, 1);
+    }
+    let total_pages = all.len().div_ceil(CANDIDATE_PAGE_SIZE);
+    let clamped = selected_index.min(all.len() - 1);
+    let page = clamped / CANDIDATE_PAGE_SIZE;
+    let start = page * CANDIDATE_PAGE_SIZE;
+    let end = (start + CANDIDATE_PAGE_SIZE).min(all.len());
+    (all[start..end].to_vec(), clamped - start, page + 1, total_pages)
 }
 
 /// Checks if `ch` opens an inline code expression immediately after `word`
@@ -1571,5 +2187,153 @@ mod tests {
         let commit2 =
             engine.process_key(&KeyEvent::special(keysym::SPACE, KeyModifiers::none()), None);
         assert!(matches!(commit2, EngineAction::Commit { ref text, .. } if text == "he"));
+    }
+
+    #[test]
+    fn phase_a_chat_lowercase_typo_does_not_poison_session_lexicon() {
+        let mut cfg = ZetaConfig::default();
+        cfg.general.input_mode = InputMode::StreamReplace;
+        let mut engine = ZetaEngine::new(
+            cfg,
+            Arc::new(MockPinyinEngine::default()),
+            Arc::new(MemoryStore::open_in_memory().unwrap()),
+        );
+        engine.set_window(WindowInfo {
+            app_class: "com.t3tools.T3Code".into(),
+            app_title: "Chat".into(),
+        });
+
+        // Mistyping lowercase ASCII in chat must NOT enter SessionLexicon as a 0.98 English hotword
+        engine.ctx.observe_committed("nihao ");
+        assert!(engine.ctx.session_lexicon.lookup("nihao").is_none());
+        // Structured identifiers (CamelCase / ALLCAPS / snake_case) are still learned
+        engine.ctx.observe_committed("ZetaEngine ");
+        assert!(engine.ctx.session_lexicon.lookup("zetaengine").is_some());
+    }
+
+    #[test]
+    fn phase_a_backspace_retype_pure_chinese_demotes_word_instead_of_forcing_english() {
+        let mut cfg = ZetaConfig::default();
+        cfg.general.input_mode = InputMode::StreamReplace;
+        let mut engine = ZetaEngine::new(
+            cfg,
+            Arc::new(MockPinyinEngine::default()),
+            Arc::new(MemoryStore::open_in_memory().unwrap()),
+        );
+        engine.set_window(WindowInfo {
+            app_class: "com.t3tools.T3Code".into(),
+            app_title: "Chat".into(),
+        });
+
+        let out1 = type_str(&mut engine, "nihao ");
+        assert_eq!(out1, "你好");
+
+        // User deletes `你好` manually with 2 backspaces and retypes `nihao`
+        let _ = engine.process_key(
+            &KeyEvent::special(keysym::BACKSPACE, KeyModifiers::none()),
+            None,
+        );
+        let _ = engine.process_key(
+            &KeyEvent::special(keysym::BACKSPACE, KeyModifiers::none()),
+            None,
+        );
+        let out2 = type_str(&mut engine, "nihao ");
+        // Must pick #2 Chinese `拟好`, NOT force raw English `nihao`!
+        assert_eq!(out2, "拟好");
+    }
+
+    #[test]
+    fn phase_a_tab_picker_and_session_memory_persist_homophone_choice() {
+        let mut cfg = ZetaConfig::default();
+        cfg.general.input_mode = InputMode::StreamReplace;
+        let mut engine = ZetaEngine::new(
+            cfg,
+            Arc::new(MockPinyinEngine::default()),
+            Arc::new(MemoryStore::open_in_memory().unwrap()),
+        );
+        engine.set_window(WindowInfo {
+            app_class: "com.t3tools.T3Code".into(),
+            app_title: "Chat".into(),
+        });
+
+        let _ = type_str(&mut engine, "nihao ");
+        // Press Tab -> replaces with `拟好`, opens visible candidate bar, and remembers in session!
+        match engine.process_key(&KeyEvent::special(keysym::TAB, KeyModifiers::none()), None) {
+            EngineAction::Commit {
+                text, candidates, ..
+            } => {
+                assert_eq!(text, "拟好");
+                assert!(
+                    candidates.len() >= 2,
+                    "Tab in stream mode should open visible candidate picker"
+                );
+            }
+            other => panic!("expected Tab picker commit, got {other:?}"),
+        }
+
+        // Next time typing `nihao` in the same session, immediately prefers `拟好`!
+        let out2 = type_str(&mut engine, "nihao ");
+        assert_eq!(out2, "拟好");
+    }
+
+    #[test]
+    fn phase_b_semantic_suggestion_suggest_and_alt_enter_accept() {
+        let mut cfg = ZetaConfig::default();
+        cfg.general.input_mode = InputMode::StreamReplace;
+        cfg.llm.semantic_verifier.enabled = true;
+        cfg.llm.semantic_verifier.profile = "openrouter".into();
+        let mut engine = ZetaEngine::new(
+            cfg,
+            Arc::new(MockPinyinEngine::default()),
+            Arc::new(MemoryStore::open_in_memory().unwrap()),
+        );
+        engine.set_window(WindowInfo {
+            app_class: "com.t3tools.T3Code".into(),
+            app_title: "Chat".into(),
+        });
+
+        // Commit `nihao` -> `你好`, then `dayin` -> `打印`
+        let _ = type_str(&mut engine, "nihao ");
+        let _ = type_str(&mut engine, "dayin ");
+        let rev = engine.revision();
+
+        // Verifier suggests changing token #1 (`你好`) -> `拟好` while cursor sits after `打印`
+        let sugg = engine
+            .prepare_semantic_suggestion(rev, 1, "拟好".into())
+            .expect("valid constrained suggestion");
+        assert_eq!(sugg.expected_suffix, "你好打印");
+        assert_eq!(sugg.full_replacement, "拟好打印");
+        assert_eq!(sugg.delete_before_chars, 4);
+
+        // User presses Alt+Return to accept suggestion
+        let accept = engine.process_key(
+            &KeyEvent::special(
+                keysym::RETURN,
+                KeyModifiers {
+                    alt: true,
+                    ..Default::default()
+                },
+            ),
+            Some("测试你好打印"),
+        );
+        match accept {
+            EngineAction::Commit {
+                text,
+                delete_before_chars,
+                ..
+            } => {
+                assert_eq!(text, "拟好打印");
+                assert_eq!(delete_before_chars, 4);
+            }
+            other => panic!("expected semantic accept commit, got {other:?}"),
+        }
+
+        // Session memory now knows `nihao` -> `拟好`
+        assert!(
+            engine
+                .recent_glossary(5)
+                .iter()
+                .any(|g| g == "nihao->拟好")
+        );
     }
 }

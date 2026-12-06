@@ -76,6 +76,20 @@ allow_lan_for_denied_apps = false
 # Block prompts matching common secret patterns (API keys, Bearer tokens, sudo, passwords)
 block_secret_patterns = true
 
+[llm.semantic_verifier]
+# Async high-intelligence sliding-window semantic verifier (decoupled from fast L2 rerank)
+enabled = false
+# Profile name from [llm.profiles.*] (e.g. "openrouter")
+profile = "openrouter"
+# "suggest" (轻提示 + Alt+Return 一键采纳) | "auto_apply" (停顿无感回改 + Alt+Backspace 撤回)
+apply_mode = "suggest"
+# Idle pause (ms) after committing a word/clause before running semantic verification
+idle_ms = 700
+# Sliding window characters & editable tail tokens
+window_chars = 200
+max_editable_tokens = 3
+accept_shortcut = "Alt+Return"
+
 [llm.profiles.local_llamacpp]
 kind = "local_llamacpp"
 base_url = "http://127.0.0.1:8080/v1"

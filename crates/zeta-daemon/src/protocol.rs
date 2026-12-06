@@ -65,6 +65,20 @@ pub enum DaemonResponse {
         selected_index: usize,
         mode_badge: String,
     },
+    SemanticHint {
+        revision: u64,
+        hint: String,
+        mode_badge: String,
+    },
+    AsyncCommit {
+        revision: u64,
+        text: String,
+        delete_before_chars: usize,
+        expected_suffix: String,
+        mode_badge: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hint: Option<String>,
+    },
     NoUpdate,
     Ok,
     Error {

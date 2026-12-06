@@ -25,24 +25,40 @@ pub struct SessionLexicon {
 
 impl SessionLexicon {
     pub fn observe_text(&mut self, text: &str) {
+        self.observe_text_scoped(text, true);
+    }
+
+    /// Observes ASCII tokens from text.
+    /// In prose/chat (`allow_plain_lowercase = false`), only structured identifiers (CamelCase,
+    /// ALLCAPS, snake_case, or alphanumeric like `Zeta`, `Fcitx5`, `stream_replace`) are learned,
+    /// preventing mistyped lowercase pinyin or English words from poisoning future Chinese input.
+    pub fn observe_text_scoped(&mut self, text: &str, allow_plain_lowercase: bool) {
         let mut token = String::new();
         for ch in text.chars() {
             if ch.is_ascii_alphanumeric() || ch == '_' {
                 token.push(ch);
             } else {
-                self.record_token(&token);
+                self.record_token(&token, allow_plain_lowercase);
                 token.clear();
             }
         }
-        self.record_token(&token);
+        self.record_token(&token, allow_plain_lowercase);
     }
 
-    fn record_token(&mut self, token: &str) {
+    fn record_token(&mut self, token: &str, allow_plain_lowercase: bool) {
         if token.len() < 2 || token.len() > 32 {
             return;
         }
         if !token.bytes().any(|b| b.is_ascii_alphabetic()) {
             return;
+        }
+        if !allow_plain_lowercase {
+            let has_structure = token
+                .bytes()
+                .any(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+            if !has_structure {
+                return;
+            }
         }
         self.tick = self.tick.saturating_add(1);
         let key = token.to_ascii_lowercase();
@@ -253,34 +269,46 @@ impl ContextTracker {
         self.refresh_sub_mode();
     }
 
+    fn is_code_hotword_context(&self) -> bool {
+        matches!(
+            self.app_category,
+            AppCategory::CodeEditor | AppCategory::Terminal
+        ) || self.sub_mode == SubMode::InlineCodePassThrough
+    }
+
     pub fn reconcile_surrounding(&mut self, surrounding_before: Option<&str>) {
         if let Some(before) = surrounding_before {
             if !before.is_empty() {
                 self.line_buf.reconcile_surrounding(Some(before));
-                self.session_lexicon.observe_text(before);
                 self.refresh_sub_mode();
+                let allow_lower = self.is_code_hotword_context();
+                self.session_lexicon.observe_text_scoped(before, allow_lower);
             }
         }
     }
 
     pub fn observe_committed(&mut self, text: &str) {
         self.line_buf.push_str(text);
-        self.session_lexicon.observe_text(text);
         if text.contains('\n') {
             self.manual_bilingual_override = false;
         }
         self.refresh_sub_mode();
+        let allow_lower = self.is_code_hotword_context();
+        self.session_lexicon.observe_text_scoped(text, allow_lower);
     }
 
     pub fn observe_passthrough_char(&mut self, ch: char) {
         self.line_buf.push_char(ch);
-        if !ch.is_ascii_alphanumeric() && ch != '_' {
-            self.session_lexicon.observe_text(self.line_buf.current_line());
-        }
         if ch == '\n' || ch == '\r' {
             self.manual_bilingual_override = false;
         }
+        let was_code = self.is_code_hotword_context();
         self.refresh_sub_mode();
+        if !ch.is_ascii_alphanumeric() && ch != '_' {
+            let allow_lower = was_code || self.is_code_hotword_context();
+            self.session_lexicon
+                .observe_text_scoped(self.line_buf.current_line(), allow_lower);
+        }
     }
 
     pub fn observe_backspace(&mut self, count: usize) {
@@ -629,10 +657,16 @@ fn terminal_line_in_message_quote(line: &str) -> bool {
 /// like `print("aaa")`, `foo.bar(1, 2)`, `std::vec::Vec`, `arr[0]`, `` `code` ``, or `https://...`
 /// stays uninterrupted half-width ASCII without full-width punctuation or spurious popups.
 pub fn line_in_inline_code_expr(line: &str) -> bool {
-    // 1. Unclosed inline markdown backtick `` `... ``
+    // 1. Unclosed inline markdown backtick `` `... `` (with safety valve so a stray backtick
+    //    followed by CJK or long prose never locks the entire paragraph into English pass-through)
     let backticks = line.bytes().filter(|&b| b == b'`').count();
     if backticks % 2 == 1 {
-        return true;
+        if let Some(last_bt) = line.rfind('`') {
+            let tail = &line[last_bt + 1..];
+            if !tail.chars().any(is_cjk) && tail.chars().count() <= 64 {
+                return true;
+            }
+        }
     }
 
     // 2. Active URL or member/path chain at end of line without trailing whitespace
@@ -672,6 +706,7 @@ pub fn line_in_inline_code_expr(line: &str) -> bool {
     let chars: Vec<char> = line.chars().collect();
     let mut code_paren_depth: usize = 0;
     let mut code_bracket_depth: usize = 0;
+    let mut last_open_idx: usize = 0;
     let mut in_double = false;
     let mut in_single = false;
     let mut escaped = false;
@@ -701,12 +736,18 @@ pub fn line_in_inline_code_expr(line: &str) -> bool {
 
         match ch {
             '(' if code_paren_depth > 0 || prev_is_code_atom => {
+                if code_paren_depth == 0 && code_bracket_depth == 0 {
+                    last_open_idx = i;
+                }
                 code_paren_depth += 1;
             }
             ')' if code_paren_depth > 0 => {
                 code_paren_depth -= 1;
             }
             '[' if code_bracket_depth > 0 || prev_is_code_atom => {
+                if code_paren_depth == 0 && code_bracket_depth == 0 {
+                    last_open_idx = i;
+                }
                 code_bracket_depth += 1;
             }
             ']' if code_bracket_depth > 0 => {
@@ -722,7 +763,17 @@ pub fn line_in_inline_code_expr(line: &str) -> bool {
         }
     }
 
-    code_paren_depth > 0 || code_bracket_depth > 0 || in_double || in_single
+    if code_paren_depth > 0 || code_bracket_depth > 0 || in_double || in_single {
+        // Safety valve: if the user typed CJK or >48 chars after an unclosed `(`,
+        // treat it as prose rather than locking the entire rest of the line into English.
+        let tail = &chars[last_open_idx..];
+        let has_cjk_after = tail.iter().copied().any(is_cjk);
+        if has_cjk_after || tail.len() > 48 {
+            return false;
+        }
+        return true;
+    }
+    false
 }
 
 #[cfg(test)]

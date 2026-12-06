@@ -3,12 +3,16 @@ use std::time::{Duration, Instant};
 use reqwest::Client;
 use serde_json::{Value, json};
 use thiserror::Error;
-use zeta_core::{LlmConfig, LlmProfile, LlmProviderKind, LlmStrategy, LlmTrigger};
+use zeta_core::{
+    LlmConfig, LlmProfile, LlmProviderKind, LlmStrategy, LlmTrigger, SemanticVerifyTrigger,
+};
 
 use crate::privacy::{PrivacyDecision, PrivacyGuard};
 use crate::prompt::{
-    RERANK_SYSTEM_PROMPT, REWRITE_SYSTEM_PROMPT, build_rerank_prompt, build_rewrite_prompt,
-    parse_rerank_response, parse_rewrite_response, select_rerank_options,
+    RERANK_SYSTEM_PROMPT, REWRITE_SYSTEM_PROMPT, SEMANTIC_VERIFY_SYSTEM_PROMPT,
+    build_rerank_prompt, build_rewrite_prompt, build_semantic_verify_prompt,
+    parse_rerank_response, parse_rewrite_response, parse_semantic_verify_response,
+    select_rerank_options,
 };
 
 #[derive(Debug, Error)]
@@ -32,6 +36,14 @@ pub struct LlmOutcome {
     pub revision: u64,
     pub text: String,
     pub strategy: LlmStrategy,
+    pub provider_profile: String,
+    pub latency_ms: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct SemanticVerifyOutcome {
+    pub revision: u64,
+    pub fix: Option<(u64, String)>,
     pub provider_profile: String,
     pub latency_ms: u64,
 }
@@ -63,6 +75,70 @@ impl LlmClient {
     pub fn is_enabled(&self) -> bool {
         self.config.active_profile != "disabled"
             && self.config.profiles.contains_key(&self.config.active_profile)
+    }
+
+    pub fn is_semantic_verifier_enabled(&self) -> bool {
+        let sv = &self.config.semantic_verifier;
+        sv.enabled && sv.profile != "disabled" && self.config.profiles.contains_key(&sv.profile)
+    }
+
+    pub async fn verify_semantic(
+        &self,
+        trigger: &SemanticVerifyTrigger,
+    ) -> Result<SemanticVerifyOutcome, LlmError> {
+        let sv = &self.config.semantic_verifier;
+        if !sv.enabled || sv.profile == "disabled" {
+            return Err(LlmError::Disabled);
+        }
+        let profile_name = &sv.profile;
+        let profile = self
+            .config
+            .profiles
+            .get(profile_name)
+            .ok_or_else(|| LlmError::ProfileNotFound(profile_name.clone()))?;
+
+        // Enforce privacy guardrails before sending sliding-window context off-box
+        let joined_raw: String = trigger
+            .editable_tokens
+            .iter()
+            .map(|t| t.raw_input.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if let PrivacyDecision::Deny(reason) = self.privacy.check(
+            profile,
+            &trigger.app_class,
+            &trigger.window_text,
+            &joined_raw,
+        ) {
+            tracing::warn!(profile = %profile_name, reason = %reason, "semantic verifier blocked by privacy guardrail");
+            return Err(LlmError::PrivacyBlocked(reason));
+        }
+
+        let user_prompt = build_semantic_verify_prompt(trigger);
+        let start = Instant::now();
+        let raw_reply = match profile.kind {
+            LlmProviderKind::LocalLlamaCpp => {
+                self.call_openai_compat(profile, SEMANTIC_VERIFY_SYSTEM_PROMPT, &user_prompt, 32, true)
+                    .await?
+            }
+            LlmProviderKind::OpenAiCompat => {
+                self.call_openai_compat(profile, SEMANTIC_VERIFY_SYSTEM_PROMPT, &user_prompt, 32, false)
+                    .await?
+            }
+            LlmProviderKind::Ollama => {
+                self.call_ollama(profile, SEMANTIC_VERIFY_SYSTEM_PROMPT, &user_prompt, 32)
+                    .await?
+            }
+        };
+        let latency_ms = start.elapsed().as_millis() as u64;
+        let fix = parse_semantic_verify_response(&raw_reply, trigger);
+
+        Ok(SemanticVerifyOutcome {
+            revision: trigger.revision,
+            fix,
+            provider_profile: profile_name.clone(),
+            latency_ms,
+        })
     }
 
     pub async fn infer(
@@ -173,6 +249,13 @@ impl LlmClient {
         if cache_prompt {
             // llama-server KV cache prefix reuse
             body["cache_prompt"] = json!(true);
+        }
+        if base.contains("openrouter.ai")
+            && (profile.model.contains("gemini-2.5")
+                || profile.model.contains("gemini-3")
+                || profile.model.contains("deepseek"))
+        {
+            body["reasoning"] = json!({ "effort": "none" });
         }
 
         let timeout = Duration::from_millis(profile.timeout_ms.max(self.config.timeout_ms));

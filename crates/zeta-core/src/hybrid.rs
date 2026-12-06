@@ -112,7 +112,7 @@ pub fn fuse_candidates(
 
     // 4. Chinese candidates from librime (only if input contains pure ASCII letters)
     let rime_cands = if raw_input.bytes().all(|b| b.is_ascii_alphabetic()) {
-        pinyin.query(&lower, 6)
+        pinyin.query(&lower, 27)
     } else {
         Vec::new()
     };
@@ -142,8 +142,8 @@ pub fn fuse_candidates(
         } else {
             0.0
         };
-        let score = (rc.score + zh_prior + rime_penalty + repeat_discount - (idx as f32) * 0.03)
-            .max(0.05);
+        let score = (rc.score + zh_prior + rime_penalty + repeat_discount - (idx as f32) * 0.012)
+            .max(0.02);
         candidates.push(Candidate {
             text: rc.text.clone(),
             raw_input: raw_input.to_string(),
@@ -226,11 +226,27 @@ pub fn fuse_candidates(
         }
     }
 
-    // Deduplicate by text keeping highest score
+    // Deduplicate by text keeping highest score, while ALWAYS preserving the raw English candidate
+    // so Undo & Flip (`Alt+Backspace`) and Tab cycling can never lose the original ASCII input.
     candidates.sort_by(|a, b| b.score.total_cmp(&a.score));
     let mut seen = HashSet::new();
     candidates.retain(|c| seen.insert(c.text.clone()));
-    candidates.truncate(8);
+    if candidates.len() > 27 {
+        let raw_en = candidates
+            .iter()
+            .find(|c| c.lang == CandidateLang::English && c.text.eq_ignore_ascii_case(raw_input))
+            .cloned();
+        candidates.truncate(27);
+        if let Some(en_cand) = raw_en {
+            if !candidates
+                .iter()
+                .any(|c| c.lang == CandidateLang::English && c.text.eq_ignore_ascii_case(raw_input))
+            {
+                candidates.pop();
+                candidates.push(en_cand);
+            }
+        }
+    }
 
     let needs_llm = should_trigger_llm(
         raw_input,

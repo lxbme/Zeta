@@ -13,8 +13,8 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex, RwLock};
 use tokio::task::AbortHandle;
 use zeta_core::{
-    EngineAction, KeyEvent, LlmStrategy, MemoryStore, MockPinyinEngine, PinyinEngine, WindowInfo,
-    ZetaConfig, ZetaEngine,
+    EngineAction, KeyEvent, LlmStrategy, MemoryStore, MockPinyinEngine, PinyinEngine,
+    SemanticApplyMode, WindowInfo, ZetaConfig, ZetaEngine,
 };
 use zeta_llm::LlmClient;
 use zeta_rime::RimePinyinEngine;
@@ -38,6 +38,7 @@ struct Args {
 struct SessionEntry {
     engine: ZetaEngine,
     pending_llm: Option<AbortHandle>,
+    pending_semantic: Option<AbortHandle>,
     async_update: Option<DaemonResponse>,
 }
 
@@ -59,6 +60,7 @@ impl DaemonState {
                 self.memory.clone(),
             ),
             pending_llm: None,
+            pending_semantic: None,
             async_update: None,
         }
     }
@@ -234,6 +236,9 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
             if let Some(handle) = entry.pending_llm.take() {
                 handle.abort();
             }
+            if let Some(handle) = entry.pending_semantic.take() {
+                handle.abort();
+            }
             entry.async_update = None;
             entry.engine.set_window(win);
             DaemonResponse::Ok
@@ -242,6 +247,9 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
             let mut sessions = state.sessions.lock().await;
             if let Some(entry) = sessions.get_mut(&session_id) {
                 if let Some(handle) = entry.pending_llm.take() {
+                    handle.abort();
+                }
+                if let Some(handle) = entry.pending_semantic.take() {
                     handle.abort();
                 }
                 entry.async_update = None;
@@ -256,13 +264,14 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
             let mut sessions = state.sessions.lock().await;
             if let Some(entry) = sessions.get_mut(&session_id) {
                 if let Some(update) = entry.async_update.take() {
-                    if let DaemonResponse::AsyncUpdate {
-                        revision: upd_rev, ..
-                    } = &update
-                    {
-                        if *upd_rev == revision {
-                            return update;
-                        }
+                    let upd_rev = match &update {
+                        DaemonResponse::AsyncUpdate { revision, .. }
+                        | DaemonResponse::SemanticHint { revision, .. }
+                        | DaemonResponse::AsyncCommit { revision, .. } => Some(*revision),
+                        _ => None,
+                    };
+                    if upd_rev == Some(revision) {
+                        return update;
                     }
                 }
             }
@@ -307,8 +316,11 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
                     }
                 }
 
-                // Cancel any in-flight L2 request immediately on new keystroke
+                // Cancel any in-flight L2 or semantic verification request immediately on new keystroke
                 if let Some(handle) = entry.pending_llm.take() {
+                    handle.abort();
+                }
+                if let Some(handle) = entry.pending_semantic.take() {
                     handle.abort();
                 }
                 entry.async_update = None;
@@ -321,6 +333,15 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
                     EngineAction::UpdatePreedit { llm_trigger, .. }
                     | EngineAction::PassThrough { llm_trigger, .. } => llm_trigger.clone(),
                     EngineAction::Commit { .. } => None,
+                };
+                let maybe_semantic = match &action {
+                    EngineAction::Commit {
+                        semantic_trigger, ..
+                    }
+                    | EngineAction::PassThrough {
+                        semantic_trigger, ..
+                    } => semantic_trigger.clone(),
+                    EngineAction::UpdatePreedit { .. } => None,
                 };
                 if let Some(trig) = maybe_trigger {
                     if state.llm.is_enabled() {
@@ -368,6 +389,79 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
                             }
                         });
                         entry.pending_llm = Some(join.abort_handle());
+                    }
+                }
+
+                // Schedule idle async high-intelligence sliding-window semantic verification
+                if let Some(sem_trig) = maybe_semantic {
+                    if state.llm.is_semantic_verifier_enabled() {
+                        let st = state.clone();
+                        let sid = session_id.clone();
+                        let sv_cfg = state.config.llm.semantic_verifier.clone();
+                        let idle = Duration::from_millis(sv_cfg.idle_ms);
+                        let join = tokio::spawn(async move {
+                            tokio::time::sleep(idle).await;
+                            match st.llm.verify_semantic(&sem_trig).await {
+                                Ok(outcome) => {
+                                    tracing::debug!(
+                                        rev = outcome.revision,
+                                        fix = ?outcome.fix,
+                                        latency_ms = outcome.latency_ms,
+                                        profile = %outcome.provider_profile,
+                                        "semantic verifier finished"
+                                    );
+                                    let Some((tok_id, replacement)) = outcome.fix else {
+                                        return;
+                                    };
+                                    let mut guard = st.sessions.lock().await;
+                                    let Some(sess) = guard.get_mut(&sid) else {
+                                        return;
+                                    };
+                                    let Some(sugg) = sess.engine.prepare_semantic_suggestion(
+                                        outcome.revision,
+                                        tok_id,
+                                        replacement,
+                                    ) else {
+                                        return;
+                                    };
+                                    match sv_cfg.apply_mode {
+                                        SemanticApplyMode::Suggest => {
+                                            sess.async_update =
+                                                Some(DaemonResponse::SemanticHint {
+                                                    revision: sugg.revision,
+                                                    hint: sugg.hint,
+                                                    mode_badge: "语义建议".to_string(),
+                                                });
+                                        }
+                                        SemanticApplyMode::AutoApply => {
+                                            let expected_suffix = sugg.expected_suffix.clone();
+                                            if let Some(EngineAction::Commit {
+                                                text,
+                                                delete_before_chars,
+                                                mode_badge,
+                                                hint,
+                                                ..
+                                            }) = sess.engine.accept_pending_suggestion(None)
+                                            {
+                                                sess.async_update =
+                                                    Some(DaemonResponse::AsyncCommit {
+                                                        revision: outcome.revision,
+                                                        text,
+                                                        delete_before_chars,
+                                                        expected_suffix,
+                                                        mode_badge,
+                                                        hint,
+                                                    });
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    tracing::debug!(error = %e, "semantic verifier skipped/failed");
+                                }
+                            }
+                        });
+                        entry.pending_semantic = Some(join.abort_handle());
                     }
                 }
 

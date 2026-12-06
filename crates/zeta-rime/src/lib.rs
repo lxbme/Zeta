@@ -129,7 +129,7 @@ impl PinyinEngine for RimePinyinEngine {
             return Vec::new();
         }
 
-        let max = limit.min(16);
+        let max = limit.min(36);
         let mut buf: Vec<ZetaRimeCandidate> = (0..max)
             .map(|_| ZetaRimeCandidate {
                 text: std::ptr::null_mut(),
@@ -160,10 +160,15 @@ impl PinyinEngine for RimePinyinEngine {
                     .into_owned();
                 if c.is_empty() { None } else { Some(c) }
             };
+            let score = if idx < 6 {
+                0.95 - idx as f32 * 0.03
+            } else {
+                (0.77 - (idx - 6) as f32 * 0.015).max(0.15)
+            };
             results.push(PinyinCandidate {
                 text,
                 comment,
-                score: (0.95 - idx as f32 * 0.05).max(0.20),
+                score,
             });
         }
 

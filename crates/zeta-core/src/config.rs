@@ -299,6 +299,53 @@ fn default_profile_timeout_ms() -> u64 {
     600
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SemanticApplyMode {
+    /// Show a non-intrusive hint with one-key accept (default: Alt+Return).
+    Suggest,
+    /// Automatically replace in-place when idle and cursor/revision matches (undoable via Alt+Backspace).
+    AutoApply,
+}
+
+impl Default for SemanticApplyMode {
+    fn default() -> Self {
+        Self::Suggest
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SemanticVerifierConfig {
+    pub enabled: bool,
+    /// Profile name from `[llm.profiles.*]` dedicated to async high-intelligence semantic checks.
+    pub profile: String,
+    /// `"suggest"` (轻提示一键采纳) or `"auto_apply"` (停顿无感回改).
+    pub apply_mode: SemanticApplyMode,
+    /// Idle pause after committing a word/clause before calling the semantic verifier (ms).
+    pub idle_ms: u64,
+    /// Maximum recent context characters sent in the sliding semantic window.
+    pub window_chars: usize,
+    /// Maximum recent committed tokens exposed as editable targets (1..=5).
+    pub max_editable_tokens: usize,
+    /// Shortcut to accept a pending semantic suggestion (default: `"Alt+Return"`).
+    pub accept_shortcut: String,
+}
+
+impl Default for SemanticVerifierConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            profile: "openrouter".to_string(),
+            apply_mode: SemanticApplyMode::Suggest,
+            idle_ms: 700,
+            window_chars: 200,
+            max_editable_tokens: 3,
+            accept_shortcut: "Alt+Return".to_string(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LlmConfig {
@@ -308,6 +355,7 @@ pub struct LlmConfig {
     pub timeout_ms: u64,
     pub max_context_chars: usize,
     pub privacy: PrivacyConfig,
+    pub semantic_verifier: SemanticVerifierConfig,
     pub profiles: HashMap<String, LlmProfile>,
 }
 
@@ -357,6 +405,7 @@ impl Default for LlmConfig {
             timeout_ms: 600,
             max_context_chars: 160,
             privacy: PrivacyConfig::default(),
+            semantic_verifier: SemanticVerifierConfig::default(),
             profiles,
         }
     }

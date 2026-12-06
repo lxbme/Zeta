@@ -9,7 +9,7 @@ pub mod types;
 
 pub use config::{
     InputMode, KeyCombo, LexiconConfig, LlmConfig, LlmProfile, LlmProviderKind, LlmStrategy,
-    PrivacyConfig, ZetaConfig,
+    PrivacyConfig, SemanticApplyMode, SemanticVerifierConfig, ZetaConfig,
 };
 pub use context::{
     ContextTracker, LineContextBuffer, SessionLexicon, classify_window, infer_sub_mode,
@@ -22,5 +22,6 @@ pub use memory::{MemoryEntry, MemoryRecord, MemoryStore};
 pub use pinyin::{MockPinyinEngine, PinyinCandidate, PinyinEngine};
 pub use types::{
     AppCategory, Candidate, CandidateLang, CandidateSource, EngineAction, KeyEvent, KeyModifiers,
-    LlmTrigger, SubMode, WindowInfo, keysym,
+    LlmTrigger, SemanticSuggestion, SemanticTokenRecord, SemanticVerifyTrigger, SubMode,
+    WindowInfo, keysym,
 };
