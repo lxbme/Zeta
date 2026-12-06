@@ -17,7 +17,6 @@ add_library(zeta MODULE
 )
 
 set_target_properties(zeta PROPERTIES
-    PREFIX ""
     CXX_VISIBILITY_PRESET hidden
 )
 
@@ -28,4 +27,4 @@ target_link_libraries(zeta
 
 install(TARGETS zeta DESTINATION "${FCITX_INSTALL_ADDONDIR}")
 install(FILES data/zeta.conf DESTINATION "${FCITX_INSTALL_PKGDATADIR}/addon")
-install(FILES data/zeta-ime.conf DESTINATION "${FCITX_INSTALL_PKGDATADIR}/inputmethod")
+install(FILES data/zeta-ime.conf DESTINATION "${FCITX_INSTALL_PKGDATADIR}/inputmethod" RENAME zeta.conf)

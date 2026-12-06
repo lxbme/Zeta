@@ -408,9 +408,26 @@ pub fn is_cjk(ch: char) -> bool {
 }
 
 /// Classifies `AppCategory` purely from window class and title (standalone, no editor plugin).
+/// Uses dot/hyphen/underscore token matching so short app names like `code` or `st` never
+/// falsely match unrelated apps such as `com.t3tools.T3Code` or `telegram-desktop`.
 pub fn classify_window(win: &WindowInfo, cfg: &ContextConfig) -> AppCategory {
     let class_l = win.app_class.to_ascii_lowercase();
     let title_l = win.app_title.to_ascii_lowercase();
+    let class_tokens: Vec<&str> = class_l
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let matches_any = |patterns: &[String]| -> bool {
+        patterns.iter().any(|pat| {
+            let p = pat.to_ascii_lowercase();
+            if p.contains('-') || p.contains('_') || p.contains('.') {
+                class_l == p || class_l.contains(&p)
+            } else {
+                class_l == p || class_tokens.iter().any(|t| *t == p)
+            }
+        })
+    };
 
     let title_is_markdown = has_any_ext(&title_l, &[".md", ".mdx", ".txt", ".rst", ".org"]);
     let title_is_code = has_any_ext(
@@ -428,11 +445,11 @@ pub fn classify_window(win: &WindowInfo, cfg: &ContextConfig) -> AppCategory {
         || title_l.contains("helix")
         || title_l.contains("hx ");
 
-    if cfg.markdown_apps.iter().any(|m| class_l.contains(m)) {
+    if matches_any(&cfg.markdown_apps) {
         return AppCategory::MarkdownDoc;
     }
 
-    if cfg.terminal_apps.iter().any(|t| class_l.contains(t)) {
+    if matches_any(&cfg.terminal_apps) {
         if title_is_markdown {
             return AppCategory::MarkdownDoc;
         }
@@ -442,7 +459,7 @@ pub fn classify_window(win: &WindowInfo, cfg: &ContextConfig) -> AppCategory {
         return AppCategory::Terminal;
     }
 
-    if cfg.editor_apps.iter().any(|e| class_l.contains(e)) {
+    if matches_any(&cfg.editor_apps) {
         if title_is_markdown {
             return AppCategory::MarkdownDoc;
         }
@@ -709,6 +726,64 @@ mod tests {
                 &WindowInfo {
                     app_class: "kitty".into(),
                     app_title: "~/Projects/Zeta — zsh".into(),
+                },
+                &cfg
+            ),
+            AppCategory::Terminal
+        );
+    }
+
+    #[test]
+    fn token_matching_avoids_false_positives_on_t3code_and_telegram() {
+        let cfg = ContextConfig::default();
+        // `com.t3tools.T3Code` must NOT match editor `"code"`
+        assert_eq!(
+            classify_window(
+                &WindowInfo {
+                    app_class: "com.t3tools.T3Code".into(),
+                    app_title: "Zeta / LLM 中英文输入自动识别".into(),
+                },
+                &cfg
+            ),
+            AppCategory::ChatWriting
+        );
+        // `telegram-desktop` must NOT match terminal `"st"`
+        assert_eq!(
+            classify_window(
+                &WindowInfo {
+                    app_class: "org.telegram.desktop".into(),
+                    app_title: "Telegram".into(),
+                },
+                &cfg
+            ),
+            AppCategory::ChatWriting
+        );
+        // Real VS Code / Zed / WezTerm still match cleanly
+        assert_eq!(
+            classify_window(
+                &WindowInfo {
+                    app_class: "code-oss".into(),
+                    app_title: "main.rs - Code - OSS".into(),
+                },
+                &cfg
+            ),
+            AppCategory::CodeEditor
+        );
+        assert_eq!(
+            classify_window(
+                &WindowInfo {
+                    app_class: "dev.zed.Zed".into(),
+                    app_title: "main.rs".into(),
+                },
+                &cfg
+            ),
+            AppCategory::CodeEditor
+        );
+        assert_eq!(
+            classify_window(
+                &WindowInfo {
+                    app_class: "org.wezfurlong.wezterm".into(),
+                    app_title: "zsh".into(),
                 },
                 &cfg
             ),
