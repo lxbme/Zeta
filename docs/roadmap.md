@@ -8,35 +8,50 @@
 
 ---
 
-## Phase 2 — Core Interaction Overhaul (Current)
+## Phase 2 — Core Interaction Overhaul & Semantic Intelligence (In Progress)
 
-### Phase 2.1: Daily Usability Fixes
+### Phase 2.1: Daily Usability Fixes (Completed — `ecba913`)
 1. **Inline Code Expression State Machine**:
    - In `ChatWriting` / `MarkdownDoc` / `CommentBilingual`, typing an English identifier followed by `(`, `.`, `::`, `->`, `[` (e.g., `print("aaa")`, `foo.bar(1, 2)`, `std::vec::Vec`) enters a balanced inline code expression pass-through state.
-   - Prevents `(` from interrupting composition or converting to full-width `（`, and keeps string arguments/numbers half-width until the expression closes.
+   - Prevents `(` from interrupting composition or converting to full-width `（`, and keeps string arguments/numbers half-width until the expression closes (with chat-safe auto-exit on Chinese or unclosed length cap).
 2. **Gentle, Non-Locking Memory Weights**:
    - Ordinary candidate selection does not permanently lock a word.
-   - Explicit corrections (`Alt+Backspace` undo/flip, `Tab` language switch, `Return` raw English) write tiered soft bias (`+0.08` at count=1, `+0.16` at count=2, strong `+0.32` only at count≥3 with recency decay) and **no longer bypass L2** until reinforced.
+   - Explicit corrections (`Alt+Backspace` undo/flip, `Tab` language switch, `Return` raw English) write tiered soft bias (`+0.08` at count=1, `+0.16` at count=2, strong bias only at count≥3 with recency decay) and **no longer bypass L2** until reinforced.
    - CLI management: `zeta-cli memory list | forget <raw> | clear`.
 
-### Phase 2.2: English-Default Stream-and-Replace Mode (`input_mode = "stream_replace"`)
-1. **Uninterrupted English-First Typing**:
+### Phase 2.2: English-Default Stream-and-Replace Mode (`input_mode = "stream_replace"`) (Completed — `ecba913`..`b2edb4d`)
+1. **Uninterrupted English-First Typing & Stability**:
    - Keystrokes commit directly as native English (`<1ms` pass-through, zero popup interruption).
-   - `StreamBuffer` tracks the active word silently and triggers debounced L2 inference (`qwen3:1.7b`, ~33ms) in the background before the user reaches word end.
-2. **Boundary In-Place Replacement**:
-   - On `Space` or sentence punctuation (`,` `.` `?` `!` `;` `:`):
-     - If classified as English or code expression → left untouched.
-     - If classified as Chinese or bilingual mixed → replaces the just-typed ASCII span in-place (`deleteSurroundingText` with `Backspace * N` fallback) and adapts trailing punctuation.
-3. **Post-Replace Micro-Corrections**:
-   - `Alt+Backspace`: immediately reverts the replacement back to original ASCII English (or flips language) and records gentle correction feedback.
-   - `Tab` (within short post-replace window): cycles alternative homophones in-place (e.g., `你好` → `拟好` → `nihao`) without requiring a traditional popup.
-4. **Per-App Compatibility Fallback**:
+   - `StreamBuffer` tracks the active word silently, recovers from spurious Electron/Wayland mid-word `reset()` via `surrounding_before`, blocks 1-letter auto-replacement, and triggers debounced L2 inference (`qwen3:1.7b`, ~33ms) in the background.
+   - Fixed English stickiness: `SessionLexicon` no longer absorbs lowercase chat typos, backspace-retype of pure Chinese words demotes the deleted wrong word instead of forcing English, and known English words are protected from mixed-splitting.
+2. **Boundary In-Place Replacement & Full-Input Candidate Picker**:
+   - On `Space` or sentence punctuation (`,` `.` `?` `!` `;` `:`): English/code stays untouched; Chinese/bilingual mixed replaces the ASCII span in-place (`deleteSurroundingText` with `Backspace * N` fallback) and adapts trailing punctuation.
+   - Expanded candidate pool to **27 items** (9/page with `-`/`=` and `PageUp`/`PageDown` pagination).
+   - `Tab` (within post-replace window): cycles homophones in-place and opens a visible 9-item candidate bar (`1-9` direct select, `-`/`=` pagination, `Esc`/`Return` dismiss, typing auto-closes).
+   - `Alt+Backspace`: reverts replacement back to original ASCII English (or flips language) and records gentle feedback.
+   - Bare modifier keydowns (`Alt_L`, `Shift_L`, `Ctrl_L`, `Super_L`) are ignored so modifier chords never prematurely dismiss popups or semantic hints (`ab55583`).
+3. **Per-App Compatibility Fallback**:
    - `stream_fallback_apps` allows any client with flaky `Backspace * N` timing to fall back cleanly to `preedit_popup`.
 
-### Phase 2.3: Observability & Hot Reload
+### Phase 2.2b: Modern Lexicon, Full-Phrase Completion & Async Semantic Verifier (Completed — `b996bd1`..`b2edb4d`)
+1. **`rime-ice` + `wanxiang` N-gram Upgrade & Full-Input Candidate Completion**:
+   - Deployed `rime-ice` + `wanxiang-lts-zh-hans.gram` (`librime-octagram`) for high first-candidate accuracy.
+   - Upgraded `zeta-rime` (`highlight_candidate` + `get_candidate_preview`) to automatically complete Rime partial-prefix candidates (`一键` + `chehui` → `一键撤回`, `无感` + `fangan` → `无感方案`, `语义` + `yanzheng` → `语义验证`), preventing multi-character phrase truncation, filtering emoji prefixes, and demoting oversized autocomplete extensions (`b2edb4d`).
+2. **30-Minute Session Correction Memory & Glossary**:
+   - Manual homophone picks (`Tab` / `1-9`) and accepted semantic suggestions immediately boost the chosen word for 30 minutes within the session and feed the verifier's `Glossary` without polluting persistent SQLite memory.
+3. **Asynchronous Sliding-Window Semantic Verifier (`[llm.semantic_verifier]`)**:
+   - Decoupled from fast-path local L2 (`qwen3:1.7b`), running **`qwen/qwen3-235b-a22b-2507`** via OpenRouter (selected from a 10-model accuracy/latency/cost benchmark) after `idle_ms = 700` pause with full privacy guardrails.
+   - Operates in **`suggest` mode** by default: displays non-blocking overlay hint (`语义建议: 原词 → 目标词 (Alt+Return 采纳)`), supports one-key **`Alt+Return`** in-place correction + `Alt+Backspace` undo; also supports configurable `auto_apply` mode.
+   - Protected by 4 safety guards: strict candidate-pool membership (zero hallucinations), pure-CJK length-truncation rejection, `revision` lock, and `surrounding_before` suffix verification.
+4. **Current Verification Baseline**:
+   - `cargo test --workspace`: **32/32 passed**
+   - Regression benchmarks (`rime_ice`): `cases.json` (**10/10**), `cases_phrases.json` (**18/18**), `cases_phase2.json --stream` (**8/8**) — **36/36 (100%)**, L1 sync P50 ~0.7–1.2ms.
+
+### Phase 2.3: Observability & Hot Reload (Next)
 - Config & user lexicon hot reload without restarting `zeta-daemon`
-- `zeta-cli stats` for L0/L1/L2 hit rates, latency distributions, and correction rate
-- 50+ regression benchmark suite
+- `zeta-cli stats` for L0/L1/L2/semantic hit rates, latency distributions, and correction rate
+- 50+ regression benchmark suite (including multi-syllable homophone & semantic verification cases)
+- Evaluate toggling `semantic_verifier.apply_mode = "auto_apply"` after real-world `suggest` soak testing
 
 ---
 
