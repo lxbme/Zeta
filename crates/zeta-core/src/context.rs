@@ -494,7 +494,11 @@ pub fn infer_sub_mode(app: AppCategory, line: &str, in_block_comment: bool) -> S
     match app {
         AppCategory::CodeEditor => {
             if in_block_comment || line_has_open_comment(line) {
-                SubMode::CommentBilingual
+                if line_in_inline_code_expr(line) {
+                    SubMode::InlineCodePassThrough
+                } else {
+                    SubMode::CommentBilingual
+                }
             } else {
                 SubMode::CodePassThrough
             }
@@ -507,7 +511,7 @@ pub fn infer_sub_mode(app: AppCategory, line: &str, in_block_comment: bool) -> S
             }
         }
         AppCategory::MarkdownDoc | AppCategory::ChatWriting => {
-            if writing_line_in_inline_code_or_url(line) {
+            if line_in_inline_code_expr(line) {
                 SubMode::InlineCodePassThrough
             } else {
                 SubMode::BilingualAuto
@@ -621,22 +625,104 @@ fn terminal_line_in_message_quote(line: &str) -> bool {
     in_double || in_single
 }
 
-/// Detects unclosed inline backtick `` `code `` or active URL without trailing space.
-fn writing_line_in_inline_code_or_url(line: &str) -> bool {
+/// Detects inline code contexts inside chat / markdown / comments so typing code snippets
+/// like `print("aaa")`, `foo.bar(1, 2)`, `std::vec::Vec`, `arr[0]`, `` `code` ``, or `https://...`
+/// stays uninterrupted half-width ASCII without full-width punctuation or spurious popups.
+pub fn line_in_inline_code_expr(line: &str) -> bool {
+    // 1. Unclosed inline markdown backtick `` `... ``
     let backticks = line.bytes().filter(|&b| b == b'`').count();
     if backticks % 2 == 1 {
         return true;
     }
-    if let Some(last_word) = line.split_whitespace().last() {
-        if !line.ends_with(char::is_whitespace)
-            && (last_word.starts_with("http://")
+
+    // 2. Active URL or member/path chain at end of line without trailing whitespace
+    if !line.is_empty() && !line.ends_with(char::is_whitespace) {
+        if let Some(last_word) = line.split_whitespace().last() {
+            if last_word.starts_with("http://")
                 || last_word.starts_with("https://")
-                || last_word.starts_with("file://"))
-        {
-            return true;
+                || last_word.starts_with("file://")
+                || last_word.starts_with("ssh://")
+                || last_word.starts_with("git@")
+            {
+                return true;
+            }
+            // Member/scope/path access immediately following an ASCII identifier (e.g. `foo.`, `std::`, `obj->`)
+            if (last_word.ends_with("::") || last_word.ends_with("->"))
+                && last_word.len() > 2
+                && last_word.as_bytes()[0].is_ascii_alphabetic()
+            {
+                return true;
+            }
+            if last_word.ends_with('.')
+                && last_word.len() >= 2
+                && last_word
+                    .bytes()
+                    .take(last_word.len() - 1)
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
+                && last_word.bytes().any(|b| b.is_ascii_alphabetic())
+            {
+                return true;
+            }
         }
     }
-    false
+
+    // 3. Balanced scan for code call/index expressions: `ident(...)` or `ident[...]`
+    // Only starts a code call when `(` or `[` immediately follows an ASCII identifier/closer (`print(`, `arr[`, `fn()(`),
+    // so prose like `这是(说明` is NOT misclassified as a code expression.
+    let chars: Vec<char> = line.chars().collect();
+    let mut code_paren_depth: usize = 0;
+    let mut code_bracket_depth: usize = 0;
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+
+    for i in 0..chars.len() {
+        let ch = chars[i];
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_double || in_single {
+            if ch == '\\' {
+                escaped = true;
+                continue;
+            }
+            if in_double && ch == '"' {
+                in_double = false;
+            } else if in_single && ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+
+        let prev_is_code_atom = i > 0
+            && (chars[i - 1].is_ascii_alphanumeric()
+                || matches!(chars[i - 1], '_' | ')' | ']' | '>' | '(' | '['));
+
+        match ch {
+            '(' if code_paren_depth > 0 || prev_is_code_atom => {
+                code_paren_depth += 1;
+            }
+            ')' if code_paren_depth > 0 => {
+                code_paren_depth -= 1;
+            }
+            '[' if code_bracket_depth > 0 || prev_is_code_atom => {
+                code_bracket_depth += 1;
+            }
+            ']' if code_bracket_depth > 0 => {
+                code_bracket_depth -= 1;
+            }
+            '"' if code_paren_depth > 0 || code_bracket_depth > 0 => {
+                in_double = true;
+            }
+            '\'' if code_paren_depth > 0 || code_bracket_depth > 0 => {
+                in_single = true;
+            }
+            _ => {}
+        }
+    }
+
+    code_paren_depth > 0 || code_bracket_depth > 0 || in_double || in_single
 }
 
 #[cfg(test)]

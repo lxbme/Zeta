@@ -56,6 +56,22 @@ impl Default for LexiconConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InputMode {
+    /// Traditional IME preedit + candidate popup (Space commits selected candidate).
+    PreeditPopup,
+    /// English-default continuous typing: ASCII passes through uninterrupted, and Chinese/mixed
+    /// words are replaced in-place at Space/punctuation boundaries.
+    StreamReplace,
+}
+
+impl Default for InputMode {
+    fn default() -> Self {
+        Self::PreeditPopup
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GeneralConfig {
@@ -64,6 +80,12 @@ pub struct GeneralConfig {
     pub rime_schema: String,
     pub rime_shared_data_dir: PathBuf,
     pub rime_user_data_dir: Option<PathBuf>,
+    /// Interaction mode: `"preedit_popup"` or `"stream_replace"`.
+    pub input_mode: InputMode,
+    /// Apps that should fall back from `stream_replace` to `preedit_popup` if needed.
+    pub stream_fallback_apps: Vec<String>,
+    /// Window (ms) after an in-place stream replacement during which `Tab` cycles homophones.
+    pub stream_cycle_window_ms: u64,
 }
 
 impl Default for GeneralConfig {
@@ -74,6 +96,9 @@ impl Default for GeneralConfig {
             rime_schema: "pinyin_simp".to_string(),
             rime_shared_data_dir: PathBuf::from("/usr/share/rime-data"),
             rime_user_data_dir: None,
+            input_mode: InputMode::PreeditPopup,
+            stream_fallback_apps: Vec::new(),
+            stream_cycle_window_ms: 4_000,
         }
     }
 }

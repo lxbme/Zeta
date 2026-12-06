@@ -2,7 +2,9 @@ use std::collections::HashSet;
 
 use crate::config::LexiconConfig;
 use crate::context::{ContextTracker, is_cjk};
-use crate::lexicon::{EnglishLexicon, is_valid_full_pinyin_sequence, looks_like_valid_pinyin_chars};
+use crate::lexicon::{
+    EnglishLexicon, has_doubled_vowel, is_valid_full_pinyin_sequence, looks_like_valid_pinyin_chars,
+};
 use crate::memory::MemoryStore;
 use crate::pinyin::PinyinEngine;
 use crate::types::{AppCategory, Candidate, CandidateLang, CandidateSource, SubMode};
@@ -45,18 +47,10 @@ pub fn fuse_candidates(
     let valid_full_py = is_valid_full_pinyin_sequence(&lower);
     let has_case_boundary = lexicon.has_pinyin_case_boundary(raw_input);
 
-    // 1. User correction memory (highest bias when present)
-    if let Some(mem) = memory.lookup(ctx.app_category, ctx.sub_mode, raw_input) {
-        let boost = (1.15 + (mem.count.min(5) as f32) * 0.03).min(1.30);
-        candidates.push(Candidate {
-            text: mem.preferred_text,
-            raw_input: raw_input.to_string(),
-            lang: mem.preferred_lang,
-            score: boost,
-            source: CandidateSource::Memory,
-            comment: Some("已记住".to_string()),
-        });
-    }
+    // 1. Lookup gentle SQLite correction memory (applied AFTER base candidates so a single
+    //    correction gently nudges ranking without hard-locking out other valid words or skipping L2).
+    let mem_entry = memory.lookup(ctx.app_category, ctx.sub_mode, raw_input);
+    let strong_memory_override = mem_entry.as_ref().is_some_and(|m| m.count >= 3);
 
     // 2. Context priors
     let (zh_prior, en_prior) = match (ctx.app_category, ctx.sub_mode) {
@@ -125,6 +119,8 @@ pub fn fuse_candidates(
 
     let rime_penalty = if has_case_boundary {
         -0.35
+    } else if has_doubled_vowel(&lower) && lexicon.contains(&lower) {
+        -0.35
     } else if !valid_full_py && !looks_like_valid_pinyin_chars(&lower) {
         -0.38
     } else if !valid_full_py && (lexicon.contains(&lower) || lexicon.is_strong_tech(&lower)) {
@@ -169,12 +165,53 @@ pub fn fuse_candidates(
     });
 
     // 6. Unspaced bilingual mixed-split & case-boundary candidates
-    if raw_input.len() >= 4
+    // IRONCLAD RULE: never split a word that is ALREADY a known English word (e.g. `replace`, `hello`)
+    // unless it has an explicit Chinese-pinyin -> Capitalized case boundary (e.g. `shangchuandaoGithub`).
+    let is_known_english = lexicon.contains(&lower) && !has_case_boundary;
+    if !is_known_english
+        && raw_input.len() >= 4
         && raw_input.len() <= 48
         && raw_input.bytes().all(|b| b.is_ascii_alphabetic())
     {
         for mixed in synthesize_mixed_candidates(raw_input, ctx, pinyin, lexicon, lex_cfg) {
             candidates.push(mixed);
+        }
+    }
+
+    // 6b. Apply gentle, recency-decayed SQLite memory bias without blocking L2 until reinforced (count >= 3)
+    if let Some(mem) = mem_entry {
+        let recency = mem.recency_factor();
+        let target_floor = match mem.count {
+            0 | 1 => 0.90 + 0.04 * recency, // gentle nudge (~0.94): competitive with Rime, L2 still arbitrates
+            2 => 0.94 + 0.06 * recency,     // moderate (~1.00): still allows L2 context check
+            _ => 1.02 + 0.08 * recency,     // strong (>=3 corrections): trusted personal default
+        };
+        let bonus = match mem.count {
+            0 | 1 => 0.08 * recency,
+            2 => 0.16 * recency,
+            _ => 0.26 * recency,
+        };
+        if let Some(existing) = candidates.iter_mut().find(|c| c.text == mem.preferred_text) {
+            existing.score = (existing.score + bonus).max(target_floor);
+            if mem.count >= 3 {
+                existing.source = CandidateSource::Memory;
+            }
+            if existing.comment.is_none() {
+                existing.comment = Some("习惯".to_string());
+            }
+        } else {
+            candidates.push(Candidate {
+                text: mem.preferred_text,
+                raw_input: raw_input.to_string(),
+                lang: mem.preferred_lang,
+                score: target_floor,
+                source: if mem.count >= 3 {
+                    CandidateSource::Memory
+                } else {
+                    CandidateSource::RawFallback
+                },
+                comment: Some("习惯".to_string()),
+            });
         }
     }
 
@@ -201,6 +238,7 @@ pub fn fuse_candidates(
         lexicon,
         session_match.is_some(),
         phrase_bigram_hit,
+        strong_memory_override,
     );
 
     FusionResult {
@@ -344,7 +382,8 @@ fn synthesize_mixed_candidates(
                 }
             }
 
-            // Transition 2: Valid full-pinyin segment `lower[i..j]` (only when lowercase at boundaries)
+            // Transition 2: Valid full-pinyin segment `lower[i..j]` (len >= 2, lowercase at boundaries)
+            // Requiring len >= 2 prevents 1-letter vowel junk splits like `hell` + `o(哦)` or `replac` + `e(额)`.
             // Avoid merging two adjacent pinyin segments back-to-back to keep path canonical.
             let last_was_pinyin = matches!(cur_path.last(), Some(MixedPiece::Pinyin { .. }));
             if !last_was_pinyin && raw_input.as_bytes()[i].is_ascii_lowercase() {
@@ -352,6 +391,9 @@ fn synthesize_mixed_candidates(
                     // Stop if an uppercase char appears inside a pinyin segment (must split at case boundary!)
                     if !raw_input.as_bytes()[end - 1].is_ascii_lowercase() {
                         break;
+                    }
+                    if end - i < 2 {
+                        continue;
                     }
                     // Only split before `n` or before a position that actually starts an English span
                     if end < n && by_start[end].is_empty() {
@@ -575,12 +617,13 @@ fn should_trigger_llm(
     lexicon: &EnglishLexicon,
     has_session_hotword: bool,
     phrase_bigram_hit: bool,
+    strong_memory_override: bool,
 ) -> bool {
     if candidates.len() < 2 || raw_input.len() < 2 {
         return false;
     }
-    // Trust explicit SQLite correction memory or high-confidence English phrase bigram without L2
-    if candidates[0].source == CandidateSource::Memory || phrase_bigram_hit {
+    // Only skip L2 for memory when the user reinforced the same correction >= 3 times
+    if strong_memory_override || phrase_bigram_hit {
         return false;
     }
     // 1. Input is genuinely ambiguous (valid full pinyin AND in English lexicon, e.g. `he`, `ai`, `can`)

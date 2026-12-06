@@ -217,7 +217,13 @@ pub struct LlmTrigger {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum EngineAction {
     /// Forward keystroke directly to the target application (<1ms path).
-    PassThrough { mode_badge: String },
+    /// In `stream_replace` mode, may also carry a silent background `llm_trigger` to pre-score
+    /// the active word before the user presses Space.
+    PassThrough {
+        mode_badge: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        llm_trigger: Option<LlmTrigger>,
+    },
     /// Update IME preedit and candidate popup.
     UpdatePreedit {
         revision: u64,
@@ -229,12 +235,14 @@ pub enum EngineAction {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         llm_trigger: Option<LlmTrigger>,
     },
-    /// Commit text (optionally deleting characters before cursor for Undo & Flip).
+    /// Commit text (optionally deleting characters before cursor for StreamReplace / Undo & Flip).
     Commit {
         text: String,
         delete_before_chars: usize,
         mode_badge: String,
         #[serde(default)]
         is_undo_flip: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hint: Option<String>,
     },
 }

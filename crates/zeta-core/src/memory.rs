@@ -12,6 +12,36 @@ pub struct MemoryEntry {
     pub preferred_text: String,
     pub preferred_lang: CandidateLang,
     pub count: u32,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryRecord {
+    pub app_category: String,
+    pub sub_mode: String,
+    pub raw_input: String,
+    pub preferred_text: String,
+    pub preferred_lang: CandidateLang,
+    pub count: u32,
+    pub updated_at: i64,
+}
+
+impl MemoryEntry {
+    /// Returns a recency decay factor in (0.4, 1.0] based on entry age.
+    pub fn recency_factor(&self) -> f32 {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        let age_secs = now.saturating_sub(self.updated_at);
+        if age_secs <= 86_400 {
+            1.0
+        } else if age_secs <= 7 * 86_400 {
+            0.75
+        } else {
+            0.45
+        }
+    }
 }
 
 /// Local SQLite correction & preference memory (`(app_category, sub_mode, raw_input) -> preference`).
@@ -107,7 +137,7 @@ impl MemoryStore {
         let key = raw_input.to_ascii_lowercase();
         let exact = conn
             .query_row(
-                "SELECT preferred_text, preferred_lang, count
+                "SELECT preferred_text, preferred_lang, count, updated_at
                  FROM corrections
                  WHERE app_category = ?1 AND sub_mode = ?2 AND raw_input = ?3",
                 params![app_category.as_str(), sub_mode.as_str(), &key],
@@ -115,10 +145,12 @@ impl MemoryStore {
                     let text: String = row.get(0)?;
                     let lang: String = row.get(1)?;
                     let count: u32 = row.get(2)?;
+                    let updated_at: i64 = row.get(3)?;
                     Ok(MemoryEntry {
                         preferred_text: text,
                         preferred_lang: CandidateLang::from_str_lossy(&lang),
                         count,
+                        updated_at,
                     })
                 },
             )
@@ -130,7 +162,7 @@ impl MemoryStore {
         }
         // Fallback: same app_category regardless of sub_mode
         conn.query_row(
-            "SELECT preferred_text, preferred_lang, count
+            "SELECT preferred_text, preferred_lang, count, updated_at
              FROM corrections
              WHERE app_category = ?1 AND raw_input = ?2
              ORDER BY count DESC, updated_at DESC
@@ -140,16 +172,60 @@ impl MemoryStore {
                 let text: String = row.get(0)?;
                 let lang: String = row.get(1)?;
                 let count: u32 = row.get(2)?;
+                let updated_at: i64 = row.get(3)?;
                 Ok(MemoryEntry {
                     preferred_text: text,
                     preferred_lang: CandidateLang::from_str_lossy(&lang),
                     count,
+                    updated_at,
                 })
             },
         )
         .optional()
         .ok()
         .flatten()
+    }
+
+    pub fn list_entries(&self, limit: usize) -> Result<Vec<MemoryRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT app_category, sub_mode, raw_input, preferred_text, preferred_lang, count, updated_at
+             FROM corrections
+             ORDER BY updated_at DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |row| {
+            let lang: String = row.get(4)?;
+            Ok(MemoryRecord {
+                app_category: row.get(0)?,
+                sub_mode: row.get(1)?,
+                raw_input: row.get(2)?,
+                preferred_text: row.get(3)?,
+                preferred_lang: CandidateLang::from_str_lossy(&lang),
+                count: row.get(5)?,
+                updated_at: row.get(6)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn forget(&self, raw_input: &str) -> Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        let deleted = conn.execute(
+            "DELETE FROM corrections WHERE raw_input = ?1",
+            params![raw_input.to_ascii_lowercase()],
+        )?;
+        Ok(deleted)
+    }
+
+    pub fn clear_all(&self) -> Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        let deleted = conn.execute("DELETE FROM corrections", [])?;
+        Ok(deleted)
     }
 }
 
@@ -158,7 +234,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn memory_records_and_updates_corrections() {
+    fn memory_records_updates_forgets_and_clears() {
         let store = MemoryStore::open_in_memory().unwrap();
         store
             .record_correction(
@@ -188,5 +264,9 @@ mod tests {
             .lookup(AppCategory::ChatWriting, SubMode::BilingualAuto, "pr")
             .unwrap();
         assert_eq!(entry2.count, 2);
+
+        assert_eq!(store.list_entries(10).unwrap().len(), 1);
+        assert_eq!(store.forget("pr").unwrap(), 1);
+        assert!(store.lookup(AppCategory::ChatWriting, SubMode::BilingualAuto, "pr").is_none());
     }
 }

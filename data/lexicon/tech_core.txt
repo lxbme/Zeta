@@ -554,6 +554,10 @@ stub
 mock
 fake
 spy
+foo
+bar
+baz
+qux
 fixture
 snapshot
 schema

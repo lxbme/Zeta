@@ -9,6 +9,14 @@
 # Default Rime schema (installed via rime-pinyin-simp or rime-ice)
 rime_schema = "pinyin_simp"
 rime_shared_data_dir = "/usr/share/rime-data"
+# Interaction mode:
+#   "stream_replace" — English-default continuous typing, replaces Chinese/mixed in-place at Space/punct
+#   "preedit_popup"  — Traditional IME candidate popup
+input_mode = "stream_replace"
+# Apps that should fall back from stream_replace to preedit_popup if Backspace-replace flickers
+stream_fallback_apps = []
+# Post-replace window (ms) during which Tab cycles homophones in-place
+stream_cycle_window_ms = 4000
 
 [shortcuts]
 # Post-commit Undo & Flip shortcut (configurable)

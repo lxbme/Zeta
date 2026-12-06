@@ -228,6 +228,10 @@ void ZetaEngine::keyEvent(const fcitx::InputMethodEntry &,
     }
 
     if (kind == "pass_through") {
+        if (!ic->inputPanel().overlayMessage().empty()) {
+            ic->inputPanel().setOverlayMessage(fcitx::Text());
+            ic->updateUserInterface(fcitx::UserInterfaceComponent::InputPanel);
+        }
         return;
     }
 
@@ -262,6 +266,14 @@ void ZetaEngine::keyEvent(const fcitx::InputMethodEntry &,
         std::string text = action.value("text", "");
         if (!text.empty()) {
             ic->commitString(text);
+        }
+        // Subtle non-blocking micro-hint after stream replacement or Undo&Flip (auto-clears on next key)
+        if (action.contains("hint") && action["hint"].is_string()) {
+            std::string hint = action["hint"].get<std::string>();
+            if (!hint.empty()) {
+                ic->inputPanel().setOverlayMessage(fcitx::Text(hint));
+                ic->updateUserInterface(fcitx::UserInterfaceComponent::InputPanel);
+            }
         }
         keyEvent.filterAndAccept();
     }

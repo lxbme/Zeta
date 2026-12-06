@@ -1,0 +1,66 @@
+[
+  {
+    "name": "Chat inline code expression print(\"aaa\") followed by Chinese",
+    "category": "phase2_1_code_expr",
+    "app_class": "com.t3tools.T3Code",
+    "app_title": "Zeta",
+    "keystrokes": "print(\"aaa\") nihao ",
+    "expected": "print(\"aaa\") 你好"
+  },
+  {
+    "name": "Chat inline method call foo.bar(1, 2) stays half-width",
+    "category": "phase2_1_code_expr",
+    "app_class": "com.t3tools.T3Code",
+    "app_title": "Zeta",
+    "keystrokes": "foo.bar(1, 2) ceshi ",
+    "expected": "foo.bar(1, 2) 测试"
+  },
+  {
+    "name": "Stream-replace pure English sentence stays untouched",
+    "category": "phase2_2_stream",
+    "app_class": "firefox",
+    "app_title": "Slack",
+    "keystrokes": "hello world, ",
+    "expected": "hello world, "
+  },
+  {
+    "name": "Stream-replace Chinese + comma adapts punctuation",
+    "category": "phase2_2_stream",
+    "app_class": "firefox",
+    "app_title": "Slack",
+    "keystrokes": "nihao,jintian tianqi zhenbucuo.",
+    "expected": "你好，今天天气真不错。"
+  },
+  {
+    "name": "Stream-replace case-boundary shangchuandaoGithub",
+    "category": "phase2_2_stream",
+    "app_class": "com.t3tools.T3Code",
+    "app_title": "Zeta",
+    "keystrokes": "shangchuandaoGithub ",
+    "expected": "上传到 Github"
+  },
+  {
+    "name": "Stream-replace unspaced mixed chakanlogrizhi",
+    "category": "phase2_2_stream",
+    "app_class": "com.t3tools.T3Code",
+    "app_title": "Zeta",
+    "keystrokes": "chakanlogrizhi ",
+    "expected": "查看 log 日志"
+  },
+  {
+    "name": "Stream-replace code + inline comment with hotword",
+    "category": "phase2_2_stream",
+    "app_class": "code-oss",
+    "app_title": "main.py",
+    "keystrokes": "print(\"aaa\") // dayin  aaa ",
+    "expected": "print(\"aaa\") // 打印 aaa "
+  },
+  {
+    "name": "Stream-replace Tab cycles homophone and Alt+BS reverts to English",
+    "category": "phase2_2_stream",
+    "app_class": "com.t3tools.T3Code",
+    "app_title": "Zeta",
+    "keystrokes": "nihao <ALT+BS>",
+    "expected": "nihao"
+  }
+]

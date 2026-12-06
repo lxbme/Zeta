@@ -302,7 +302,7 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
                     .or_insert_with(|| state.create_session_entry());
 
                 if let Some(win) = maybe_win {
-                    if entry.engine.ctx.window != win && entry.engine.preedit().is_empty() {
+                    if entry.engine.ctx.window != win && entry.engine.active_raw().is_empty() {
                         entry.engine.set_window(win);
                     }
                 }
@@ -316,16 +316,16 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
                 let ev = KeyEvent { keyval, modifiers };
                 let action = entry.engine.process_key(&ev, surrounding_before.as_deref());
 
-                // Schedule debounced async L2 inference if triggered
-                if let EngineAction::UpdatePreedit {
-                    llm_trigger: Some(ref trigger),
-                    ..
-                } = action
-                {
+                // Schedule debounced async L2 inference for BOTH PreeditPopup and StreamReplace modes
+                let maybe_trigger = match &action {
+                    EngineAction::UpdatePreedit { llm_trigger, .. }
+                    | EngineAction::PassThrough { llm_trigger, .. } => llm_trigger.clone(),
+                    EngineAction::Commit { .. } => None,
+                };
+                if let Some(trig) = maybe_trigger {
                     if state.llm.is_enabled() {
                         let st = state.clone();
                         let sid = session_id.clone();
-                        let trig = trigger.clone();
                         let debounce = Duration::from_millis(state.config.llm.debounce_ms);
                         let join = tokio::spawn(async move {
                             tokio::time::sleep(debounce).await;

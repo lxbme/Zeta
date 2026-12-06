@@ -9,8 +9,8 @@ use serde::Deserialize;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use zeta_core::{
-    EngineAction, KeyEvent, KeyModifiers, LlmStrategy, LlmTrigger, MemoryStore, MockPinyinEngine,
-    PinyinEngine, WindowInfo, ZetaConfig, ZetaEngine, keysym,
+    EngineAction, InputMode, KeyEvent, KeyModifiers, LlmStrategy, LlmTrigger, MemoryStore,
+    MockPinyinEngine, PinyinEngine, WindowInfo, ZetaConfig, ZetaEngine, keysym,
 };
 use zeta_llm::LlmClient;
 use zeta_rime::RimePinyinEngine;
@@ -36,6 +36,9 @@ enum Commands {
         app_class: String,
         #[arg(long, default_value = "main.py - Visual Studio Code")]
         app_title: String,
+        /// Enable English-default Stream-and-Replace mode
+        #[arg(long)]
+        stream: bool,
     },
     /// Run automated accuracy & latency benchmark suite
     Bench {
@@ -48,12 +51,33 @@ enum Commands {
         /// Compare both Rerank and Rewrite strategies when LLM is enabled
         #[arg(long)]
         compare_strategies: bool,
+        /// Force Stream-and-Replace input mode during benchmark
+        #[arg(long)]
+        stream: bool,
+    },
+    /// Inspect or clean local SQLite correction memory
+    Memory {
+        #[command(subcommand)]
+        action: MemoryCmd,
     },
     /// Ping running zeta-daemon over Unix socket
     Ping {
         #[arg(short, long)]
         socket: Option<PathBuf>,
     },
+}
+
+#[derive(Subcommand, Debug)]
+enum MemoryCmd {
+    /// List recent learned correction entries
+    List {
+        #[arg(short, long, default_value_t = 30)]
+        limit: usize,
+    },
+    /// Forget all entries for a raw input key
+    Forget { raw: String },
+    /// Clear the entire correction memory table
+    Clear,
 }
 
 #[derive(Debug, Deserialize)]
@@ -72,7 +96,8 @@ fn build_pinyin(config: &ZetaConfig, force_mock: bool) -> Arc<dyn PinyinEngine> 
     if force_mock {
         return Arc::new(MockPinyinEngine::default());
     }
-    let user_dir = config.resolved_rime_user_dir();
+    // Use a separate user dir for CLI benchmarks/sandbox so it never contends with a live zeta-daemon's Rime LevelDB lock.
+    let user_dir = std::env::temp_dir().join("zeta-cli-rime-user");
     match RimePinyinEngine::new(
         &config.general.rime_shared_data_dir,
         &user_dir,
@@ -93,16 +118,66 @@ async fn main() -> Result<()> {
 
     match cli.command {
         Commands::Ping { socket } => cmd_ping(&config, socket).await,
+        Commands::Memory { action } => cmd_memory(&config, action),
         Commands::Sandbox {
             app_class,
             app_title,
-        } => cmd_sandbox(config, cli.mock_pinyin, app_class, app_title).await,
+            stream,
+        } => {
+            let mut cfg = config;
+            if stream {
+                cfg.general.input_mode = InputMode::StreamReplace;
+            }
+            cmd_sandbox(cfg, cli.mock_pinyin, app_class, app_title).await
+        }
         Commands::Bench {
             file,
             llm_profile,
             compare_strategies,
-        } => cmd_bench(config, cli.mock_pinyin, file, llm_profile, compare_strategies).await,
+            stream,
+        } => {
+            let mut cfg = config;
+            if stream {
+                cfg.general.input_mode = InputMode::StreamReplace;
+            }
+            cmd_bench(cfg, cli.mock_pinyin, file, llm_profile, compare_strategies).await
+        }
     }
+}
+
+fn cmd_memory(config: &ZetaConfig, action: MemoryCmd) -> Result<()> {
+    let db_path = config.resolved_memory_db_path();
+    let store = MemoryStore::open(&db_path)?;
+    match action {
+        MemoryCmd::List { limit } => {
+            let entries = store.list_entries(limit)?;
+            if entries.is_empty() {
+                println!("Memory DB ({}) is empty.", db_path.display());
+            } else {
+                println!("Memory DB: {}", db_path.display());
+                for e in entries {
+                    println!(
+                        "  [{}/{}] {:?} -> {:?} ({:?}, count={})",
+                        e.app_category,
+                        e.sub_mode,
+                        e.raw_input,
+                        e.preferred_text,
+                        e.preferred_lang,
+                        e.count
+                    );
+                }
+            }
+        }
+        MemoryCmd::Forget { raw } => {
+            let n = store.forget(&raw)?;
+            println!("Deleted {n} memory entry(s) for {:?}.", raw);
+        }
+        MemoryCmd::Clear => {
+            let n = store.clear_all()?;
+            println!("Cleared {n} memory entry(s) from {}.", db_path.display());
+        }
+    }
+    Ok(())
 }
 
 async fn cmd_ping(config: &ZetaConfig, socket: Option<PathBuf>) -> Result<()> {
@@ -329,18 +404,18 @@ async fn cmd_bench(
                         .raw_char
                         .is_some_and(|c| c.is_ascii_punctuation() && !matches!(c, '\'' | '_' | '-'));
 
-                if is_commit_boundary && !engine.preedit().is_empty() {
+                if is_commit_boundary && !engine.active_raw().is_empty() {
                     if let Some(s) = strat {
                         let maybe_trig = pending_trigger.take().or_else(|| {
                             // In Rewrite mode, also test non-split long preedits (e.g. `chakanlogrizhi`)
-                            if s == LlmStrategy::Rewrite && engine.preedit().len() >= 4 {
+                            if s == LlmStrategy::Rewrite && engine.active_raw().len() >= 4 {
                                 Some(LlmTrigger {
                                     revision: engine.revision(),
                                     prefix_context: engine
                                         .ctx
                                         .line_buf
                                         .prefix_context(config.llm.max_context_chars),
-                                    raw_input: engine.preedit().to_string(),
+                                    raw_input: engine.active_raw().to_string(),
                                     app_class: engine.ctx.window.app_class.clone(),
                                     app_category: engine.ctx.app_category,
                                     sub_mode: engine.ctx.sub_mode,
@@ -373,8 +448,8 @@ async fn cmd_bench(
                 let elapsed_us = t0.elapsed().as_micros();
 
                 match action {
-                    EngineAction::PassThrough { .. } => {
-                        pending_trigger = None;
+                    EngineAction::PassThrough { llm_trigger, .. } => {
+                        pending_trigger = llm_trigger;
                         pass_through_us.push(elapsed_us);
                         if tok.event.keyval == keysym::BACKSPACE {
                             output.pop();

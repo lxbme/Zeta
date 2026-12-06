@@ -182,7 +182,11 @@ impl EnglishLexicon {
     fn rebuild_ambiguous_index(&mut self) {
         self.ambiguous_with_pinyin.clear();
         for w in &self.words {
-            if w.len() >= 2 && w.len() <= 6 && is_valid_full_pinyin_sequence(w) {
+            if w.len() >= 2
+                && w.len() <= 6
+                && !has_doubled_vowel(w)
+                && is_valid_full_pinyin_sequence(w)
+            {
                 self.ambiguous_with_pinyin.insert(w.clone());
             }
         }
@@ -417,6 +421,13 @@ fn default_cli_commands() -> HashSet<String> {
     .into_iter()
     .map(String::from)
     .collect()
+}
+
+/// Returns true if a lowercase ASCII word contains a doubled vowel (`aa`, `ee`, `ii`, `oo`, `uu`),
+/// which occurs heavily in English (`foo`, `see`, `free`, `loop`, `root`, `tree`, `keep`)
+/// and virtually never in genuine Mandarin pinyin words.
+pub fn has_doubled_vowel(s: &str) -> bool {
+    s.contains("aa") || s.contains("ee") || s.contains("ii") || s.contains("oo") || s.contains("uu")
 }
 
 /// Exact Mandarin Pinyin full-syllable segmentation check (DP over all ~410 valid syllables).

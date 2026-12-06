@@ -8,14 +8,17 @@ pub mod pinyin;
 pub mod types;
 
 pub use config::{
-    KeyCombo, LexiconConfig, LlmConfig, LlmProfile, LlmProviderKind, LlmStrategy, PrivacyConfig,
-    ZetaConfig,
+    InputMode, KeyCombo, LexiconConfig, LlmConfig, LlmProfile, LlmProviderKind, LlmStrategy,
+    PrivacyConfig, ZetaConfig,
 };
-pub use context::{ContextTracker, LineContextBuffer, SessionLexicon, classify_window, infer_sub_mode};
+pub use context::{
+    ContextTracker, LineContextBuffer, SessionLexicon, classify_window, infer_sub_mode,
+    line_in_inline_code_expr,
+};
 pub use engine::ZetaEngine;
 pub use hybrid::{FusionResult, fuse_candidates};
 pub use lexicon::EnglishLexicon;
-pub use memory::MemoryStore;
+pub use memory::{MemoryEntry, MemoryRecord, MemoryStore};
 pub use pinyin::{MockPinyinEngine, PinyinCandidate, PinyinEngine};
 pub use types::{
     AppCategory, Candidate, CandidateLang, CandidateSource, EngineAction, KeyEvent, KeyModifiers,
