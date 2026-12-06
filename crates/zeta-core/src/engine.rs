@@ -203,6 +203,16 @@ impl ZetaEngine {
         event: &KeyEvent,
         surrounding_before: Option<&str>,
     ) -> EngineAction {
+        // Pure modifier keydowns (Alt_L, Shift_L, Ctrl_L, Super_L) must NEVER cancel
+        // pending semantic suggestions, active picker bars, or ongoing composition!
+        if keysym::is_modifier(event.keyval) {
+            return EngineAction::PassThrough {
+                mode_badge: self.mode_badge(),
+                llm_trigger: None,
+                semantic_trigger: None,
+            };
+        }
+
         if let Some(before) = surrounding_before {
             if !before.is_empty() && self.preedit.is_empty() && self.stream_word.is_empty() {
                 self.ctx.reconcile_surrounding(Some(before));
@@ -2304,6 +2314,17 @@ mod tests {
         assert_eq!(sugg.expected_suffix, "你好打印");
         assert_eq!(sugg.full_replacement, "拟好打印");
         assert_eq!(sugg.delete_before_chars, 4);
+
+        // User presses Alt_L down BEFORE Alt+Return (just like real X11/Wayland hardware!)
+        let mod_act = engine.process_key(
+            &KeyEvent::special(0xffe9, KeyModifiers::none()),
+            Some("测试你好打印"),
+        );
+        assert!(matches!(mod_act, EngineAction::PassThrough { .. }));
+        assert!(
+            engine.pending_suggestion().is_some(),
+            "Alt_L keydown must NOT clear pending semantic suggestion"
+        );
 
         // User presses Alt+Return to accept suggestion
         let accept = engine.process_key(

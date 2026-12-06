@@ -166,6 +166,12 @@ pub mod keysym {
     pub const PAGE_UP: u32 = 0xff55;
     pub const PAGE_DOWN: u32 = 0xff56;
     pub const DELETE: u32 = 0xffff;
+    pub const KP_ENTER: u32 = 0xff8d;
+
+    /// Returns true for X11 modifier-only keysyms (Shift, Ctrl, Alt, Meta, Super, Hyper, CapsLock, AltGr).
+    pub fn is_modifier(keyval: u32) -> bool {
+        matches!(keyval, 0xffe1..=0xffee | 0xfe03)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

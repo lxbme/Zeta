@@ -161,17 +161,16 @@ impl KeyCombo {
     }
 
     pub fn matches(&self, ev: &KeyEvent) -> bool {
-        let ev_key = if (b'A' as u32..=b'Z' as u32).contains(&ev.keyval) {
-            ev.keyval + 32
-        } else {
-            ev.keyval
+        let norm = |k: u32| -> u32 {
+            if (b'A' as u32..=b'Z' as u32).contains(&k) {
+                k + 32
+            } else if k == keysym::KP_ENTER {
+                keysym::RETURN
+            } else {
+                k
+            }
         };
-        let self_key = if (b'A' as u32..=b'Z' as u32).contains(&self.keyval) {
-            self.keyval + 32
-        } else {
-            self.keyval
-        };
-        ev_key == self_key
+        norm(ev.keyval) == norm(self.keyval)
             && ev.modifiers.alt == self.modifiers.alt
             && ev.modifiers.ctrl == self.modifiers.ctrl
             && ev.modifiers.shift == self.modifiers.shift

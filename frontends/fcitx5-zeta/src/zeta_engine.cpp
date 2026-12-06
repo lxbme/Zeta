@@ -326,6 +326,11 @@ void ZetaEngine::keyEvent(const fcitx::InputMethodEntry &,
     if (keyEvent.isRelease()) {
         return;
     }
+    // Never forward bare modifier keydowns (Alt_L, Shift_L, Ctrl_L, Super_L) or clear active popups/hints
+    // when the user is holding Alt to press Alt+Return / Alt+Backspace!
+    if (keyEvent.key().isModifier()) {
+        return;
+    }
 
     auto *ic = keyEvent.inputContext();
     const auto key = keyEvent.key();

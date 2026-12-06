@@ -316,6 +316,18 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
                     }
                 }
 
+                // Pure modifier keydowns (Alt_L, Shift_L, Ctrl_L, Super_L) must not abort in-flight
+                // async tasks or clear staged semantic suggestions/hints.
+                if zeta_core::keysym::is_modifier(keyval) {
+                    return DaemonResponse::Action {
+                        action: EngineAction::PassThrough {
+                            mode_badge: String::new(),
+                            llm_trigger: None,
+                            semantic_trigger: None,
+                        },
+                    };
+                }
+
                 // Cancel any in-flight L2 or semantic verification request immediately on new keystroke
                 if let Some(handle) = entry.pending_llm.take() {
                     handle.abort();
