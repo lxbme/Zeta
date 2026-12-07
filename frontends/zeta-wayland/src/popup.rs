@@ -6,7 +6,10 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Result;
-use cairo::{Antialias, Context, FontOptions, Format, HintMetrics, HintStyle, ImageSurface, LineCap, LineJoin};
+use cairo::{
+    Antialias, Context, FontOptions, Format, HintMetrics, HintStyle, ImageSurface, LinearGradient,
+    LineCap, LineJoin,
+};
 use pango::FontDescription;
 use wayland_client::QueueHandle;
 use wayland_client::protocol::wl_buffer::WlBuffer;
@@ -23,8 +26,16 @@ use zeta_core::{Candidate, Rgba, ThemeConfig};
 
 /// Default scale numerator (over 120) before compositor reports `wp_fractional_scale_v1`.
 const DEFAULT_SCALE_120: u32 = 160; // 1.333x fallback, immediately replaced by PreferredScale
-const BADGE_SIZE: f64 = 20.0;
-const ARROW_WIDTH: f64 = 15.0;
+
+// macOS Sonoma / Sequoia IME unified optical geometry constants (logical px)
+const SHADOW_PAD_X: f64 = 8.0;
+const SHADOW_PAD_TOP: f64 = 5.0;
+const SHADOW_PAD_BOTTOM: f64 = 11.0;
+const ICON_BOX: f64 = 20.0;
+const KEYCAP_H: f64 = 20.0;
+const ARROW_W: f64 = 14.0;
+const CHEVRON_W: f64 = 12.0;
+const DIVIDER_W: f64 = 1.0;
 
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,7 +68,7 @@ pub enum CapsuleSegment {
     Arrow {
         accent: AccentKind,
     },
-    /// Tactile mini keyboard keycap chip (`Tab`, `Alt ↵`, `Alt ⌫`, `-`, `=`).
+    /// Uniform macOS-style mini keyboard keycap chip (`Tab`, `Alt ↵`, `Alt ⌫`).
     Keycap(String),
     /// Delicate vertical hairline divider.
     Divider,
@@ -83,12 +94,15 @@ pub enum PopupContent {
 
 impl PopupContent {
     /// Parses engine/daemon hint strings into structured, label-free visual segments
-    /// (vector icon badge + crisp vector arrow + styled `Kbd` keycaps).
+    /// (SF-style vector icon + crisp vector arrow + uniform keycap chips).
     pub fn from_hint(raw: &str, is_semantic_suggestion: bool) -> Self {
         let trimmed = raw.trim();
 
         // 1. Semantic suggestion: "语义建议: 无赶方案 → 无感方案 (Alt+Return 采纳)"
-        if let Some(rest) = trimmed.strip_prefix("语义建议:").or_else(|| trimmed.strip_prefix("语义建议：")) {
+        if let Some(rest) = trimmed
+            .strip_prefix("语义建议:")
+            .or_else(|| trimmed.strip_prefix("语义建议："))
+        {
             let (pair_part, shortcut_raw) = split_trailing_parens(rest.trim());
             let mut segments = Vec::new();
             if let Some((old_w, new_w)) = split_arrow_pair(pair_part) {
@@ -129,7 +143,10 @@ impl PopupContent {
         }
 
         // 2. Semantic accepted: "已修正: 无赶方案 → 无感方案 (Alt+BS撤回)"
-        if let Some(rest) = trimmed.strip_prefix("已修正:").or_else(|| trimmed.strip_prefix("已修正：")) {
+        if let Some(rest) = trimmed
+            .strip_prefix("已修正:")
+            .or_else(|| trimmed.strip_prefix("已修正："))
+        {
             let (pair_part, _) = split_trailing_parens(rest.trim());
             let mut segments = Vec::new();
             if let Some((old_w, new_w)) = split_arrow_pair(pair_part) {
@@ -168,14 +185,16 @@ impl PopupContent {
             };
         }
 
-        // 3. Undo/flip: "已切换 → nihao"
-        if let Some(rest) = trimmed.strip_prefix("已切换") {
-            let target = rest.trim().trim_start_matches(['→', ':', '：']).trim();
+        // 3. Semantic undo / privacy bypass
+        if let Some(rest) = trimmed
+            .strip_prefix("已撤回:")
+            .or_else(|| trimmed.strip_prefix("已撤回："))
+        {
             return Self::Segments {
                 icon: BadgeIcon::Check,
                 accent: AccentKind::Normal,
                 segments: vec![CapsuleSegment::Text {
-                    text: target.to_string(),
+                    text: rest.trim().to_string(),
                     muted: false,
                     bold: true,
                     strike: false,
@@ -183,52 +202,64 @@ impl PopupContent {
                 }],
             };
         }
-
-        // 4. Direct pick confirmation: "已选 一键撤回 (本轮已记住)"
-        if let Some(rest) = trimmed.strip_prefix("已选") {
-            let (chosen, _) = split_trailing_parens(rest.trim());
+        if trimmed.contains("隐私") || trimmed.contains("密码") {
             return Self::Segments {
-                icon: BadgeIcon::Check,
-                accent: AccentKind::Normal,
+                icon: BadgeIcon::Privacy,
+                accent: AccentKind::Privacy,
                 segments: vec![CapsuleSegment::Text {
-                    text: chosen.to_string(),
+                    text: trimmed.to_string(),
                     muted: false,
                     bold: true,
                     strike: false,
-                    accent: None,
+                    accent: Some(AccentKind::Privacy),
                 }],
             };
         }
 
-        // 5. Stream-replace post-commit hint: "上传到 Github (Tab→sh 昂传到 Github · Alt+BS撤回)"
-        let (main_text, paren_opt) = split_trailing_parens(trimmed);
-        let mut segments = vec![CapsuleSegment::Text {
-            text: main_text.to_string(),
-            muted: false,
-            bold: true,
-            strike: false,
-            accent: None,
-        }];
-        if let Some(inner) = paren_opt {
-            let mut next_alt: Option<&str> = None;
-            let mut has_undo = false;
-            for part in inner.split('·').map(str::trim) {
-                if let Some(alt) = part.strip_prefix("Tab→").or_else(|| part.strip_prefix("Tab->")) {
-                    let a = alt.trim();
-                    if !a.is_empty() {
-                        next_alt = Some(a);
+        // 4. Stream post-replace hint: "已替换 → 严重 · Tab 换词(严肃) · Alt+BS 撤销"
+        let body = trimmed
+            .strip_prefix("已替换 → ")
+            .or_else(|| trimmed.strip_prefix("已替换 -> "))
+            .unwrap_or(trimmed);
+
+        let parts: Vec<&str> = body.split(" · ").map(str::trim).collect();
+        let mut segments = Vec::new();
+        if let Some(first) = parts.first().filter(|s| !s.is_empty()) {
+            segments.push(CapsuleSegment::Text {
+                text: (*first).to_string(),
+                muted: false,
+                bold: true,
+                strike: false,
+                accent: None,
+            });
+        }
+
+        let mut alt_cand: Option<String> = None;
+        let mut has_tab = false;
+        let mut has_undo = false;
+        for part in parts.iter().skip(1) {
+            if part.contains("Tab") {
+                has_tab = true;
+                if let Some(start) = part.find('(') {
+                    if let Some(end) = part.rfind(')') {
+                        if end > start + 1 {
+                            alt_cand = Some(part[start + 1..end].trim().to_string());
+                        }
                     }
-                } else if part.contains("Alt+BS") || part.contains("撤回") {
-                    has_undo = true;
                 }
+            } else if part.contains("Alt+BS") || part.contains("撤销") {
+                has_undo = true;
             }
-            if next_alt.is_some() || has_undo {
-                segments.push(CapsuleSegment::Divider);
-            }
-            if let Some(alt) = next_alt {
+        }
+
+        if has_tab || has_undo {
+            segments.push(CapsuleSegment::Divider);
+            if has_tab {
                 segments.push(CapsuleSegment::Keycap("Tab".into()));
+            }
+            if let Some(next_word) = alt_cand {
                 segments.push(CapsuleSegment::Text {
-                    text: alt.to_string(),
+                    text: next_word,
                     muted: true,
                     bold: false,
                     strike: false,
@@ -285,7 +316,7 @@ fn format_keycap_label(raw: &str) -> String {
 }
 
 /// Manages the native Wayland `zwp_input_popup_surface_v2` and renders Zeta's
-/// minimal, borderless, themeable 1-line floating capsule with HiDPI Cairo + Pango.
+/// macOS Sonoma/Sequoia-inspired translucent IME panel with 1:1 fractional-scale Cairo + Pango.
 pub struct PopupRenderer {
     theme_path: Option<PathBuf>,
     last_theme_mtime: Option<SystemTime>,
@@ -428,7 +459,6 @@ impl PopupRenderer {
         let effective_scale_120 = if use_viewport {
             self.scale_120.max(120)
         } else {
-            // Integer-scale fallback when compositor does not advertise wp_viewporter
             ((self.scale_120 + 60) / 120).max(1) * 120
         };
 
@@ -450,7 +480,6 @@ impl PopupRenderer {
 
         if let Some(ref surf) = self.surface {
             if let Some(ref vp) = self.viewport {
-                // Exact 1:1 physical-pixel rendering via wp_fractional_scale_v1 + wp_viewporter
                 surf.set_buffer_scale(1);
                 vp.set_destination(width_logical, height_logical);
             } else {
@@ -499,6 +528,10 @@ fn with_alpha(c: Rgba, alpha: f64) -> Rgba {
     Rgba { a: alpha, ..c }
 }
 
+fn is_light_bg(c: Rgba) -> bool {
+    (0.299 * c.r + 0.587 * c.g + 0.114 * c.b) > 0.55
+}
+
 fn accent_rgba(theme: &ThemeConfig, accent: AccentKind) -> Rgba {
     match accent {
         AccentKind::Normal => theme.accent_rgba(),
@@ -511,183 +544,256 @@ fn make_layout(
     cr: &Context,
     font_family: &str,
     pt_size: f64,
-    bold: bool,
+    weight: pango::Weight,
     text: &str,
 ) -> pango::Layout {
     let layout = pangocairo::functions::create_layout(cr);
     let mut desc = FontDescription::from_string(font_family);
-    desc.set_size((pt_size * pango::SCALE as f64) as i32);
-    if bold {
-        desc.set_weight(pango::Weight::Semibold);
-    }
+    desc.set_size((pt_size * pango::SCALE as f64).round() as i32);
+    desc.set_weight(weight);
     layout.set_font_description(Some(&desc));
     layout.set_text(text);
     layout
 }
 
-/// Draws a soft-tinted squircle icon badge containing a crisp Cairo vector glyph (no text!).
-fn draw_icon_badge(
-    cr: &Context,
-    x: f64,
-    center_y: f64,
-    icon: BadgeIcon,
-    color: Rgba,
-) {
-    let top = center_y - BADGE_SIZE / 2.0;
-    // Soft translucent squircle container
-    draw_rounded_rect(cr, x, top, BADGE_SIZE, BADGE_SIZE, 6.0);
-    set_rgba(cr, with_alpha(color, 0.18));
+/// Draws a Pango layout aligned cleanly to a shared mathematical baseline `baseline_y`.
+fn draw_text_on_baseline(cr: &Context, lay: &pango::Layout, x: f64, baseline_y: f64) {
+    let lay_baseline = lay.baseline() as f64 / pango::SCALE as f64;
+    cr.move_to(x, baseline_y - lay_baseline);
+    pangocairo::functions::show_layout(cr, lay);
+}
+
+/// Draws an SF-Symbol-inspired crisp vector icon inside a uniform `20x20` optical squircle slot.
+fn draw_icon_badge(cr: &Context, x: f64, center_y: f64, icon: BadgeIcon, color: Rgba, light: bool) {
+    let top = center_y - ICON_BOX / 2.0;
+    draw_rounded_rect(cr, x, top, ICON_BOX, ICON_BOX, 5.5);
+    set_rgba(cr, with_alpha(color, if light { 0.14 } else { 0.18 }));
     cr.fill_preserve().ok();
-    set_rgba(cr, with_alpha(color, 0.38));
-    cr.set_line_width(0.8);
+    set_rgba(cr, with_alpha(color, if light { 0.28 } else { 0.34 }));
+    cr.set_line_width(0.75);
     cr.stroke().ok();
 
-    let cx = x + BADGE_SIZE / 2.0;
+    let cx = x + ICON_BOX / 2.0;
     let cy = center_y;
     set_rgba(cr, color);
     cr.set_line_cap(LineCap::Round);
     cr.set_line_join(LineJoin::Round);
 
     match icon {
-        BadgeIcon::Stream => {
-            // Crisp geometric lightning bolt (instant "stream/fast" cue)
+        BadgeIcon::Candidates => {
+            // Crisp geometric 'Z' macOS-style IME monogram
+            let half = 4.2;
             cr.new_path();
-            cr.move_to(cx + 1.1, cy - 5.5);
-            cr.line_to(cx - 3.6, cy + 0.6);
-            cr.line_to(cx - 0.1, cy + 0.6);
-            cr.line_to(cx - 1.1, cy + 5.5);
-            cr.line_to(cx + 3.6, cy - 0.6);
-            cr.line_to(cx + 0.1, cy - 0.6);
+            cr.move_to(cx - half, cy - half + 0.3);
+            cr.line_to(cx + half, cy - half + 0.3);
+            cr.line_to(cx - half, cy + half - 0.3);
+            cr.line_to(cx + half, cy + half - 0.3);
+            cr.set_line_width(1.65);
+            cr.stroke().ok();
+        }
+        BadgeIcon::Stream => {
+            // SF `bolt.fill` lightning bolt
+            cr.new_path();
+            cr.move_to(cx + 0.9, cy - 5.2);
+            cr.line_to(cx - 3.4, cy + 0.5);
+            cr.line_to(cx - 0.1, cy + 0.5);
+            cr.line_to(cx - 0.9, cy + 5.2);
+            cr.line_to(cx + 3.4, cy - 0.5);
+            cr.line_to(cx + 0.1, cy - 0.5);
             cr.close_path();
             cr.fill().ok();
         }
         BadgeIcon::Semantic => {
-            // 4-point AI sparkle star (cubic curves) + tiny companion star
-            let r = 5.4;
-            let k = 1.15;
+            // SF `sparkles` 4-point star + companion micro-star
+            let r = 5.0;
+            let k = 1.05;
             cr.new_path();
-            cr.move_to(cx - 0.8, cy - r);
-            cr.curve_to(cx - 0.8 + k, cy - k, cx - 0.8 + k, cy - k, cx - 0.8 + r, cy);
-            cr.curve_to(cx - 0.8 + k, cy + k, cx - 0.8 + k, cy + k, cx - 0.8, cy + r);
-            cr.curve_to(cx - 0.8 - k, cy + k, cx - 0.8 - k, cy + k, cx - 0.8 - r, cy);
-            cr.curve_to(cx - 0.8 - k, cy - k, cx - 0.8 - k, cy - k, cx - 0.8, cy - r);
+            cr.move_to(cx - 0.9, cy - r);
+            cr.curve_to(cx - 0.9 + k, cy - k, cx - 0.9 + k, cy - k, cx - 0.9 + r, cy);
+            cr.curve_to(cx - 0.9 + k, cy + k, cx - 0.9 + k, cy + k, cx - 0.9, cy + r);
+            cr.curve_to(cx - 0.9 - k, cy + k, cx - 0.9 - k, cy + k, cx - 0.9 - r, cy);
+            cr.curve_to(cx - 0.9 - k, cy - k, cx - 0.9 - k, cy - k, cx - 0.9, cy - r);
             cr.close_path();
             cr.fill().ok();
 
-            // Tiny secondary sparkle top-right
-            let sx = cx + 4.3;
-            let sy = cy - 4.1;
-            let sr = 1.9;
+            let (sx, sy, sr) = (cx + 4.0, cy - 3.8, 2.0);
             cr.new_path();
             cr.move_to(sx, sy - sr);
-            cr.line_to(sx + 0.55, sy - 0.55);
+            cr.line_to(sx + sr * 0.34, sy - sr * 0.34);
             cr.line_to(sx + sr, sy);
-            cr.line_to(sx + 0.55, sy + 0.55);
+            cr.line_to(sx + sr * 0.34, sy + sr * 0.34);
             cr.line_to(sx, sy + sr);
-            cr.line_to(sx - 0.55, sy + 0.55);
+            cr.line_to(sx - sr * 0.34, sy + sr * 0.34);
             cr.line_to(sx - sr, sy);
-            cr.line_to(sx - 0.55, sy - 0.55);
+            cr.line_to(sx - sr * 0.34, sy - sr * 0.34);
             cr.close_path();
             cr.fill().ok();
         }
         BadgeIcon::Check => {
-            // Crisp checkmark
-            cr.set_line_width(1.9);
+            // SF `checkmark`
             cr.new_path();
-            cr.move_to(cx - 4.2, cy + 0.2);
-            cr.line_to(cx - 1.2, cy + 3.4);
-            cr.line_to(cx + 4.5, cy - 3.3);
+            cr.move_to(cx - 4.0, cy + 0.3);
+            cr.line_to(cx - 1.2, cy + 3.2);
+            cr.line_to(cx + 4.4, cy - 3.0);
+            cr.set_line_width(1.75);
             cr.stroke().ok();
         }
-        BadgeIcon::Candidates => {
-            // 3 neat horizontal list bars with bullet dots
-            cr.set_line_width(1.45);
-            for dy in [-3.4, 0.0, 3.4] {
-                cr.arc(cx - 4.0, cy + dy, 0.85, 0.0, 2.0 * PI);
-                cr.fill().ok();
-                cr.move_to(cx - 1.4, cy + dy);
-                cr.line_to(cx + 4.4, cy + dy);
-                cr.stroke().ok();
-            }
-        }
         BadgeIcon::Privacy => {
-            // Clean shield outline
-            cr.set_line_width(1.5);
+            // SF `lock.fill`
+            draw_rounded_rect(cr, cx - 3.8, cy - 0.7, 7.6, 5.4, 1.5);
+            cr.fill().ok();
             cr.new_path();
-            cr.move_to(cx, cy - 5.2);
-            cr.line_to(cx + 4.4, cy - 3.3);
-            cr.line_to(cx + 4.4, cy + 0.4);
-            cr.curve_to(cx + 4.4, cy + 3.2, cx + 2.2, cy + 4.6, cx, cy + 5.4);
-            cr.curve_to(cx - 2.2, cy + 4.6, cx - 4.4, cy + 3.2, cx - 4.4, cy + 0.4);
-            cr.line_to(cx - 4.4, cy - 3.3);
-            cr.close_path();
+            cr.arc(cx, cy - 1.1, 2.5, PI, 2.0 * PI);
+            cr.set_line_width(1.4);
             cr.stroke().ok();
         }
     }
 }
 
-/// Draws a sleek, optically centered Cairo vector arrow (horizontal shaft + open chevron tip).
+/// Draws a sleek SF-Symbol-style right arrow (`→`) centered vertically on `center_y`.
 fn draw_vector_arrow(cr: &Context, x: f64, center_y: f64, color: Rgba) {
-    let x0 = x + 1.5;
-    let x1 = x + ARROW_WIDTH - 1.5;
-    let head = 3.5;
-
     set_rgba(cr, with_alpha(color, 0.85));
-    cr.set_line_width(1.4);
+    cr.set_line_width(1.35);
     cr.set_line_cap(LineCap::Round);
     cr.set_line_join(LineJoin::Round);
-
+    let x1 = x + 1.5;
+    let x2 = x + ARROW_W - 1.5;
     cr.new_path();
-    cr.move_to(x0, center_y);
-    cr.line_to(x1, center_y);
-    cr.move_to(x1 - head, center_y - head * 0.85);
-    cr.line_to(x1, center_y);
-    cr.line_to(x1 - head, center_y + head * 0.85);
+    cr.move_to(x1, center_y);
+    cr.line_to(x2, center_y);
+    cr.move_to(x2 - 3.1, center_y - 2.9);
+    cr.line_to(x2, center_y);
+    cr.line_to(x2 - 3.1, center_y + 2.9);
     cr.stroke().ok();
 }
 
-/// Measures a tactile keyboard keycap chip `(width, height)`.
-fn measure_keycap(cr: &Context, theme: &ThemeConfig, label: &str) -> (f64, f64) {
-    let lay = make_layout(cr, &theme.font_family, theme.badge_font_size - 0.5, true, label);
-    let (tw, th) = lay.pixel_size();
-    let pad_x = if label.chars().count() == 1 { 5.5 } else { 6.0 };
-    let pad_y = 2.0;
-    ((tw as f64 + pad_x * 2.0).max(18.0), th as f64 + pad_y * 2.0 + 1.0)
+/// Draws a native macOS-style pagination chevron (`‹` or `›`) centered on `(x + CHEVRON_W/2, center_y)`.
+fn draw_chevron(cr: &Context, x: f64, center_y: f64, right: bool, color: Rgba) {
+    let cx = x + CHEVRON_W / 2.0;
+    let dx = if right { 2.0 } else { -2.0 };
+    set_rgba(cr, color);
+    cr.set_line_width(1.35);
+    cr.set_line_cap(LineCap::Round);
+    cr.set_line_join(LineJoin::Round);
+    cr.new_path();
+    cr.move_to(cx - dx, center_y - 3.4);
+    cr.line_to(cx + dx, center_y);
+    cr.line_to(cx - dx, center_y + 3.4);
+    cr.stroke().ok();
 }
 
-/// Draws a tactile keyboard keycap chip with subtle bottom rim & crisp centered label.
+fn measure_keycap(cr: &Context, theme: &ThemeConfig, label: &str) -> f64 {
+    let pt = (theme.badge_font_size - 0.5).max(9.5);
+    let lay = make_layout(cr, &theme.font_family, pt, pango::Weight::Medium, label);
+    let (tw, _) = lay.pixel_size();
+    let pad_x = if label.chars().count() == 1 { 6.0 } else { 6.5 };
+    (tw as f64 + pad_x * 2.0).max(20.0)
+}
+
+/// Draws a uniform-height (`KEYCAP_H = 20px`) macOS keyboard shortcut cap.
 fn draw_keycap(cr: &Context, theme: &ThemeConfig, x: f64, center_y: f64, label: &str) -> f64 {
-    let lay = make_layout(cr, &theme.font_family, theme.badge_font_size - 0.5, true, label);
+    let pt = (theme.badge_font_size - 0.5).max(9.5);
+    let lay = make_layout(cr, &theme.font_family, pt, pango::Weight::Medium, label);
     let (tw, th) = lay.pixel_size();
-    let (kw, kh) = measure_keycap(cr, theme, label);
-    let top = center_y - kh / 2.0;
+    let pad_x = if label.chars().count() == 1 { 6.0 } else { 6.5 };
+    let kw = (tw as f64 + pad_x * 2.0).max(20.0);
+    let top = center_y - KEYCAP_H / 2.0;
 
-    // Subtle tactile bottom depth lip (1.2px darker rim underneath)
-    draw_rounded_rect(cr, x, top + 1.0, kw, kh, 4.5);
-    set_rgba(cr, with_alpha(theme.keycap_border_rgba(), 0.55));
-    cr.fill().ok();
-
-    // Keycap face
-    draw_rounded_rect(cr, x, top, kw, kh - 1.0, 4.5);
+    draw_rounded_rect(cr, x, top, kw, KEYCAP_H, 5.0);
     set_rgba(cr, theme.keycap_bg_rgba());
     cr.fill_preserve().ok();
     set_rgba(cr, theme.keycap_border_rgba());
-    cr.set_line_width(0.9);
+    cr.set_line_width(0.8);
     cr.stroke().ok();
 
-    // Label centered on keycap face
-    set_rgba(cr, theme.text_rgba());
-    cr.move_to(
-        x + (kw - tw as f64) / 2.0,
-        top + (kh - 1.0 - th as f64) / 2.0,
-    );
+    set_rgba(cr, with_alpha(theme.text_rgba(), 0.88));
+    cr.move_to(x + (kw - tw as f64) / 2.0, center_y - th as f64 / 2.0 - 0.5);
     pangocairo::functions::show_layout(cr, &lay);
     kw
 }
 
-/// Renders the borderless 1-line capsule into premultiplied ARGB8888 pixels at the exact
+/// Draws the signature macOS translucent panel with soft multi-layer floating shadow & top glass rim.
+fn draw_macos_panel(
+    cr: &Context,
+    px: f64,
+    py: f64,
+    pw: f64,
+    ph: f64,
+    theme: &ThemeConfig,
+    accent: AccentKind,
+) -> Result<()> {
+    let radius = theme.border_radius.clamp(6.0, 14.0);
+    let bg = theme.bg_rgba();
+    let light = is_light_bg(bg);
+
+    // 1. Soft 3-layer macOS NSPanel floating shadow
+    for (spread, dy, alpha) in [
+        (3.5, 4.5, if light { 0.05 } else { 0.14 }),
+        (1.8, 2.5, if light { 0.08 } else { 0.22 }),
+        (0.5, 1.0, if light { 0.10 } else { 0.28 }),
+    ] {
+        draw_rounded_rect(
+            cr,
+            px - spread,
+            py - spread * 0.4 + dy,
+            pw + spread * 2.0,
+            ph + spread * 1.4,
+            radius + spread * 0.6,
+        );
+        cr.set_source_rgba(0.0, 0.0, 0.0, alpha);
+        cr.fill()?;
+    }
+
+    // 2. Main translucent macOS vibrancy surface
+    draw_rounded_rect(cr, px, py, pw, ph, radius);
+    set_rgba(cr, bg);
+    cr.fill_preserve()?;
+
+    // Subtle vertical glass sheen (gives authentic macOS NSVisualEffectView depth)
+    let sheen = LinearGradient::new(px, py, px, py + ph * 0.55);
+    if light {
+        sheen.add_color_stop_rgba(0.0, 1.0, 1.0, 1.0, 0.35);
+        sheen.add_color_stop_rgba(1.0, 1.0, 1.0, 1.0, 0.0);
+    } else {
+        sheen.add_color_stop_rgba(0.0, 1.0, 1.0, 1.0, 0.045);
+        sheen.add_color_stop_rgba(1.0, 1.0, 1.0, 1.0, 0.0);
+    }
+    cr.set_source(&sheen)?;
+    cr.fill()?;
+
+    // 3. Crisp outer hairline border (semantic / privacy softly tinted; normal clean hairline)
+    let bw = theme.border_width.clamp(0.75, 1.5);
+    let border_col = match accent {
+        AccentKind::Semantic => with_alpha(theme.semantic_rgba(), 0.55),
+        AccentKind::Privacy => with_alpha(theme.privacy_rgba(), 0.55),
+        AccentKind::Normal => theme.border_rgba(),
+    };
+    draw_rounded_rect(cr, px + 0.5, py + 0.5, pw - 1.0, ph - 1.0, (radius - 0.5).max(4.0));
+    set_rgba(cr, border_col);
+    cr.set_line_width(bw);
+    cr.stroke()?;
+
+    // 4. Inner 0.75px macOS glass specular rim (dark mode signature detail)
+    if !light {
+        draw_rounded_rect(
+            cr,
+            px + 1.35,
+            py + 1.35,
+            pw - 2.7,
+            ph - 2.7,
+            (radius - 1.2).max(3.5),
+        );
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.05);
+        cr.set_line_width(0.75);
+        cr.stroke()?;
+    }
+
+    Ok(())
+}
+
+/// Renders the macOS-styled floating IME panel into premultiplied ARGB8888 pixels at the exact
 /// fractional Wayland scale (`scale_120 / 120.0`, e.g. `160/120 = 1.333x`, `150/120 = 1.25x`).
-fn render_capsule_argb(
+pub fn render_capsule_argb(
     theme: &ThemeConfig,
     content: &PopupContent,
     scale_120: u32,
@@ -696,94 +802,145 @@ fn render_capsule_argb(
     let scratch = ImageSurface::create(Format::ARgb32, 1, 1)?;
     let mcr = Context::new(&scratch)?;
 
-    let pad_x = theme.padding_x;
-    let pad_y = theme.padding_y;
-    let gap = theme.item_gap;
-    let seg_gap = (gap * 0.72).max(6.0);
+    // Shared typographic reference metrics (single source of truth for EVERY baseline!)
+    let ref_lay = make_layout(
+        &mcr,
+        &theme.font_family,
+        theme.font_size,
+        pango::Weight::Normal,
+        "测试Ag",
+    );
+    let ref_h = ref_lay.pixel_size().1 as f64;
+    let ref_baseline = ref_lay.baseline() as f64 / pango::SCALE as f64;
 
-    let (logical_w, logical_h) = match content {
+    let row_h = (ref_h + 7.0).max(26.0).round();
+    let pad_x = theme.padding_x.clamp(6.0, 16.0);
+    let pad_y = theme.padding_y.clamp(4.0, 12.0);
+    let seg_gap = theme.item_gap.clamp(5.0, 14.0);
+    let cell_pad_x = 8.0;
+    let cell_num_gap = 4.5;
+    let cell_gap = 2.0;
+
+    // Pre-measure exact symmetric panel dimensions (ZERO lopsided padding!)
+    let (panel_w, panel_h, has_preedit_row, preedit_row_h) = match content {
         PopupContent::Hidden => {
             return Ok((1, 1, 1, 1, vec![0; 4]));
         }
         PopupContent::Segments { segments, .. } => {
-            let mut total_w = pad_x * 2.0 + BADGE_SIZE;
-            let mut max_h = BADGE_SIZE;
-
+            let mut inner_w = ICON_BOX;
             for seg in segments {
-                total_w += seg_gap;
+                inner_w += seg_gap;
                 match seg {
                     CapsuleSegment::Text { text, bold, .. } => {
-                        let lay = make_layout(&mcr, &theme.font_family, theme.font_size, *bold, text);
-                        let (tw, th) = lay.pixel_size();
-                        total_w += tw as f64;
-                        max_h = max_h.max(th as f64);
+                        let w_wt = if *bold {
+                            pango::Weight::Semibold
+                        } else {
+                            pango::Weight::Normal
+                        };
+                        let lay = make_layout(&mcr, &theme.font_family, theme.font_size, w_wt, text);
+                        inner_w += lay.pixel_size().0 as f64;
                     }
                     CapsuleSegment::Arrow { .. } => {
-                        total_w += ARROW_WIDTH;
+                        inner_w += ARROW_W;
                     }
                     CapsuleSegment::Keycap(lbl) => {
-                        let (kw, kh) = measure_keycap(&mcr, theme, lbl);
-                        total_w += kw;
-                        max_h = max_h.max(kh);
+                        inner_w += measure_keycap(&mcr, theme, lbl);
                     }
                     CapsuleSegment::Divider => {
-                        total_w += 3.0;
+                        inner_w += DIVIDER_W;
                     }
                 }
             }
-            let w = (total_w + 6.0).clamp(90.0, 1200.0).ceil() as i32;
-            let h = (pad_y * 2.0 + max_h).ceil() as i32 + 2;
-            (w, h)
+            let pw = (pad_x * 2.0 + inner_w).clamp(96.0, 1200.0).ceil();
+            let ph = (pad_y * 2.0 + row_h).ceil();
+            (pw, ph, false, 0.0)
         }
         PopupContent::Candidates {
             preedit,
             candidates,
-            selected_index,
             page_label,
             show_page_keys,
+            ..
         } => {
-            let mut total_w = pad_x * 2.0 + BADGE_SIZE + gap * 0.8;
-            let mut max_h = BADGE_SIZE;
-
-            if !preedit.is_empty() {
-                let p_lay = make_layout(&mcr, &theme.font_family, theme.font_size, true, preedit);
-                let (pw, ph) = p_lay.pixel_size();
-                total_w += pw as f64 + gap * 1.2;
-                max_h = max_h.max(ph as f64);
+            // Measure candidate row width symmetrically
+            let mut cand_inner_w = 0.0;
+            if preedit.is_empty() {
+                // Single-row mode (Stream Tab picker): leading Zeta icon in candidate row
+                cand_inner_w += ICON_BOX + seg_gap;
             }
             for (idx, c) in candidates.iter().enumerate() {
-                let selected = idx == *selected_index;
                 let num_str = format!("{}", idx + 1);
-                let num_lay =
-                    make_layout(&mcr, &theme.font_family, theme.badge_font_size, true, &num_str);
-                let (nw, nh) = num_lay.pixel_size();
-                let txt_lay =
-                    make_layout(&mcr, &theme.font_family, theme.font_size, selected, &c.text);
-                let (tw, th) = txt_lay.pixel_size();
-                let item_w = nw as f64 + 4.0 + tw as f64 + 12.0;
-                total_w += item_w + gap * 0.45;
-                max_h = max_h.max(th as f64 + 4.0).max(nh as f64 + 4.0);
+                let num_lay = make_layout(
+                    &mcr,
+                    &theme.font_family,
+                    theme.badge_font_size,
+                    pango::Weight::Medium,
+                    &num_str,
+                );
+                // Measure with Semibold so selection never causes horizontal jitter!
+                let txt_lay = make_layout(
+                    &mcr,
+                    &theme.font_family,
+                    theme.font_size,
+                    pango::Weight::Medium,
+                    &c.text,
+                );
+                let cell_w = cell_pad_x * 2.0
+                    + num_lay.pixel_size().0 as f64
+                    + cell_num_gap
+                    + txt_lay.pixel_size().0 as f64;
+                if idx > 0 {
+                    cand_inner_w += cell_gap;
+                }
+                cand_inner_w += cell_w;
             }
             if page_label.is_some() || *show_page_keys {
-                total_w += seg_gap + 3.0; // divider
+                cand_inner_w += seg_gap + DIVIDER_W + seg_gap;
+                if *show_page_keys {
+                    cand_inner_w += CHEVRON_W;
+                }
+                if let Some(pl) = page_label {
+                    let p_lay = make_layout(
+                        &mcr,
+                        &theme.font_family,
+                        theme.badge_font_size,
+                        pango::Weight::Medium,
+                        pl,
+                    );
+                    cand_inner_w += 3.0 + p_lay.pixel_size().0 as f64 + 3.0;
+                }
+                if *show_page_keys {
+                    cand_inner_w += CHEVRON_W;
+                }
             }
-            if let Some(pl) = page_label {
-                let p_lay = make_layout(&mcr, &theme.font_family, theme.badge_font_size, false, pl);
-                let (pw, ph) = p_lay.pixel_size();
-                total_w += seg_gap + pw as f64;
-                max_h = max_h.max(ph as f64);
+
+            if !preedit.is_empty() {
+                // Authentic macOS 2-row panel: Top pinyin preedit row + hairline + Bottom candidate row
+                let p_lay = make_layout(
+                    &mcr,
+                    &theme.font_family,
+                    theme.font_size,
+                    pango::Weight::Medium,
+                    preedit,
+                );
+                let preedit_inner_w = ICON_BOX + seg_gap + p_lay.pixel_size().0 as f64 + 8.0;
+                let pw = (pad_x * 2.0 + cand_inner_w.max(preedit_inner_w))
+                    .clamp(150.0, 1500.0)
+                    .ceil();
+                let pre_h = (ref_h + 4.0).max(22.0).round();
+                // Exact symmetric vertical rhythm around the hairline divider
+                let ph = (pad_y + pre_h + pad_y + 1.0 + pad_y + row_h + pad_y).ceil();
+                (pw, ph, true, pre_h)
+            } else {
+                let pw = (pad_x * 2.0 + cand_inner_w).clamp(120.0, 1500.0).ceil();
+                let ph = (pad_y * 2.0 + row_h).ceil();
+                (pw, ph, false, 0.0)
             }
-            if *show_page_keys {
-                let (kw1, kh1) = measure_keycap(&mcr, theme, "-");
-                let (kw2, kh2) = measure_keycap(&mcr, theme, "=");
-                total_w += seg_gap + kw1 + 4.0 + kw2;
-                max_h = max_h.max(kh1).max(kh2);
-            }
-            let w = (total_w + 10.0).clamp(120.0, 1600.0).ceil() as i32;
-            let h = (pad_y * 2.0 + max_h).ceil() as i32 + 2;
-            (w, h)
         }
     };
+
+    let logical_w = (panel_w + SHADOW_PAD_X * 2.0).ceil() as i32;
+    let logical_h = (panel_h + SHADOW_PAD_TOP + SHADOW_PAD_BOTTOM).ceil() as i32;
 
     // Render crisp 1:1 physical-pixel ARGB8888 surface at exact fractional scale
     let phys_w = ((logical_w as f64) * scale_f).round().max(1.0) as i32;
@@ -805,33 +962,15 @@ fn render_capsule_argb(
         cr.paint()?;
         cr.set_operator(cairo::Operator::Over);
 
-        let bw = theme.border_width.max(0.0);
-        let inset = bw / 2.0 + 0.5;
-        let box_w = logical_w as f64 - inset * 2.0;
-        let box_h = logical_h as f64 - inset * 2.0;
+        let px = SHADOW_PAD_X;
+        let py = SHADOW_PAD_TOP;
+        let light = is_light_bg(theme.bg_rgba());
 
-        draw_rounded_rect(&cr, inset, inset, box_w, box_h, theme.border_radius);
-        set_rgba(&cr, theme.bg_rgba());
-        cr.fill_preserve()?;
-
-        let border_col = match content {
-            PopupContent::Segments {
-                accent: AccentKind::Semantic,
-                ..
-            } => with_alpha(theme.semantic_rgba(), 0.75),
-            PopupContent::Segments {
-                accent: AccentKind::Privacy,
-                ..
-            } => with_alpha(theme.privacy_rgba(), 0.75),
-            _ => theme.border_rgba(),
+        let panel_accent = match content {
+            PopupContent::Segments { accent, .. } => *accent,
+            _ => AccentKind::Normal,
         };
-        if bw > 0.0 {
-            set_rgba(&cr, border_col);
-            cr.set_line_width(bw);
-            cr.stroke()?;
-        }
-
-        let center_y = logical_h as f64 / 2.0;
+        draw_macos_panel(&cr, px, py, panel_w, panel_h, theme, panel_accent)?;
 
         match content {
             PopupContent::Hidden => {}
@@ -840,9 +979,13 @@ fn render_capsule_argb(
                 accent,
                 segments,
             } => {
-                let mut x = pad_x + 1.0;
-                draw_icon_badge(&cr, x, center_y, *icon, accent_rgba(theme, *accent));
-                x += BADGE_SIZE;
+                let row_cy = py + panel_h / 2.0;
+                // Optical CJK + Latin baseline (compensates for Pango descender box padding)
+                let baseline_y = row_cy - ref_h / 2.0 + ref_baseline - 0.8;
+                let mut x = px + pad_x;
+
+                draw_icon_badge(&cr, x, row_cy, *icon, accent_rgba(theme, *accent), light);
+                x += ICON_BOX;
 
                 for seg in segments {
                     x += seg_gap;
@@ -854,14 +997,14 @@ fn render_capsule_argb(
                             strike,
                             accent: txt_acc,
                         } => {
-                            let lay = make_layout(
-                                &cr,
-                                &theme.font_family,
-                                theme.font_size,
-                                *bold,
-                                text,
-                            );
-                            let (tw, th) = lay.pixel_size();
+                            let w_wt = if *bold {
+                                pango::Weight::Semibold
+                            } else {
+                                pango::Weight::Normal
+                            };
+                            let lay =
+                                make_layout(&cr, &theme.font_family, theme.font_size, w_wt, text);
+                            let tw = lay.pixel_size().0 as f64;
                             let col = if let Some(acc) = txt_acc {
                                 accent_rgba(theme, *acc)
                             } else if *muted {
@@ -870,32 +1013,31 @@ fn render_capsule_argb(
                                 theme.text_rgba()
                             };
                             set_rgba(&cr, col);
-                            cr.move_to(x, center_y - th as f64 / 2.0);
-                            pangocairo::functions::show_layout(&cr, &lay);
+                            draw_text_on_baseline(&cr, &lay, x, baseline_y);
                             if *strike {
                                 set_rgba(&cr, with_alpha(theme.muted_rgba(), 0.55));
                                 cr.set_line_width(1.0);
-                                cr.move_to(x, center_y + 0.5);
-                                cr.line_to(x + tw as f64, center_y + 0.5);
+                                cr.move_to(x, row_cy + 0.5);
+                                cr.line_to(x + tw, row_cy + 0.5);
                                 cr.stroke()?;
                             }
-                            x += tw as f64;
+                            x += tw;
                         }
                         CapsuleSegment::Arrow { accent: arr_acc } => {
-                            draw_vector_arrow(&cr, x, center_y, accent_rgba(theme, *arr_acc));
-                            x += ARROW_WIDTH;
+                            draw_vector_arrow(&cr, x, row_cy, accent_rgba(theme, *arr_acc));
+                            x += ARROW_W;
                         }
                         CapsuleSegment::Keycap(lbl) => {
-                            let kw = draw_keycap(&cr, theme, x, center_y, lbl);
+                            let kw = draw_keycap(&cr, theme, x, row_cy, lbl);
                             x += kw;
                         }
                         CapsuleSegment::Divider => {
-                            set_rgba(&cr, with_alpha(theme.border_rgba(), 0.7));
-                            cr.set_line_width(1.0);
-                            cr.move_to(x + 1.5, pad_y + 3.0);
-                            cr.line_to(x + 1.5, logical_h as f64 - pad_y - 3.0);
+                            set_rgba(&cr, with_alpha(theme.border_rgba(), 0.95));
+                            cr.set_line_width(DIVIDER_W);
+                            cr.move_to(x + 0.5, row_cy - 7.0);
+                            cr.line_to(x + 0.5, row_cy + 7.0);
                             cr.stroke()?;
-                            x += 3.0;
+                            x += DIVIDER_W;
                         }
                     }
                 }
@@ -907,33 +1049,79 @@ fn render_capsule_argb(
                 page_label,
                 show_page_keys,
             } => {
-                let mut x = pad_x + 1.0;
-                draw_icon_badge(
-                    &cr,
-                    x,
-                    center_y,
-                    BadgeIcon::Candidates,
-                    theme.accent_rgba(),
-                );
-                x += BADGE_SIZE + gap * 0.8;
+                // 1. Optional top Preedit Row (authentic macOS 2-row Pinyin panel)
+                let cand_row_cy = if has_preedit_row {
+                    let pre_cy = py + pad_y + preedit_row_h / 2.0;
+                    let pre_baseline_y = pre_cy - ref_h / 2.0 + ref_baseline - 0.8;
+                    let mut px_cur = px + pad_x;
 
-                if !preedit.is_empty() {
-                    let p_lay =
-                        make_layout(&cr, &theme.font_family, theme.font_size, true, preedit);
-                    let (pw, ph) = p_lay.pixel_size();
+                    draw_icon_badge(
+                        &cr,
+                        px_cur,
+                        pre_cy,
+                        BadgeIcon::Candidates,
+                        theme.accent_rgba(),
+                        light,
+                    );
+                    px_cur += ICON_BOX + seg_gap;
+
+                    let p_lay = make_layout(
+                        &cr,
+                        &theme.font_family,
+                        theme.font_size,
+                        pango::Weight::Medium,
+                        preedit,
+                    );
+                    let pw = p_lay.pixel_size().0 as f64;
+                    set_rgba(&cr, theme.text_rgba());
+                    draw_text_on_baseline(&cr, &p_lay, px_cur, pre_baseline_y);
+
+                    // Subtle macOS vertical accent caret at end of preedit
+                    let caret_x = px_cur + pw + 2.5;
                     set_rgba(&cr, theme.accent_rgba());
-                    cr.move_to(x, center_y - ph as f64 / 2.0);
-                    pangocairo::functions::show_layout(&cr, &p_lay);
-                    x += pw as f64 + gap * 0.6;
-
-                    set_rgba(&cr, with_alpha(theme.border_rgba(), 0.7));
-                    cr.set_line_width(1.0);
-                    cr.move_to(x, pad_y + 3.0);
-                    cr.line_to(x, logical_h as f64 - pad_y - 3.0);
+                    cr.set_line_width(1.5);
+                    cr.set_line_cap(LineCap::Round);
+                    cr.move_to(caret_x, pre_cy - 6.5);
+                    cr.line_to(caret_x, pre_cy + 6.5);
                     cr.stroke()?;
-                    x += gap * 0.6;
+
+                    // Full-width macOS horizontal hairline separator
+                    let sep_y = py + pad_y + preedit_row_h + pad_y + 0.5;
+                    set_rgba(
+                        &cr,
+                        if light {
+                            Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.09 }
+                        } else {
+                            Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.09 }
+                        },
+                    );
+                    cr.set_line_width(0.8);
+                    cr.move_to(px + 1.0, sep_y);
+                    cr.line_to(px + panel_w - 1.0, sep_y);
+                    cr.stroke()?;
+
+                    sep_y + 0.5 + pad_y + row_h / 2.0
+                } else {
+                    py + panel_h / 2.0
+                };
+
+                // 2. Candidate Row (uniform cell height = row_h, single shared optical baseline!)
+                let cand_baseline_y = cand_row_cy - ref_h / 2.0 + ref_baseline - 0.8;
+                let mut x = px + pad_x;
+
+                if !has_preedit_row {
+                    draw_icon_badge(
+                        &cr,
+                        x,
+                        cand_row_cy,
+                        BadgeIcon::Candidates,
+                        theme.accent_rgba(),
+                        light,
+                    );
+                    x += ICON_BOX + seg_gap;
                 }
 
+                let cell_radius = (theme.border_radius - 4.0).clamp(5.0, 7.0);
                 for (idx, cand) in candidates.iter().enumerate() {
                     let selected = idx == *selected_index;
                     let num_str = format!("{}", idx + 1);
@@ -941,81 +1129,88 @@ fn render_capsule_argb(
                         &cr,
                         &theme.font_family,
                         theme.badge_font_size,
-                        true,
+                        pango::Weight::Medium,
                         &num_str,
                     );
-                    let (nw, nh) = num_lay.pixel_size();
                     let txt_lay = make_layout(
                         &cr,
                         &theme.font_family,
                         theme.font_size,
-                        selected,
+                        pango::Weight::Medium,
                         &cand.text,
                     );
-                    let (tw, th) = txt_lay.pixel_size();
-                    let item_w = nw as f64 + 4.0 + tw as f64 + 12.0;
-                    let item_h = (th as f64 + 4.0).max(nh as f64 + 4.0);
+                    let nw = num_lay.pixel_size().0 as f64;
+                    let tw = txt_lay.pixel_size().0 as f64;
+                    let cell_w = cell_pad_x * 2.0 + nw + cell_num_gap + tw;
 
                     if selected {
                         draw_rounded_rect(
                             &cr,
                             x,
-                            center_y - item_h / 2.0,
-                            item_w,
-                            item_h,
-                            (theme.border_radius - 3.5).max(5.0),
+                            cand_row_cy - row_h / 2.0,
+                            cell_w,
+                            row_h,
+                            cell_radius,
                         );
                         set_rgba(&cr, theme.accent_rgba());
                         cr.fill()?;
                     }
 
-                    set_rgba(
-                        &cr,
-                        if selected {
-                            theme.accent_text_rgba()
-                        } else {
-                            theme.muted_rgba()
-                        },
-                    );
-                    cr.move_to(x + 6.0, center_y - nh as f64 / 2.0);
-                    pangocairo::functions::show_layout(&cr, &num_lay);
+                    // Candidate number & text on EXACT SAME baseline
+                    let num_col = if selected {
+                        with_alpha(theme.accent_text_rgba(), 0.78)
+                    } else {
+                        theme.muted_rgba()
+                    };
+                    set_rgba(&cr, num_col);
+                    draw_text_on_baseline(&cr, &num_lay, x + cell_pad_x, cand_baseline_y);
 
-                    set_rgba(
+                    let txt_col = if selected {
+                        theme.accent_text_rgba()
+                    } else {
+                        theme.text_rgba()
+                    };
+                    set_rgba(&cr, txt_col);
+                    draw_text_on_baseline(
                         &cr,
-                        if selected {
-                            theme.accent_text_rgba()
-                        } else {
-                            theme.text_rgba()
-                        },
+                        &txt_lay,
+                        x + cell_pad_x + nw + cell_num_gap,
+                        cand_baseline_y,
                     );
-                    cr.move_to(x + 6.0 + nw as f64 + 4.0, center_y - th as f64 / 2.0);
-                    pangocairo::functions::show_layout(&cr, &txt_lay);
 
-                    x += item_w + gap * 0.45;
+                    x += cell_w + cell_gap;
                 }
 
+                // 3. macOS-style pagination chevrons on right end (`‹ 1/3 ›`)
                 if page_label.is_some() || *show_page_keys {
-                    x += seg_gap * 0.5;
-                    set_rgba(&cr, with_alpha(theme.border_rgba(), 0.7));
-                    cr.set_line_width(1.0);
-                    cr.move_to(x, pad_y + 3.0);
-                    cr.line_to(x, logical_h as f64 - pad_y - 3.0);
+                    x += seg_gap - cell_gap;
+                    set_rgba(&cr, with_alpha(theme.border_rgba(), 0.95));
+                    cr.set_line_width(DIVIDER_W);
+                    cr.move_to(x + 0.5, cand_row_cy - 7.0);
+                    cr.line_to(x + 0.5, cand_row_cy + 7.0);
                     cr.stroke()?;
-                    x += seg_gap * 0.8;
-                }
-                if let Some(pl) = page_label {
-                    let p_lay =
-                        make_layout(&cr, &theme.font_family, theme.badge_font_size, false, pl);
-                    let (pw, ph) = p_lay.pixel_size();
-                    set_rgba(&cr, theme.muted_rgba());
-                    cr.move_to(x, center_y - ph as f64 / 2.0);
-                    pangocairo::functions::show_layout(&cr, &p_lay);
-                    x += pw as f64 + seg_gap * 0.7;
-                }
-                if *show_page_keys {
-                    let kw1 = draw_keycap(&cr, theme, x, center_y, "-");
-                    x += kw1 + 4.0;
-                    let _ = draw_keycap(&cr, theme, x, center_y, "=");
+                    x += DIVIDER_W + seg_gap;
+
+                    let chevron_col = with_alpha(theme.muted_rgba(), 0.85);
+                    if *show_page_keys {
+                        draw_chevron(&cr, x, cand_row_cy, false, chevron_col);
+                        x += CHEVRON_W;
+                    }
+                    if let Some(pl) = page_label {
+                        let p_lay = make_layout(
+                            &cr,
+                            &theme.font_family,
+                            theme.badge_font_size,
+                            pango::Weight::Medium,
+                            pl,
+                        );
+                        set_rgba(&cr, theme.muted_rgba());
+                        draw_text_on_baseline(&cr, &p_lay, x + 3.0, cand_baseline_y);
+                        x += 3.0 + p_lay.pixel_size().0 as f64 + 3.0;
+                    }
+                    if *show_page_keys {
+                        draw_chevron(&cr, x, cand_row_cy, true, chevron_col);
+                    }
                 }
             }
         }
@@ -1046,8 +1241,11 @@ mod tests {
                 assert_eq!(icon, BadgeIcon::Semantic);
                 assert_eq!(accent, AccentKind::Semantic);
                 assert!(segments.iter().any(|s| matches!(s, CapsuleSegment::Arrow { .. })));
-                assert!(segments.iter().any(|s| matches!(s, CapsuleSegment::Keycap(k) if k == "Alt ↵")));
-                // Redundant label `语义建议:` must be stripped!
+                assert!(
+                    segments
+                        .iter()
+                        .any(|s| matches!(s, CapsuleSegment::Keycap(k) if k == "Alt ↵"))
+                );
                 assert!(!segments.iter().any(|s| matches!(s, CapsuleSegment::Text { text, .. } if text.contains("语义建议"))));
             }
             other => panic!("unexpected: {other:?}"),
@@ -1056,7 +1254,7 @@ mod tests {
 
     #[test]
     fn renders_semantic_hint_and_candidate_capsules_to_nonempty_argb() {
-        let theme = ThemeConfig::preset("catppuccin-mocha");
+        let theme = ThemeConfig::preset("macos-dark");
 
         let content1 = PopupContent::from_hint(
             "语义建议: 予以验证 → 语义验证 (Alt+Return 采纳)",
@@ -1096,8 +1294,122 @@ mod tests {
             150,
         )
         .unwrap();
-        assert!(w2 > 140 && h2 > 20);
+        assert!(w2 > 140 && h2 > 40);
         assert_eq!(bytes2.len(), (pw2 * ph2 * 4) as usize);
         assert!(bytes2.iter().any(|&b| b != 0));
+    }
+
+    #[test]
+    #[ignore]
+    fn render_macos_popup_gallery() {
+        let out_path = std::env::var("ZETA_PREVIEW_PNG")
+            .unwrap_or_else(|_| "/tmp/zeta-macos-popup-gallery.png".into());
+        let scale_120 = 240u32; // 2x retina for razor-sharp visual review
+
+        let sample_cands = vec![
+            Candidate {
+                text: "意见撤回".into(),
+                raw_input: "yijianchehui".into(),
+                lang: CandidateLang::Chinese,
+                score: 1.0,
+                source: CandidateSource::Rime,
+                comment: None,
+            },
+            Candidate {
+                text: "一键撤回".into(),
+                raw_input: "yijianchehui".into(),
+                lang: CandidateLang::Chinese,
+                score: 0.95,
+                source: CandidateSource::Rime,
+                comment: None,
+            },
+            Candidate {
+                text: "GitHub".into(),
+                raw_input: "yijianchehui".into(),
+                lang: CandidateLang::English,
+                score: 0.9,
+                source: CandidateSource::Rime,
+                comment: None,
+            },
+            Candidate {
+                text: "一件撤回".into(),
+                raw_input: "yijianchehui".into(),
+                lang: CandidateLang::Chinese,
+                score: 0.85,
+                source: CandidateSource::Rime,
+                comment: None,
+            },
+            Candidate {
+                text: "一箭撤回".into(),
+                raw_input: "yijianchehui".into(),
+                lang: CandidateLang::Chinese,
+                score: 0.8,
+                source: CandidateSource::Rime,
+                comment: None,
+            },
+        ];
+
+        let items = vec![
+            PopupContent::Candidates {
+                preedit: "yijian'chehui".into(),
+                candidates: sample_cands.clone(),
+                selected_index: 1,
+                page_label: Some("1/3".into()),
+                show_page_keys: true,
+            },
+            PopupContent::Candidates {
+                preedit: String::new(),
+                candidates: sample_cands,
+                selected_index: 1,
+                page_label: Some("1/3".into()),
+                show_page_keys: true,
+            },
+            PopupContent::from_hint("已替换 → 上传到 Github · Tab 换词(上传到 GitHub) · Alt+BS 撤销", false),
+            PopupContent::from_hint("语义建议: 无赶方案 → 无感方案 (Alt+Return 采纳)", true),
+            PopupContent::from_hint("已修正: 无赶方案 → 无感方案 (Alt+BS撤回)", false),
+        ];
+
+        // Composite Dark half (top) + Light half (bottom)
+        let canvas_w = 1360;
+        let canvas_h = 1340;
+        let mut canvas = ImageSurface::create(Format::ARgb32, canvas_w, canvas_h).unwrap();
+        {
+            let cr = Context::new(&canvas).unwrap();
+
+            // Dark desktop background (top half)
+            cr.set_source_rgb(0.08, 0.08, 0.095);
+            cr.rectangle(0.0, 0.0, canvas_w as f64, (canvas_h / 2) as f64);
+            cr.fill().unwrap();
+
+            // Light desktop background (bottom half)
+            cr.set_source_rgb(0.91, 0.92, 0.94);
+            cr.rectangle(0.0, (canvas_h / 2) as f64, canvas_w as f64, (canvas_h / 2) as f64);
+            cr.fill().unwrap();
+
+            for (half_idx, preset) in ["macos-dark", "macos-light"].iter().enumerate() {
+                let theme = ThemeConfig::preset(preset);
+                let mut y = (half_idx as i32) * (canvas_h / 2) + 28;
+                for item in &items {
+                    let (_, _, pw, ph, bytes) = render_capsule_argb(&theme, item, scale_120).unwrap();
+                    let img = ImageSurface::create_for_data(bytes, Format::ARgb32, pw, ph, pw * 4).unwrap();
+                    cr.set_source_surface(&img, 40.0, y as f64).unwrap();
+                    cr.paint().unwrap();
+                    y += ph + 8;
+                }
+            }
+        }
+        canvas.flush();
+        let data = canvas.data().unwrap();
+        // Write PPM (P6) directly so zero extra crates are needed!
+        let mut out = Vec::with_capacity((canvas_w * canvas_h * 3 + 32) as usize);
+        let header = format!("P6\n{canvas_w} {canvas_h}\n255\n");
+        out.extend_from_slice(header.as_bytes());
+        for px in data.chunks_exact(4) {
+            // Cairo ARgb32 on little-endian is [B, G, R, A]
+            out.push(px[2]);
+            out.push(px[1]);
+            out.push(px[0]);
+        }
+        std::fs::write(&out_path, &out).unwrap();
     }
 }

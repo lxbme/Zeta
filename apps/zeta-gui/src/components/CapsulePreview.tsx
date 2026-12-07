@@ -1,5 +1,5 @@
 import React from "react";
-import { Check, List, Sparkles, Zap } from "lucide-react";
+import { Check, ChevronLeft, ChevronRight, Sparkles, Zap } from "lucide-react";
 import type { ThemeConfig } from "../types";
 
 interface Props {
@@ -10,15 +10,14 @@ interface Props {
 function Keycap({ label, theme }: { label: string; theme: ThemeConfig }) {
   return (
     <span
-      className="inline-flex items-center justify-center font-semibold leading-none select-none"
+      className="inline-flex h-5 items-center justify-center font-medium leading-none select-none"
       style={{
         backgroundColor: theme.keycap_bg,
-        border: `1px solid ${theme.keycap_border}`,
-        boxShadow: `0 1.5px 0 ${theme.keycap_border}`,
+        border: `0.8px solid ${theme.keycap_border}`,
         color: theme.text_color,
-        borderRadius: 4.5,
+        borderRadius: 5,
         fontSize: Math.max(9.5, theme.badge_font_size - 0.5),
-        padding: label.length === 1 ? "2.5px 6px" : "2.5px 6.5px",
+        padding: "0 6.5px",
       }}
     >
       {label}
@@ -31,11 +30,11 @@ function IconBadge({ color, children }: { color: string; children: React.ReactNo
     <span
       className="inline-flex items-center justify-center shrink-0"
       style={{
-        width: 21,
-        height: 21,
-        borderRadius: 6,
-        backgroundColor: `${color.slice(0, 7)}2e`,
-        border: `1px solid ${color.slice(0, 7)}66`,
+        width: 20,
+        height: 20,
+        borderRadius: 5.5,
+        backgroundColor: `${color.slice(0, 7)}2b`,
+        border: `0.75px solid ${color.slice(0, 7)}55`,
         color: color.slice(0, 7),
       }}
     >
@@ -44,13 +43,27 @@ function IconBadge({ color, children }: { color: string; children: React.ReactNo
   );
 }
 
+function ZetaMonogram() {
+  return (
+    <svg width="10" height="10" viewBox="0 0 10 10" fill="none">
+      <path
+        d="M1.5 1.8H8.5L1.5 8.2H8.5"
+        stroke="currentColor"
+        strokeWidth="1.65"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
 function VectorArrow({ color }: { color: string }) {
   return (
-    <svg width="16" height="12" viewBox="0 0 16 12" fill="none" className="shrink-0 opacity-85">
+    <svg width="14" height="12" viewBox="0 0 14 12" fill="none" className="shrink-0 opacity-85">
       <path
-        d="M1.5 6H14M10.5 2.75L14 6L10.5 9.25"
+        d="M1.5 6H12.5M9.4 3.1L12.5 6L9.4 8.9"
         stroke={color.slice(0, 7)}
-        strokeWidth="1.45"
+        strokeWidth="1.35"
         strokeLinecap="round"
         strokeLinejoin="round"
       />
@@ -59,31 +72,33 @@ function VectorArrow({ color }: { color: string }) {
 }
 
 /**
- * 1:1 live interactive preview mirroring `frontends/zeta-wayland/src/popup.rs`.
+ * 1:1 live interactive preview mirroring `frontends/zeta-wayland/src/popup.rs` (macOS IME aesthetic).
  */
 export const CapsulePreview: React.FC<Props> = ({ theme, variant = "candidates" }) => {
-  const baseCapsuleStyle: React.CSSProperties = {
+  const basePanelStyle: React.CSSProperties = {
     backgroundColor: theme.background,
-    border: `${theme.border_width}px solid ${theme.border_color}`,
+    border: `${Math.max(0.8, theme.border_width)}px solid ${theme.border_color}`,
     borderRadius: `${theme.border_radius}px`,
     padding: `${theme.padding_y}px ${theme.padding_x}px`,
     fontFamily: theme.font_family,
     fontSize: `${theme.font_size}px`,
     color: theme.text_color,
-    gap: `${Math.max(6, theme.item_gap * 0.75)}px`,
-    boxShadow: "0 12px 30px rgba(0, 0, 0, 0.28)",
+    gap: `${Math.max(5, theme.item_gap)}px`,
+    boxShadow: "0 10px 26px rgba(0, 0, 0, 0.36), inset 0 0.75px 0 rgba(255, 255, 255, 0.08)",
   };
 
   if (variant === "stream") {
     return (
-      <div className="inline-flex items-center" style={baseCapsuleStyle}>
+      <div className="inline-flex h-9 items-center" style={basePanelStyle}>
         <IconBadge color={theme.accent_color}>
           <Zap className="w-3 h-3 fill-current" />
         </IconBadge>
-        <span className="font-semibold">上传到 Github</span>
-        <span className="h-4 w-px opacity-50" style={{ backgroundColor: theme.border_color }} />
+        <span className="font-semibold leading-none">上传到 Github</span>
+        <span className="h-3.5 w-px opacity-80" style={{ backgroundColor: theme.border_color }} />
         <Keycap label="Tab" theme={theme} />
-        <span style={{ color: theme.muted_color }}>上传到 GitHub</span>
+        <span className="leading-none" style={{ color: theme.muted_color }}>
+          上传到 GitHub
+        </span>
         <Keycap label="Alt ⌫" theme={theme} />
       </div>
     );
@@ -93,42 +108,42 @@ export const CapsulePreview: React.FC<Props> = ({ theme, variant = "candidates" 
     return (
       <div className="flex flex-wrap items-center justify-center gap-3">
         <div
-          className="inline-flex items-center"
+          className="inline-flex h-9 items-center"
           style={{
-            ...baseCapsuleStyle,
-            border: `${theme.border_width}px solid ${theme.semantic_accent_color.slice(0, 7)}bf`,
+            ...basePanelStyle,
+            border: `${Math.max(0.8, theme.border_width)}px solid ${theme.semantic_accent_color.slice(0, 7)}8c`,
           }}
         >
           <IconBadge color={theme.semantic_accent_color}>
             <Sparkles className="w-3 h-3" />
           </IconBadge>
-          <span className="line-through opacity-75" style={{ color: theme.muted_color }}>
+          <span className="line-through opacity-75 leading-none" style={{ color: theme.muted_color }}>
             无赶方案
           </span>
           <VectorArrow color={theme.semantic_accent_color} />
-          <span className="font-semibold" style={{ color: theme.semantic_accent_color }}>
+          <span className="font-semibold leading-none" style={{ color: theme.semantic_accent_color }}>
             无感方案
           </span>
-          <span className="h-4 w-px opacity-50" style={{ backgroundColor: theme.border_color }} />
+          <span className="h-3.5 w-px opacity-80" style={{ backgroundColor: theme.border_color }} />
           <Keycap label="Alt ↵" theme={theme} />
         </div>
 
         <div
-          className="inline-flex items-center"
+          className="inline-flex h-9 items-center"
           style={{
-            ...baseCapsuleStyle,
-            border: `${theme.border_width}px solid ${theme.semantic_accent_color.slice(0, 7)}bf`,
+            ...basePanelStyle,
+            border: `${Math.max(0.8, theme.border_width)}px solid ${theme.semantic_accent_color.slice(0, 7)}8c`,
           }}
         >
           <IconBadge color={theme.semantic_accent_color}>
             <Check className="w-3 h-3 stroke-[2.5]" />
           </IconBadge>
-          <span className="line-through opacity-75" style={{ color: theme.muted_color }}>
+          <span className="line-through opacity-75 leading-none" style={{ color: theme.muted_color }}>
             无赶方案
           </span>
           <VectorArrow color={theme.semantic_accent_color} />
-          <span className="font-semibold">无感方案</span>
-          <span className="h-4 w-px opacity-50" style={{ backgroundColor: theme.border_color }} />
+          <span className="font-semibold leading-none">无感方案</span>
+          <span className="h-3.5 w-px opacity-80" style={{ backgroundColor: theme.border_color }} />
           <Keycap label="Alt ⌫" theme={theme} />
         </div>
       </div>
@@ -137,45 +152,50 @@ export const CapsulePreview: React.FC<Props> = ({ theme, variant = "candidates" 
 
   const candidates = ["意见撤回", "一件撤回", "一间撤回", "一键撤回", "一箭撤回"];
   return (
-    <div className="inline-flex items-center max-w-full overflow-x-auto" style={baseCapsuleStyle}>
+    <div className="inline-flex items-center max-w-full overflow-x-auto" style={basePanelStyle}>
       <IconBadge color={theme.accent_color}>
-        <List className="w-3 h-3" />
+        <ZetaMonogram />
       </IconBadge>
-      {candidates.map((cand, idx) => {
-        const selected = idx === 3;
-        return (
-          <span
-            key={cand}
-            className="inline-flex items-center gap-1.5 px-2 py-0.5 whitespace-nowrap"
-            style={
-              selected
-                ? {
-                    backgroundColor: theme.accent_color,
-                    color: theme.accent_text_color,
-                    borderRadius: Math.max(5, theme.border_radius - 3.5),
-                    fontWeight: 600,
-                  }
-                : undefined
-            }
-          >
+      <div className="inline-flex items-center gap-0.5">
+        {candidates.map((cand, idx) => {
+          const selected = idx === 3;
+          return (
             <span
-              style={{
-                fontSize: theme.badge_font_size,
-                color: selected ? theme.accent_text_color : theme.muted_color,
-                fontWeight: 600,
-              }}
+              key={cand}
+              className="inline-flex h-[26px] items-baseline gap-1 px-2 whitespace-nowrap"
+              style={
+                selected
+                  ? {
+                      backgroundColor: theme.accent_color,
+                      color: theme.accent_text_color,
+                      borderRadius: Math.max(5, Math.min(7, theme.border_radius - 4)),
+                      fontWeight: 500,
+                      lineHeight: "26px",
+                    }
+                  : { lineHeight: "26px" }
+              }
             >
-              {idx + 1}
+              <span
+                style={{
+                  fontSize: theme.badge_font_size,
+                  color: selected ? `${theme.accent_text_color}cc` : theme.muted_color,
+                  fontWeight: 500,
+                }}
+              >
+                {idx + 1}
+              </span>
+              <span>{cand}</span>
             </span>
-            <span>{cand}</span>
-          </span>
-        );
-      })}
-      <span className="h-4 w-px opacity-50" style={{ backgroundColor: theme.border_color }} />
-      <span style={{ fontSize: theme.badge_font_size, color: theme.muted_color }}>1/3</span>
-      <div className="inline-flex items-center gap-1">
-        <Keycap label="-" theme={theme} />
-        <Keycap label="=" theme={theme} />
+          );
+        })}
+      </div>
+      <span className="h-3.5 w-px opacity-80" style={{ backgroundColor: theme.border_color }} />
+      <div className="inline-flex items-center gap-0.5" style={{ color: theme.muted_color }}>
+        <ChevronLeft className="w-3 h-3 opacity-80" />
+        <span className="px-0.5 tabular-nums" style={{ fontSize: theme.badge_font_size }}>
+          1/3
+        </span>
+        <ChevronRight className="w-3 h-3 opacity-80" />
       </div>
     </div>
   );

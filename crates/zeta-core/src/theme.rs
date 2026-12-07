@@ -100,13 +100,59 @@ pub struct ThemeConfig {
 
 impl Default for ThemeConfig {
     fn default() -> Self {
-        Self::preset("catppuccin-mocha")
+        Self::preset("macos-dark")
     }
 }
 
 impl ThemeConfig {
     pub fn preset(name: &str) -> Self {
         match name.to_ascii_lowercase().as_str() {
+            "macos-dark" | "macos" => Self {
+                preset: "macos-dark".into(),
+                font_family: "SF Pro Text, Inter, Noto Sans CJK SC, Sans".into(),
+                font_size: 13.0,
+                badge_font_size: 10.5,
+                background: "#232326f0".into(),
+                border_color: "#ffffff24".into(),
+                border_width: 0.9,
+                border_radius: 10.0,
+                padding_x: 8.0,
+                padding_y: 5.0,
+                item_gap: 6.0,
+                text_color: "#f5f5f7".into(),
+                muted_color: "#8e8e93".into(),
+                accent_color: "#0a84ff".into(),
+                accent_text_color: "#ffffff".into(),
+                semantic_accent_color: "#30d158".into(),
+                privacy_accent_color: "#ff453a".into(),
+                keycap_bg: "#ffffff14".into(),
+                keycap_border: "#ffffff26".into(),
+                hint_timeout_ms: 3200,
+                semantic_hint_timeout_ms: 6500,
+            },
+            "macos-light" => Self {
+                preset: "macos-light".into(),
+                font_family: "SF Pro Text, Inter, Noto Sans CJK SC, Sans".into(),
+                font_size: 13.0,
+                badge_font_size: 10.5,
+                background: "#f6f6f8f4".into(),
+                border_color: "#0000001f".into(),
+                border_width: 0.9,
+                border_radius: 10.0,
+                padding_x: 8.0,
+                padding_y: 5.0,
+                item_gap: 6.0,
+                text_color: "#1d1d1f".into(),
+                muted_color: "#86868b".into(),
+                accent_color: "#007aff".into(),
+                accent_text_color: "#ffffff".into(),
+                semantic_accent_color: "#28cd41".into(),
+                privacy_accent_color: "#ff3b30".into(),
+                keycap_bg: "#0000000c".into(),
+                keycap_border: "#0000001e".into(),
+                hint_timeout_ms: 3200,
+                semantic_hint_timeout_ms: 6500,
+            },
             "catppuccin-latte" | "minimal-light" | "light" => Self {
                 preset: "catppuccin-latte".into(),
                 font_family: "Noto Sans CJK SC, Sans".into(),
@@ -206,7 +252,7 @@ impl ThemeConfig {
         let preset_name = table
             .get("preset")
             .and_then(|v| v.as_str())
-            .unwrap_or("catppuccin-mocha");
+            .unwrap_or("macos-dark");
         let base = Self::preset(preset_name);
         let mut merged = toml::Value::try_from(&base)?;
         if let (toml::Value::Table(base_map), toml::Value::Table(override_map)) =
