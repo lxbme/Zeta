@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use zeta_core::{
-    Candidate, CandidateLang, EngineAction, InputMode, KeyModifiers, SemanticApplyMode,
-    StatsSnapshot,
+    Candidate, CandidateLang, DownloadMirror, EngineAction, InputMode, KeyModifiers,
+    ModelCatalogEntry, SemanticApplyMode, StatsSnapshot, ThemeConfig,
 };
 
 /// Wire protocol version between `zeta-daemon` and all frontends / CLI / Phase 3 GUI.
@@ -78,6 +78,65 @@ pub struct MemoryEntryDto {
     pub updated_at: i64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SidecarState {
+    Stopped,
+    Starting,
+    Running,
+    Sleeping,
+    MissingBinary,
+    MissingModel,
+    Error,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DownloadProgressDto {
+    pub model_id: String,
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelStatusDto {
+    pub entry: ModelCatalogEntry,
+    pub installed: bool,
+    pub local_path: String,
+    pub file_size_bytes: u64,
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelsOverviewDto {
+    pub active_profile: String,
+    pub system_ram_gb: u32,
+    pub mirror: DownloadMirror,
+    pub server_bin_found: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_bin_path: Option<String>,
+    pub sidecar_state: SidecarState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidecar_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidecar_error: Option<String>,
+    pub idle_sleep_secs: u64,
+    pub models: Vec<ModelStatusDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_download: Option<DownloadProgressDto>,
+    pub available_profiles: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalBackendMode {
+    ManagedLocal,
+    ExternalOllama,
+    Disabled,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum DaemonRequest {
@@ -146,6 +205,35 @@ pub enum DaemonRequest {
         raw: String,
     },
     ClearMemory,
+    GetTheme,
+    UpdateTheme {
+        theme: ThemeConfig,
+        #[serde(default = "default_true")]
+        persist: bool,
+    },
+    GetUserWords,
+    SaveUserWords {
+        content: String,
+    },
+    GetModels,
+    DownloadModel {
+        model_id: String,
+        #[serde(default)]
+        mirror: Option<DownloadMirror>,
+    },
+    SelectLocalBackend {
+        mode: LocalBackendMode,
+        #[serde(default)]
+        model_id: Option<String>,
+        #[serde(default)]
+        ollama_profile: Option<String>,
+        #[serde(default = "default_true")]
+        persist: bool,
+    },
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -217,6 +305,22 @@ pub enum DaemonResponse {
     },
     MemoryModified {
         deleted: usize,
+    },
+    Theme {
+        theme: ThemeConfig,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+    },
+    UserWords {
+        path: String,
+        content: String,
+    },
+    Models {
+        overview: ModelsOverviewDto,
+    },
+    DownloadStarted {
+        model_id: String,
+        url: String,
     },
     NoUpdate,
     Ok,

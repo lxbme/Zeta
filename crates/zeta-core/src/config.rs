@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::models::ManagedLocalConfig;
 use crate::types::{KeyEvent, KeyModifiers, keysym};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -361,6 +362,7 @@ pub struct LlmConfig {
     pub max_context_chars: usize,
     pub privacy: PrivacyConfig,
     pub semantic_verifier: SemanticVerifierConfig,
+    pub managed_local: ManagedLocalConfig,
     pub profiles: HashMap<String, LlmProfile>,
 }
 
@@ -411,6 +413,7 @@ impl Default for LlmConfig {
             max_context_chars: 160,
             privacy: PrivacyConfig::default(),
             semantic_verifier: SemanticVerifierConfig::default(),
+            managed_local: ManagedLocalConfig::default(),
             profiles,
         }
     }
@@ -462,6 +465,7 @@ impl ZetaConfig {
             )
         })?;
         if self.llm.active_profile != "disabled"
+            && self.llm.active_profile != "managed_local"
             && !self.llm.profiles.contains_key(&self.llm.active_profile)
         {
             anyhow::bail!(

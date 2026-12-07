@@ -1,0 +1,165 @@
+export type InputMode = "stream_replace" | "preedit_popup";
+export type SemanticApplyMode = "suggest" | "auto_apply";
+export type DownloadMirror = "auto" | "hugging_face" | "hf_mirror";
+export type LocalBackendMode = "managed_local" | "external_ollama" | "disabled";
+export type SidecarState =
+  | "stopped"
+  | "starting"
+  | "running"
+  | "sleeping"
+  | "missing_binary"
+  | "missing_model"
+  | "error";
+
+export interface DaemonStatus {
+  op: "status";
+  protocol_version: number;
+  active_sessions: number;
+  window_tracker: string;
+  hyprland_class: string;
+  hyprland_title: string;
+  pinyin_engine: string;
+  llm_profile: string;
+  input_mode: InputMode;
+  semantic_enabled: boolean;
+  semantic_apply_mode: SemanticApplyMode;
+  cloud_budget_tripped: boolean;
+  last_reload_error?: string;
+}
+
+export interface StatsSnapshot {
+  uptime_secs: number;
+  day_key: string;
+  total_keystrokes: number;
+  l0_passthrough: number;
+  l1_sync_evals: number;
+  l1_latency_p50_us: number;
+  l1_latency_p99_us: number;
+  stream_replaces: number;
+  tab_picks: number;
+  undo_flips: number;
+  l2_requests: number;
+  l2_errors: number;
+  l2_latency_p50_ms: number;
+  l2_latency_p99_ms: number;
+  semantic_triggers: number;
+  semantic_suggestions: number;
+  semantic_accepts: number;
+  semantic_auto_applies: number;
+  semantic_ignores: number;
+  semantic_undos: number;
+  semantic_errors: number;
+  semantic_latency_p50_ms: number;
+  semantic_latency_p99_ms: number;
+  privacy_password_blocks: number;
+  privacy_app_blocks: number;
+  privacy_secret_blocks: number;
+  cloud_daily_requests: number;
+  cloud_daily_prompt_tokens: number;
+  cloud_daily_completion_tokens: number;
+  cloud_daily_estimated_cost_usd: number;
+  cloud_budget_tripped: boolean;
+  daily_max_requests: number;
+  daily_max_cost_usd: number;
+}
+
+export interface DoctorCheck {
+  id: string;
+  title: string;
+  status: "ok" | "warn" | "fail";
+  detail: string;
+  hint?: string;
+}
+
+export interface DoctorReport {
+  ok: boolean;
+  protocol_version: number;
+  daemon_version: string;
+  checks: DoctorCheck[];
+}
+
+export interface ModelCatalogEntry {
+  id: string;
+  display_name: string;
+  filename: string;
+  size_mb: number;
+  min_ram_gb: number;
+  tier: string;
+  description: string;
+  hf_repo: string;
+  hf_file: string;
+  recommended: boolean;
+}
+
+export interface ModelStatusDto {
+  entry: ModelCatalogEntry;
+  installed: boolean;
+  local_path: string;
+  file_size_bytes: number;
+  active: boolean;
+}
+
+export interface DownloadProgressDto {
+  model_id: string;
+  downloaded_bytes: number;
+  total_bytes: number;
+  status: string;
+  error?: string;
+}
+
+export interface ModelsOverviewDto {
+  active_profile: string;
+  system_ram_gb: number;
+  mirror: DownloadMirror;
+  server_bin_found: boolean;
+  server_bin_path?: string;
+  sidecar_state: SidecarState;
+  sidecar_port?: number;
+  sidecar_error?: string;
+  idle_sleep_secs: number;
+  models: ModelStatusDto[];
+  active_download?: DownloadProgressDto;
+  available_profiles: string[];
+}
+
+export interface ThemeConfig {
+  preset: string;
+  font_family: string;
+  font_size: number;
+  badge_font_size: number;
+  background: string;
+  border_color: string;
+  border_width: number;
+  border_radius: number;
+  padding_x: number;
+  padding_y: number;
+  item_gap: number;
+  text_color: string;
+  muted_color: string;
+  accent_color: string;
+  accent_text_color: string;
+  semantic_accent_color: string;
+  privacy_accent_color: string;
+  keycap_bg: string;
+  keycap_border: string;
+  hint_timeout_ms: number;
+  semantic_hint_timeout_ms: number;
+}
+
+export interface MemoryEntryDto {
+  app_category: string;
+  sub_mode: string;
+  raw_input: string;
+  preferred_text: string;
+  preferred_lang: "chinese" | "english" | "mixed";
+  count: number;
+  updated_at: number;
+}
+
+export interface RuntimeConfigPatch {
+  input_mode?: InputMode;
+  llm_active_profile?: string;
+  semantic_enabled?: boolean;
+  semantic_apply_mode?: SemanticApplyMode;
+  semantic_profile?: string;
+}

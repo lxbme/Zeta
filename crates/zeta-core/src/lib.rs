@@ -4,6 +4,7 @@ pub mod engine;
 pub mod hybrid;
 pub mod lexicon;
 pub mod memory;
+pub mod models;
 pub mod pinyin;
 pub mod telemetry;
 pub mod theme;
@@ -21,6 +22,10 @@ pub use engine::ZetaEngine;
 pub use hybrid::{FusionResult, fuse_candidates};
 pub use lexicon::EnglishLexicon;
 pub use memory::{MemoryEntry, MemoryRecord, MemoryStore};
+pub use models::{
+    DownloadMirror, ManagedLocalConfig, ModelCatalogEntry, builtin_model_catalog,
+    default_models_dir, detect_system_ram_gb, find_llama_server_bin, resolve_model_file,
+};
 pub use pinyin::{MockPinyinEngine, PinyinCandidate, PinyinEngine};
 pub use telemetry::{StatsSnapshot, TelemetryStore, current_utc_day_key, estimate_cloud_cost_usd};
 pub use theme::{Rgba, ThemeConfig};

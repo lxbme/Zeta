@@ -11,13 +11,14 @@ use serde::Deserialize;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use zeta_core::{
-    EngineAction, InputMode, KeyEvent, KeyModifiers, LlmStrategy, LlmTrigger, MemoryStore,
-    MockPinyinEngine, PinyinEngine, SemanticApplyMode, WindowInfo, ZetaConfig, ZetaEngine, keysym,
+    DownloadMirror, EngineAction, InputMode, KeyEvent, KeyModifiers, LlmStrategy, LlmTrigger,
+    MemoryStore, MockPinyinEngine, PinyinEngine, SemanticApplyMode, ThemeConfig, WindowInfo,
+    ZetaConfig, ZetaEngine, keysym,
 };
 use zeta_llm::LlmClient;
 use zeta_protocol::{
-    CheckSeverity, DaemonRequest, DaemonResponse, DoctorCheck, DoctorReport, PROTOCOL_VERSION,
-    RuntimeConfigPatch,
+    CheckSeverity, DaemonRequest, DaemonResponse, DoctorCheck, DoctorReport, LocalBackendMode,
+    PROTOCOL_VERSION, RuntimeConfigPatch,
 };
 use zeta_rime::RimePinyinEngine;
 
@@ -128,6 +129,69 @@ enum Commands {
         check: bool,
         #[arg(long)]
         json: bool,
+    },
+    /// Manage self-hosted GGUF models (`llama-server` sidecar) and external Ollama backends
+    Models {
+        #[command(subcommand)]
+        action: ModelsCmd,
+    },
+    /// Inspect or switch floating capsule theme presets (`~/.config/zeta/theme.toml`)
+    Theme {
+        #[command(subcommand)]
+        action: ThemeCmd,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum ModelsCmd {
+    /// Show catalog models, installed files, sidecar status, and active backend
+    List {
+        #[arg(short, long)]
+        socket: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Start background GGUF model download via hf-mirror or HuggingFace
+    Download {
+        /// Model ID (e.g. qwen3-1.7b-q4, qwen3-0.6b-q4, qwen2.5-0.5b-q4)
+        model_id: String,
+        /// Use official huggingface.co instead of hf-mirror.com
+        #[arg(long)]
+        official_hf: bool,
+        #[arg(short, long)]
+        socket: Option<PathBuf>,
+    },
+    /// Switch local fast backend (`managed`, `ollama`, or `off`)
+    Use {
+        #[arg(value_enum)]
+        backend: BackendArg,
+        /// Model ID when using `managed`, or profile name when using `ollama`
+        #[arg(long)]
+        target: Option<String>,
+        #[arg(long)]
+        persist: bool,
+        #[arg(short, long)]
+        socket: Option<PathBuf>,
+    },
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug)]
+enum BackendArg {
+    Managed,
+    Ollama,
+    Off,
+}
+
+#[derive(Subcommand, Debug)]
+enum ThemeCmd {
+    /// Show current theme.toml settings
+    Show {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Apply a built-in preset (`catppuccin-mocha`, `catppuccin-latte`, `tokyo-night`, `minimal-light`)
+    Preset {
+        name: String,
     },
 }
 
@@ -251,6 +315,8 @@ async fn main() -> Result<()> {
             cmd_update_runtime(&config, socket, patch, persist, json).await
         }
         Commands::Init { check, json } => cmd_init(&config, cli.config, check, json),
+        Commands::Models { action } => cmd_models(&config, action).await,
+        Commands::Theme { action } => cmd_theme(&config, action).await,
         Commands::Memory { action } => cmd_memory(&config, action).await,
         Commands::Sandbox {
             app_class,
@@ -1100,4 +1166,170 @@ fn percentile_u64(data: &mut [u64], pct: usize) -> u64 {
     data.sort_unstable();
     let idx = ((data.len().saturating_sub(1)) * pct) / 100;
     data[idx]
+}
+
+async fn cmd_models(config: &ZetaConfig, action: ModelsCmd) -> Result<()> {
+    match action {
+        ModelsCmd::List { socket, json } => {
+            let resp = send_daemon_request(config, socket, &DaemonRequest::GetModels).await?;
+            let DaemonResponse::Models { overview } = resp else {
+                bail!("unexpected response: {resp:?}");
+            };
+            if json {
+                println!("{}", serde_json::to_string_pretty(&overview)?);
+                return Ok(());
+            }
+            println!(
+                "=== Zeta Local Model Hub (active={}, RAM={}GB) ===",
+                overview.active_profile, overview.system_ram_gb
+            );
+            println!(
+                "  Sidecar:  state={:?} | llama-server={} | idle_sleep={}s",
+                overview.sidecar_state,
+                overview
+                    .server_bin_path
+                    .as_deref()
+                    .unwrap_or("not found in PATH / ~/.local/share/zeta/bin"),
+                overview.idle_sleep_secs
+            );
+            if let Some(ref err) = overview.sidecar_error {
+                println!("  [Note]    {err}");
+            }
+            println!("  Profiles: {}", overview.available_profiles.join(", "));
+            println!("  Catalog GGUF Models:");
+            for m in &overview.models {
+                let tag = if m.active {
+                    "[ACTIVE]"
+                } else if m.installed {
+                    "[LOCAL ]"
+                } else {
+                    "[CLOUD ]"
+                };
+                println!(
+                    "    {tag} {:16} {:28} {:>5}MB  {}",
+                    m.entry.id, m.entry.display_name, m.entry.size_mb, m.entry.description
+                );
+            }
+            if let Some(ref dl) = overview.active_download {
+                let pct = if dl.total_bytes > 0 {
+                    (dl.downloaded_bytes as f64 / dl.total_bytes as f64) * 100.0
+                } else {
+                    0.0
+                };
+                println!("  Download: {} — {} ({:.1}%)", dl.model_id, dl.status, pct);
+            }
+        }
+        ModelsCmd::Download {
+            model_id,
+            official_hf,
+            socket,
+        } => {
+            let mirror = Some(if official_hf {
+                DownloadMirror::HuggingFace
+            } else {
+                DownloadMirror::HfMirror
+            });
+            let resp = send_daemon_request(
+                config,
+                socket,
+                &DaemonRequest::DownloadModel { model_id, mirror },
+            )
+            .await?;
+            match resp {
+                DaemonResponse::DownloadStarted { model_id, url } => {
+                    println!("Started background download for '{model_id}' from {url}");
+                    println!("Track progress with `zeta-cli models list`.");
+                }
+                DaemonResponse::Error { message } => bail!("{message}"),
+                other => println!("{}", serde_json::to_string_pretty(&other)?),
+            }
+        }
+        ModelsCmd::Use {
+            backend,
+            target,
+            persist,
+            socket,
+        } => {
+            let (mode, model_id, ollama_profile) = match backend {
+                BackendArg::Managed => (LocalBackendMode::ManagedLocal, target, None),
+                BackendArg::Ollama => (LocalBackendMode::ExternalOllama, None, target),
+                BackendArg::Off => (LocalBackendMode::Disabled, None, None),
+            };
+            let resp = send_daemon_request(
+                config,
+                socket,
+                &DaemonRequest::SelectLocalBackend {
+                    mode,
+                    model_id,
+                    ollama_profile,
+                    persist,
+                },
+            )
+            .await?;
+            match resp {
+                DaemonResponse::Models { overview } => {
+                    println!(
+                        "Switched local backend -> active_profile={} (sidecar={:?}, persisted={persist})",
+                        overview.active_profile, overview.sidecar_state
+                    );
+                }
+                DaemonResponse::Error { message } => bail!("{message}"),
+                other => println!("{}", serde_json::to_string_pretty(&other)?),
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_theme(config: &ZetaConfig, action: ThemeCmd) -> Result<()> {
+    match action {
+        ThemeCmd::Show { json } => {
+            let resp = send_daemon_request(config, None, &DaemonRequest::GetTheme).await;
+            let theme = match resp {
+                Ok(DaemonResponse::Theme { theme, .. }) => theme,
+                _ => ThemeConfig::load_or_default(None)?,
+            };
+            if json {
+                println!("{}", serde_json::to_string_pretty(&theme)?);
+            } else {
+                println!(
+                    "Theme: preset={} | font='{}' {}pt | bg={} | accent={} | semantic={}",
+                    theme.preset,
+                    theme.font_family,
+                    theme.font_size,
+                    theme.background,
+                    theme.accent_color,
+                    theme.semantic_accent_color
+                );
+            }
+        }
+        ThemeCmd::Preset { name } => {
+            let theme = ThemeConfig::preset(&name);
+            let resp = send_daemon_request(
+                config,
+                None,
+                &DaemonRequest::UpdateTheme {
+                    theme: theme.clone(),
+                    persist: true,
+                },
+            )
+            .await;
+            match resp {
+                Ok(DaemonResponse::Theme { path, .. }) => {
+                    println!(
+                        "Applied theme preset '{}' (saved to {}; zeta-wayland hot-reloads in ~2s).",
+                        theme.preset,
+                        path.as_deref().unwrap_or("~/.config/zeta/theme.toml")
+                    );
+                }
+                _ => {
+                    if let Some(p) = ThemeConfig::default_theme_path() {
+                        theme.save_to(&p)?;
+                        println!("Saved theme preset '{}' to {}.", theme.preset, p.display());
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }

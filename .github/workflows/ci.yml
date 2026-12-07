@@ -36,3 +36,27 @@ jobs:
         run: |
           ./target/release/zeta-cli --mock-pinyin bench -f benchmarks/cases.json
           ./target/release/zeta-cli --mock-pinyin bench -f benchmarks/cases_phase2.json --stream
+
+  gui-frontend-check:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/zeta-gui
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: apps/zeta-gui/pnpm-lock.yaml
+
+      - name: Install GUI dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Type-check and build GUI frontend
+        run: pnpm build

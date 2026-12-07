@@ -1,4 +1,5 @@
 mod hyprland;
+mod sidecar;
 mod window;
 
 use std::collections::HashMap;
@@ -14,15 +15,19 @@ use tokio::sync::{Mutex, RwLock, mpsc};
 use tokio::task::AbortHandle;
 use zeta_core::{
     EngineAction, EnglishLexicon, KeyEvent, LlmStrategy, MemoryStore, MockPinyinEngine,
-    PinyinEngine, SemanticApplyMode, TelemetryStore, WindowInfo, ZetaConfig, ZetaEngine, keysym,
+    PinyinEngine, SemanticApplyMode, TelemetryStore, ThemeConfig, WindowInfo, ZetaConfig,
+    ZetaEngine, builtin_model_catalog, default_models_dir, detect_system_ram_gb,
+    find_llama_server_bin, keysym,
 };
 use zeta_llm::{LlmClient, LlmError};
 use zeta_protocol::{
     CheckSeverity, ConfigSummary, DaemonRequest, DaemonResponse, DoctorCheck, DoctorReport,
-    MemoryEntryDto, PROTOCOL_VERSION, RuntimeConfigPatch,
+    LocalBackendMode, MemoryEntryDto, ModelStatusDto, ModelsOverviewDto, PROTOCOL_VERSION,
+    RuntimeConfigPatch,
 };
 use zeta_rime::RimePinyinEngine;
 
+use crate::sidecar::ManagedLlamaSidecar;
 use crate::window::{WindowTracker, detect_window_tracker};
 
 const SESSION_IDLE_TTL: Duration = Duration::from_secs(30 * 60);
@@ -77,6 +82,7 @@ struct DaemonState {
     pinyin: Arc<dyn PinyinEngine>,
     memory: Arc<MemoryStore>,
     telemetry: Arc<TelemetryStore>,
+    sidecar: Arc<ManagedLlamaSidecar>,
     window_tracker: Arc<dyn WindowTracker>,
     active_window: Arc<RwLock<WindowInfo>>,
     sessions: Mutex<HashMap<String, SessionEntry>>,
@@ -141,13 +147,129 @@ impl DaemonState {
         }
     }
 
+    async fn build_llm_client(&self, cfg: &ZetaConfig) -> Arc<LlmClient> {
+        let mut llm_cfg = cfg.llm.clone();
+        let use_managed = llm_cfg.active_profile == "managed_local";
+        if let Some(sidecar_prof) = self
+            .sidecar
+            .sync_with_config(use_managed, &llm_cfg.managed_local)
+            .await
+        {
+            llm_cfg
+                .profiles
+                .insert("managed_local".to_string(), sidecar_prof);
+        }
+        Arc::new(LlmClient::new(llm_cfg))
+    }
+
+    async fn models_overview(&self) -> ModelsOverviewDto {
+        let cfg = self.runtime.read().await.config.clone();
+        let ml = &cfg.llm.managed_local;
+        let models_dir = default_models_dir();
+        let bin = find_llama_server_bin(ml);
+        let (sidecar_state, sidecar_port, sidecar_error) = self.sidecar.status().await;
+        let active_download = self.sidecar.active_download().await;
+
+        let models = builtin_model_catalog()
+            .into_iter()
+            .map(|entry| {
+                let p = models_dir.join(&entry.filename);
+                let meta = std::fs::metadata(&p).ok();
+                let installed = meta.as_ref().is_some_and(|m| m.len() > 1_000_000);
+                let file_size_bytes = meta.map(|m| m.len()).unwrap_or(0);
+                let active = cfg.llm.active_profile == "managed_local" && ml.model_id == entry.id;
+                ModelStatusDto {
+                    entry,
+                    installed,
+                    local_path: p.display().to_string(),
+                    file_size_bytes,
+                    active,
+                }
+            })
+            .collect();
+
+        let mut available_profiles: Vec<String> = cfg.llm.profiles.keys().cloned().collect();
+        available_profiles.sort();
+
+        ModelsOverviewDto {
+            active_profile: cfg.llm.active_profile.clone(),
+            system_ram_gb: detect_system_ram_gb(),
+            mirror: ml.mirror,
+            server_bin_found: bin.is_some(),
+            server_bin_path: bin.map(|p| p.display().to_string()),
+            sidecar_state,
+            sidecar_port,
+            sidecar_error,
+            idle_sleep_secs: ml.idle_sleep_secs,
+            models,
+            active_download,
+            available_profiles,
+        }
+    }
+
+    async fn select_local_backend(
+        &self,
+        mode: LocalBackendMode,
+        model_id: Option<String>,
+        ollama_profile: Option<String>,
+        persist: bool,
+    ) -> Result<ModelsOverviewDto> {
+        let mut next_cfg = self.runtime.read().await.config.clone();
+        if let Some(mid) = model_id {
+            next_cfg.llm.managed_local.model_id = mid;
+        }
+        match mode {
+            LocalBackendMode::ManagedLocal => {
+                next_cfg.llm.active_profile = "managed_local".to_string();
+            }
+            LocalBackendMode::ExternalOllama => {
+                let target_prof = ollama_profile
+                    .filter(|p| next_cfg.llm.profiles.contains_key(p))
+                    .or_else(|| {
+                        next_cfg
+                            .llm
+                            .profiles
+                            .iter()
+                            .find(|(_, p)| p.kind == zeta_core::LlmProviderKind::Ollama)
+                            .map(|(k, _)| k.clone())
+                    })
+                    .unwrap_or_else(|| "remote_ollama".to_string());
+                next_cfg.llm.active_profile = target_prof;
+            }
+            LocalBackendMode::Disabled => {
+                next_cfg.llm.active_profile = "disabled".to_string();
+            }
+        }
+        next_cfg.validate()?;
+        if persist {
+            let target = self
+                .config_path
+                .clone()
+                .or_else(ZetaConfig::default_config_path)
+                .ok_or_else(|| anyhow::anyhow!("cannot determine config.toml path"))?;
+            next_cfg.save_to(&target)?;
+        }
+        let new_lex = Arc::new(EnglishLexicon::from_config(&next_cfg));
+        let new_llm = self.build_llm_client(&next_cfg).await;
+        {
+            let mut rt = self.runtime.write().await;
+            rt.config = next_cfg.clone();
+            rt.lexicon = new_lex.clone();
+            rt.llm = new_llm;
+            rt.reload_count += 1;
+            rt.last_reload_error = None;
+        }
+        self.propagate_hot_reload(&next_cfg, &new_lex).await;
+        Ok(self.models_overview().await)
+    }
+
     /// Atomically reloads `config.toml` and user lexicon. Preserves previous live config on error.
     async fn reload_from_disk(&self) -> (bool, u64, Option<String>) {
         let loaded = ZetaConfig::load_or_default(self.config_path.as_deref());
         match loaded {
             Ok(new_cfg) => {
                 let new_lex = Arc::new(EnglishLexicon::from_config(&new_cfg));
-                let new_llm = Arc::new(LlmClient::new(new_cfg.llm.clone()));
+                let new_llm = self.build_llm_client(&new_cfg).await;
                 let count = {
                     let mut rt = self.runtime.write().await;
                     rt.config = new_cfg.clone();
@@ -213,7 +335,7 @@ impl DaemonState {
         }
 
         let new_lex = Arc::new(EnglishLexicon::from_config(&next_cfg));
-        let new_llm = Arc::new(LlmClient::new(next_cfg.llm.clone()));
+        let new_llm = self.build_llm_client(&next_cfg).await;
         {
             let mut rt = self.runtime.write().await;
             rt.config = next_cfg.clone();
@@ -512,6 +634,16 @@ fn spawn_session_reaper(state: Arc<DaemonState>) {
             if reaped > 0 {
                 tracing::debug!(reaped, "reaped idle IME sessions");
             }
+            let (is_managed, idle_secs) = {
+                let rt = state.runtime.read().await;
+                (
+                    rt.config.llm.active_profile == "managed_local",
+                    rt.config.llm.managed_local.idle_sleep_secs,
+                )
+            };
+            if is_managed {
+                state.sidecar.maybe_sleep_if_idle(idle_secs).await;
+            }
         }
     });
 }
@@ -552,8 +684,20 @@ async fn main() -> Result<()> {
     let memory = Arc::new(MemoryStore::open(&db_path)?);
     let stats_path = config.resolved_stats_path();
     let telemetry = Arc::new(TelemetryStore::open(Some(stats_path)));
+    let sidecar = Arc::new(ManagedLlamaSidecar::new());
     let lexicon = Arc::new(EnglishLexicon::from_config(&config));
-    let llm = Arc::new(LlmClient::new(config.llm.clone()));
+    let mut init_llm_cfg = config.llm.clone();
+    if init_llm_cfg.active_profile == "managed_local" {
+        if let Some(prof) = sidecar
+            .sync_with_config(true, &init_llm_cfg.managed_local)
+            .await
+        {
+            init_llm_cfg
+                .profiles
+                .insert("managed_local".to_string(), prof);
+        }
+    }
+    let llm = Arc::new(LlmClient::new(init_llm_cfg));
 
     let active_window = Arc::new(RwLock::new(WindowInfo::default()));
     let window_tracker = detect_window_tracker();
@@ -571,6 +715,7 @@ async fn main() -> Result<()> {
         pinyin,
         memory,
         telemetry,
+        sidecar,
         window_tracker,
         active_window,
         sessions: Mutex::new(HashMap::new()),
@@ -636,6 +781,7 @@ async fn main() -> Result<()> {
         }
     }
 
+    state.sidecar.stop().await;
     state.telemetry.flush();
     let _ = std::fs::remove_file(&socket_path);
     Ok(())
@@ -805,6 +951,80 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
             Ok(deleted) => DaemonResponse::MemoryModified { deleted },
             Err(e) => DaemonResponse::Error {
                 message: format!("clearing memory failed: {e}"),
+            },
+        },
+        DaemonRequest::GetTheme => {
+            let path = ThemeConfig::default_theme_path();
+            let theme = ThemeConfig::load_or_default(path.as_deref()).unwrap_or_default();
+            DaemonResponse::Theme {
+                theme,
+                path: path.map(|p| p.display().to_string()),
+            }
+        }
+        DaemonRequest::UpdateTheme { theme, persist } => {
+            let path = ThemeConfig::default_theme_path();
+            if persist {
+                if let Some(ref p) = path {
+                    if let Err(e) = theme.save_to(p) {
+                        return DaemonResponse::Error {
+                            message: format!("saving theme.toml failed: {e}"),
+                        };
+                    }
+                }
+            }
+            DaemonResponse::Theme {
+                theme,
+                path: path.map(|p| p.display().to_string()),
+            }
+        }
+        DaemonRequest::GetUserWords => {
+            let path = state.runtime.read().await.config.resolved_user_words_path();
+            let content = std::fs::read_to_string(&path).unwrap_or_default();
+            DaemonResponse::UserWords {
+                path: path.display().to_string(),
+                content,
+            }
+        }
+        DaemonRequest::SaveUserWords { content } => {
+            let path = state.runtime.read().await.config.resolved_user_words_path();
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if let Err(e) = std::fs::write(&path, &content) {
+                return DaemonResponse::Error {
+                    message: format!("writing user_words.txt failed: {e}"),
+                };
+            }
+            let _ = state.reload_from_disk().await;
+            DaemonResponse::UserWords {
+                path: path.display().to_string(),
+                content,
+            }
+        }
+        DaemonRequest::GetModels => DaemonResponse::Models {
+            overview: state.models_overview().await,
+        },
+        DaemonRequest::DownloadModel { model_id, mirror } => {
+            let m = mirror.unwrap_or(state.runtime.read().await.config.llm.managed_local.mirror);
+            match state.sidecar.start_download(&model_id, m).await {
+                Ok(url) => DaemonResponse::DownloadStarted { model_id, url },
+                Err(e) => DaemonResponse::Error {
+                    message: format!("starting download failed: {e:#}"),
+                },
+            }
+        }
+        DaemonRequest::SelectLocalBackend {
+            mode,
+            model_id,
+            ollama_profile,
+            persist,
+        } => match state
+            .select_local_backend(mode, model_id, ollama_profile, persist)
+            .await
+        {
+            Ok(overview) => DaemonResponse::Models { overview },
+            Err(e) => DaemonResponse::Error {
+                message: format!("switching local backend failed: {e:#}"),
             },
         },
         DaemonRequest::CloseSession { session_id } => {
@@ -1047,8 +1267,12 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
                         let sv_max_req = cfg.llm.semantic_verifier.daily_max_requests;
                         let sv_max_cost = cfg.llm.semantic_verifier.daily_max_cost_usd;
                         let is_cloud = llm_c.is_profile_cloud(&cfg.llm.active_profile);
+                        let is_managed = cfg.llm.active_profile == "managed_local";
                         let join = tokio::spawn(async move {
                             tokio::time::sleep(debounce).await;
+                            if is_managed {
+                                st.sidecar.mark_used().await;
+                            }
                             if is_cloud
                                 && st
                                     .telemetry
