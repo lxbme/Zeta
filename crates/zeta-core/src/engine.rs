@@ -68,6 +68,9 @@ pub struct ZetaEngine {
     preedit: String,
     /// Active on-screen ASCII word being silently tracked (used in `StreamReplace` mode).
     stream_word: String,
+    /// Only true immediately after a client `reset()` so we rehydrate mid-word resets
+    /// (Electron/Wayland) WITHOUT ever gluing a previous line's trailing ASCII word across Return/Commit!
+    needs_stream_rehydrate: bool,
     candidates: Vec<Candidate>,
     selected_index: usize,
     revision: u64,
@@ -130,6 +133,7 @@ impl ZetaEngine {
             accept_semantic_combo,
             preedit: String::new(),
             stream_word: String::new(),
+            needs_stream_rehydrate: false,
             candidates: Vec::new(),
             selected_index: 0,
             revision: 0,
@@ -214,6 +218,7 @@ impl ZetaEngine {
 
     pub fn set_window(&mut self, window: WindowInfo) {
         self.clear_active_composition();
+        self.needs_stream_rehydrate = false;
         self.semantic_window.clear();
         self.pending_suggestion = None;
         self.ctx.set_window(window, &self.config.context);
@@ -246,6 +251,7 @@ impl ZetaEngine {
 
     pub fn reset(&mut self) {
         self.clear_active_composition();
+        self.needs_stream_rehydrate = true;
     }
 
     fn clear_active_composition(&mut self) {
@@ -348,9 +354,10 @@ impl ZetaEngine {
             self.stream_picker_active = false;
         }
 
-        // Rehydrate `stream_word` from `surrounding_before` if an Electron/Wayland client
-        // fired a spurious `reset()` mid-word (prevents `hello` -> `hell 哦` / `replace` -> `replac 额`).
-        if self.stream_word.is_empty() {
+        // Rehydrate `stream_word` from `surrounding_before` ONLY after a spurious client `reset()`
+        // mid-word (prevents `hello` -> `hell 哦` while never gluing a previous line's English word across Enter!).
+        if self.stream_word.is_empty() && self.needs_stream_rehydrate {
+            self.needs_stream_rehydrate = false;
             if let Some(before) = surrounding_before {
                 let trailing = extract_trailing_ascii_word(before);
                 if !trailing.is_empty() && trailing.len() <= 48 {

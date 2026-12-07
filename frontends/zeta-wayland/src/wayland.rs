@@ -435,13 +435,28 @@ impl WaylandImeState {
                 if self.popup.is_visible() {
                     self.popup.hide();
                 }
-                // Update local surrounding cache for passed-through ASCII/Backspace so rapid
-                // StreamReplace commits know the exact bytes even before client echoes `surrounding_text`
+                // Update local surrounding cache for passed-through ASCII/Backspace/Return so rapid
+                // StreamReplace commits & rehydration stay exact even before client echoes `surrounding_text`.
                 if !self.is_password && !modifiers.has_non_shift() {
                     if keyval == keysym::BACKSPACE {
                         if let Some(ref mut sb) = self.surrounding_before {
                             sb.pop();
                         }
+                    } else if keyval == keysym::RETURN || keyval == keysym::KP_ENTER {
+                        if let Some(ref mut sb) = self.surrounding_before {
+                            sb.push('\n');
+                        }
+                    } else if matches!(
+                        keyval,
+                        keysym::LEFT
+                            | keysym::RIGHT
+                            | keysym::UP
+                            | keysym::DOWN
+                            | keysym::HOME
+                            | keysym::END
+                            | keysym::DELETE
+                    ) {
+                        self.surrounding_before = None;
                     } else if (0x20..=0x7e).contains(&keyval) {
                         if let Some(ch) = char::from_u32(keyval) {
                             if let Some(ref mut sb) = self.surrounding_before {
@@ -508,13 +523,14 @@ impl WaylandImeState {
                 self.apply_delete_and_commit(delete_before_chars, &text);
 
                 if !candidates.is_empty() {
+                    let compact_hint = hint.as_deref().map(compact_picker_hint);
                     self.show_popup(
                         &PopupContent::Candidates {
                             badge: "选词".to_string(),
                             preedit: String::new(),
                             candidates,
                             selected_index,
-                            hint,
+                            hint: compact_hint,
                         },
                         qh,
                     );
@@ -571,6 +587,18 @@ impl WaylandImeState {
             _ => {}
         }
     }
+}
+
+fn compact_picker_hint(hint: &str) -> String {
+    // Turn verbose Fcitx5 aux string `[选词 2/27 · 第1/3页] 1-9直选 · -/=翻页 · Tab下一个`
+    // into a sleek compact capsule suffix like `1/3页 · -/=` so 9 four-char candidates never clip.
+    if let (Some(start), Some(end)) = (hint.find('第'), hint.find('页')) {
+        if end > start {
+            let page_part = &hint[start + '第'.len_utf8()..end + '页'.len_utf8()];
+            return format!("{page_part} · -/=");
+        }
+    }
+    hint.to_string()
 }
 
 fn short_badge(badge: &str) -> String {

@@ -253,36 +253,43 @@ fn render_capsule_argb(theme: &ThemeConfig, content: &PopupContent) -> Result<(i
             badge,
             preedit,
             candidates,
+            selected_index,
             hint,
-            ..
         } => {
             let b_lay = make_layout(&mcr, &theme.font_family, theme.badge_font_size, true, badge);
             let (bw, bh) = b_lay.pixel_size();
-            let mut total_w = pad_x * 2.0 + (bw as f64 + badge_pad_x * 2.0);
+            let mut total_w = pad_x * 2.0 + (bw as f64 + badge_pad_x * 2.0) + gap;
             let mut max_h = bh as f64 + badge_pad_y * 2.0;
 
             if !preedit.is_empty() {
                 let p_lay = make_layout(&mcr, &theme.font_family, theme.font_size, true, preedit);
                 let (pw, ph) = p_lay.pixel_size();
-                total_w += gap + pw as f64 + gap;
+                total_w += pw as f64 + gap * 1.2;
                 max_h = max_h.max(ph as f64);
             }
             for (idx, c) in candidates.iter().enumerate() {
-                let label = format!("{} {}", idx + 1, c.text);
-                let c_lay = make_layout(&mcr, &theme.font_family, theme.font_size, false, &label);
-                let (cw, ch) = c_lay.pixel_size();
-                total_w += gap + cw as f64 + 12.0;
-                max_h = max_h.max(ch as f64 + 4.0);
+                let selected = idx == *selected_index;
+                let num_str = format!("{}", idx + 1);
+                let num_lay =
+                    make_layout(&mcr, &theme.font_family, theme.badge_font_size, true, &num_str);
+                let (nw, nh) = num_lay.pixel_size();
+                let txt_lay =
+                    make_layout(&mcr, &theme.font_family, theme.font_size, selected, &c.text);
+                let (tw, th) = txt_lay.pixel_size();
+                let item_w = nw as f64 + 4.0 + tw as f64 + 12.0;
+                total_w += item_w + gap * 0.5;
+                max_h = max_h.max(th as f64 + 4.0).max(nh as f64 + 4.0);
             }
             if let Some(h_txt) = hint {
                 if !h_txt.is_empty() {
-                    let h_lay = make_layout(&mcr, &theme.font_family, theme.badge_font_size, false, h_txt);
+                    let h_lay =
+                        make_layout(&mcr, &theme.font_family, theme.badge_font_size, false, h_txt);
                     let (hw, hh) = h_lay.pixel_size();
-                    total_w += gap + hw as f64;
+                    total_w += gap * 0.4 + hw as f64 + 14.0;
                     max_h = max_h.max(hh as f64);
                 }
             }
-            let w = total_w.clamp(120.0, 1180.0).ceil() as i32 + 2;
+            let w = total_w.clamp(120.0, 1600.0).ceil() as i32 + 8;
             let h = (pad_y * 2.0 + max_h).ceil() as i32 + 2;
             (w, h)
         }

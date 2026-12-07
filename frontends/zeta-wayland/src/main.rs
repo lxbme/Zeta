@@ -158,9 +158,14 @@ fn main() -> Result<()> {
         }
 
         if (fds[0].revents & libc::POLLIN) != 0 {
-            if let Err(e) = read_guard.read() {
-                tracing::error!(error = %e, "Wayland display read error");
-                break;
+            match read_guard.read() {
+                Ok(_) => {}
+                Err(wayland_client::backend::WaylandError::Io(ref io))
+                    if io.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(e) => {
+                    tracing::error!(error = %e, "Wayland display read error");
+                    break;
+                }
             }
         } else {
             drop(read_guard);
