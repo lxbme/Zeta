@@ -803,6 +803,16 @@ fn draw_macos_panel(
     Ok(())
 }
 
+fn apply_render_context(cr: &Context, scale_f: f64) -> Result<()> {
+    let mut fopts = FontOptions::new()?;
+    fopts.set_antialias(Antialias::Gray);
+    fopts.set_hint_style(HintStyle::Slight);
+    fopts.set_hint_metrics(HintMetrics::On);
+    cr.set_font_options(&fopts);
+    cr.scale(scale_f, scale_f);
+    Ok(())
+}
+
 /// Renders the 1:1 macOS Native Pinyin IME floating panel into premultiplied ARGB8888 pixels
 /// at exact fractional Wayland scale (`scale_120 / 120.0`, e.g. `160/120 = 1.333x`).
 pub fn render_capsule_argb(
@@ -813,6 +823,9 @@ pub fn render_capsule_argb(
     let scale_f = (scale_120 as f64 / 120.0).clamp(1.0, 4.0);
     let scratch = ImageSurface::create(Format::ARgb32, 1, 1)?;
     let mcr = Context::new(&scratch)?;
+    // Use the exact same FontOptions and fractional scale matrix for measuring and drawing
+    // so PangoCairo glyph advances match 1:1 at every fractional scale (e.g. 1.25x, 1.333x).
+    apply_render_context(&mcr, scale_f)?;
 
     // Shared typographic reference metrics (single mathematical baseline for CJK, Latin & digits)
     let ref_lay = make_layout(
@@ -869,7 +882,7 @@ pub fn render_capsule_argb(
                     }
                 }
             }
-            let pw = (side_pad * 2.0 + inner_w).clamp(96.0, 1200.0).ceil();
+            let pw = (side_pad * 2.0 + inner_w).clamp(96.0, 2400.0).ceil();
             let ph = (inset * 2.0 + pill_h).ceil();
             (pw, ph)
         }
@@ -881,7 +894,6 @@ pub fn render_capsule_argb(
         } => {
             // 1:1 macOS Native Horizontal Candidate Bar:
             // Starts directly at `inset` (4px) so candidate #1's blue pill nests concentrically!
-            // Ends with macOS signature downward chevron `∨` (clean, no noisy divider).
             let mut inner_w = 0.0;
             for (idx, c) in candidates.iter().enumerate() {
                 let num_str = format!("{}", idx + 1);
@@ -921,9 +933,18 @@ pub fn render_capsule_argb(
                     pango::Weight::Normal,
                     lbl,
                 );
-                inner_w += 5.0 + DIVIDER_W + 5.0 + CHEVRON_W + 2.0 + p_lay.pixel_size().0 as f64 + 2.0 + CHEVRON_W + 2.0;
+                let pager_lead = if candidates.is_empty() { 0.0 } else { 5.0 };
+                inner_w += pager_lead
+                    + DIVIDER_W
+                    + 5.0
+                    + CHEVRON_W
+                    + 2.0
+                    + p_lay.pixel_size().0 as f64
+                    + 2.0
+                    + CHEVRON_W
+                    + 4.0;
             }
-            let pw = (inset * 2.0 + inner_w).clamp(90.0, 1500.0).ceil();
+            let pw = (inset * 2.0 + inner_w).clamp(90.0, 2400.0).ceil();
             let ph = (inset * 2.0 + pill_h).ceil();
             (pw, ph)
         }
@@ -933,20 +954,12 @@ pub fn render_capsule_argb(
     let logical_h = (panel_h + SHADOW_PAD_TOP + SHADOW_PAD_BOTTOM).ceil() as i32;
 
     // Render crisp 1:1 physical-pixel ARGB8888 surface at exact fractional scale
-    let phys_w = ((logical_w as f64) * scale_f).round().max(1.0) as i32;
-    let phys_h = ((logical_h as f64) * scale_f).round().max(1.0) as i32;
+    let phys_w = ((logical_w as f64) * scale_f).ceil().max(1.0) as i32;
+    let phys_h = ((logical_h as f64) * scale_f).ceil().max(1.0) as i32;
     let mut surface = ImageSurface::create(Format::ARgb32, phys_w, phys_h)?;
     {
         let cr = Context::new(&surface)?;
-        let mut fopts = FontOptions::new()?;
-        fopts.set_antialias(Antialias::Gray);
-        fopts.set_hint_style(HintStyle::Slight);
-        fopts.set_hint_metrics(HintMetrics::On);
-        cr.set_font_options(&fopts);
-        cr.scale(
-            phys_w as f64 / logical_w as f64,
-            phys_h as f64 / logical_h as f64,
-        );
+        apply_render_context(&cr, scale_f)?;
 
         cr.set_operator(cairo::Operator::Clear);
         cr.paint()?;
@@ -1106,7 +1119,11 @@ pub fn render_capsule_argb(
                 // Functional multi-page indicator (`‹ 1/3 ›`) ONLY when >1 page exists
                 let (cur_page, total_pages) = parse_page_fraction(page_label.as_deref());
                 if *show_page_keys || total_pages > 1 {
-                    let mut px_cur = x - cell_gap + 5.0;
+                    let mut px_cur = if candidates.is_empty() {
+                        x
+                    } else {
+                        x - cell_gap + 5.0
+                    };
                     set_rgba(&cr, with_alpha(theme.border_rgba(), 0.90));
                     cr.set_line_width(DIVIDER_W);
                     cr.move_to(px_cur + 0.5, row_cy - 6.5);
@@ -1138,6 +1155,12 @@ pub fn render_capsule_argb(
                     px_cur += p_lay.pixel_size().0 as f64 + 2.0;
 
                     draw_page_chevron(&cr, px_cur, row_cy, true, next_col);
+                    debug_assert!(
+                        px_cur + CHEVRON_W <= px + panel_w - inset + 0.5,
+                        "pager overflow: right={} > panel_inner_right={}",
+                        px_cur + CHEVRON_W,
+                        px + panel_w - inset
+                    );
                 }
             }
         }
@@ -1224,6 +1247,64 @@ mod tests {
         assert!(w2 > 140 && h2 > 28);
         assert_eq!(bytes2.len(), (pw2 * ph2 * 4) as usize);
         assert!(bytes2.iter().any(|&b| b != 0));
+    }
+
+    #[test]
+    fn pager_never_overflows_panel_at_fractional_scales() {
+        let theme = ThemeConfig::preset("macos-light");
+        let words = [
+            "分页",
+            "指示器",
+            "右侧",
+            "超出",
+            "气泡",
+            "测试一下",
+            "长词组",
+            "abc",
+            "123",
+        ];
+        let candidates: Vec<Candidate> = words
+            .iter()
+            .enumerate()
+            .map(|(i, w)| Candidate {
+                text: (*w).into(),
+                raw_input: "test".into(),
+                lang: CandidateLang::Chinese,
+                score: 1.0 - (i as f32) * 0.05,
+                source: CandidateSource::Rime,
+                comment: None,
+            })
+            .collect();
+
+        for page_label in ["1/3", "12/25"] {
+            let content = PopupContent::Candidates {
+                preedit: "fenyezhishiqi".into(),
+                candidates: candidates.clone(),
+                selected_index: 0,
+                page_label: Some(page_label.into()),
+                show_page_keys: true,
+            };
+            for scale_120 in [120u32, 150, 160, 180, 240] {
+                let (lw, lh, pw, ph, bytes) =
+                    render_capsule_argb(&theme, &content, scale_120).unwrap();
+                let scale_f = scale_120 as f64 / 120.0;
+                // Sample a vertical band strictly outside the panel's right border (in the shadow margin)
+                // along the text midline: only soft drop-shadow (alpha <= 50) may exist there,
+                // never high-alpha chevron or digit pixels.
+                let outside_x = (((lw as f64) - SHADOW_PAD_X + 2.0) * scale_f).ceil() as i32;
+                let mid_y = ((lh as f64 / 2.0) * scale_f).round() as i32;
+                for y in (mid_y - 6).max(0)..=(mid_y + 6).min(ph - 1) {
+                    for x in outside_x.min(pw - 1)..pw {
+                        let idx = ((y * pw + x) * 4) as usize;
+                        let alpha = bytes[idx + 3];
+                        assert!(
+                            alpha <= 50,
+                            "foreground pixel leaked past panel right edge at scale_120={scale_120} page={page_label} (x={x}/{pw}, y={y}, alpha={alpha})"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
