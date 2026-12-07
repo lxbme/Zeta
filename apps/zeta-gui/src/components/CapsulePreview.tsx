@@ -1,5 +1,5 @@
 import React from "react";
-import { Check, ChevronDown, Sparkles, Zap } from "lucide-react";
+import { Check, ChevronLeft, ChevronRight, Sparkles, Zap } from "lucide-react";
 import type { ThemeConfig } from "../types";
 
 interface Props {
@@ -184,11 +184,14 @@ export const CapsulePreview: React.FC<Props> = ({ theme, variant = "candidates" 
           </span>
         );
       })}
+      <span className="mx-1 h-3 w-px opacity-75" style={{ backgroundColor: theme.border_color }} />
       <span
-        className="inline-flex h-[28px] w-[22px] items-center justify-center shrink-0"
-        style={{ color: theme.muted_color }}
+        className="inline-flex h-[28px] items-center gap-0.5 pr-1 shrink-0 tabular-nums"
+        style={{ color: theme.muted_color, fontSize: theme.badge_font_size }}
       >
-        <ChevronDown className="w-3.5 h-3.5 stroke-[1.6]" />
+        <ChevronLeft className="w-3 h-3 opacity-35" />
+        <span>1/3</span>
+        <ChevronRight className="w-3 h-3 opacity-90" />
       </span>
     </div>
   );

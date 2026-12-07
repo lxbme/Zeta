@@ -542,10 +542,12 @@ impl WaylandImeState {
                 self.last_mode_badge = short_badge(&mode_badge);
 
                 if let Some(ref im) = self.im {
-                    let c = cursor.min(preedit.len()) as i32;
-                    im.set_preedit_string(preedit.clone(), c, c);
-                    im.commit(self.serial);
-                    self.has_active_preedit = !preedit.is_empty();
+                    if !preedit.is_empty() || self.has_active_preedit {
+                        let c = cursor.min(preedit.len()) as i32;
+                        im.set_preedit_string(preedit.clone(), c, c);
+                        im.commit(self.serial);
+                        self.has_active_preedit = !preedit.is_empty();
+                    }
                 }
                 if preedit.is_empty() && candidates.is_empty() {
                     self.hide_popup();

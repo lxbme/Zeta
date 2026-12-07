@@ -34,7 +34,7 @@ const SHADOW_PAD_BOTTOM: f64 = 12.0;
 const ICON_BOX: f64 = 20.0;
 const KEYCAP_H: f64 = 20.0;
 const ARROW_W: f64 = 14.0;
-const EXPAND_SLOT_W: f64 = 22.0;
+const CHEVRON_W: f64 = 10.0;
 const DIVIDER_W: f64 = 1.0;
 
 #[allow(dead_code)]
@@ -686,19 +686,32 @@ fn draw_vector_arrow(cr: &Context, x: f64, center_y: f64, color: Rgba) {
     cr.stroke().ok();
 }
 
-/// Draws the signature macOS native IME downward expand/page chevron (`∨`) on the right end.
-fn draw_macos_down_chevron(cr: &Context, x: f64, center_y: f64, color: Rgba) {
-    let cx = x + EXPAND_SLOT_W / 2.0;
-    let cy = center_y + 0.3;
+/// Draws a subtle macOS-style pagination chevron (`‹` or `›`) centered vertically on `center_y`.
+fn draw_page_chevron(cr: &Context, x: f64, center_y: f64, right: bool, color: Rgba) {
+    let cx = x + CHEVRON_W / 2.0;
+    let dx = if right { 1.8 } else { -1.8 };
     set_rgba(cr, color);
-    cr.set_line_width(1.4);
+    cr.set_line_width(1.3);
     cr.set_line_cap(LineCap::Round);
     cr.set_line_join(LineJoin::Round);
     cr.new_path();
-    cr.move_to(cx - 4.2, cy - 2.1);
-    cr.line_to(cx, cy + 2.3);
-    cr.line_to(cx + 4.2, cy - 2.1);
+    cr.move_to(cx - dx, center_y - 3.1);
+    cr.line_to(cx + dx, center_y);
+    cr.line_to(cx - dx, center_y + 3.1);
     cr.stroke().ok();
+}
+
+/// Parses `"1/3"` into `(current_page, total_pages)` to dim inactive boundary chevrons.
+fn parse_page_fraction(label: Option<&str>) -> (usize, usize) {
+    let Some(s) = label else {
+        return (1, 1);
+    };
+    if let Some((a, b)) = s.split_once('/') {
+        let cur = a.trim().parse::<usize>().unwrap_or(1);
+        let tot = b.trim().parse::<usize>().unwrap_or(1);
+        return (cur, tot.max(1));
+    }
+    (1, 1)
 }
 
 fn measure_keycap(cr: &Context, theme: &ThemeConfig, label: &str) -> f64 {
@@ -895,14 +908,22 @@ pub fn render_capsule_argb(
                 }
                 inner_w += cell_w;
             }
-            // Right-side macOS downward chevron `∨` (and subtle page badge only if multi-page)
-            if *show_page_keys || page_label.is_some() {
-                inner_w += 2.0 + EXPAND_SLOT_W;
-            } else {
-                // Even single-page macOS candidate bar shows the subtle `∨` chevron
-                inner_w += 2.0 + EXPAND_SLOT_W;
+            // Only render the functional multi-page indicator (`‹ 1/3 ›`) when there are >1 pages;
+            // on single-page bars keep clean symmetric concentric inset with zero dead icons.
+            let (_, total_pages) = parse_page_fraction(page_label.as_deref());
+            let show_pager = *show_page_keys || total_pages > 1;
+            if show_pager {
+                let lbl = page_label.as_deref().unwrap_or("1/2");
+                let p_lay = make_layout(
+                    &mcr,
+                    &theme.font_family,
+                    theme.badge_font_size,
+                    pango::Weight::Normal,
+                    lbl,
+                );
+                inner_w += 5.0 + DIVIDER_W + 5.0 + CHEVRON_W + 2.0 + p_lay.pixel_size().0 as f64 + 2.0 + CHEVRON_W + 2.0;
             }
-            let pw = (inset + inner_w + inset + 2.0).clamp(110.0, 1500.0).ceil();
+            let pw = (inset * 2.0 + inner_w).clamp(90.0, 1500.0).ceil();
             let ph = (inset * 2.0 + pill_h).ceil();
             (pw, ph)
         }
@@ -1016,6 +1037,8 @@ pub fn render_capsule_argb(
             PopupContent::Candidates {
                 candidates,
                 selected_index,
+                page_label,
+                show_page_keys,
                 ..
             } => {
                 // Exact concentric starting x = px + inset (matches top/bottom inset = 4px!)
@@ -1080,14 +1103,42 @@ pub fn render_capsule_argb(
                     x += cell_w + cell_gap;
                 }
 
-                // Right-side macOS signature downward chevron `∨`
-                let chevron_x = x - cell_gap + 2.0;
-                draw_macos_down_chevron(
-                    &cr,
-                    chevron_x,
-                    row_cy,
-                    with_alpha(theme.muted_rgba(), 0.90),
-                );
+                // Functional multi-page indicator (`‹ 1/3 ›`) ONLY when >1 page exists
+                let (cur_page, total_pages) = parse_page_fraction(page_label.as_deref());
+                if *show_page_keys || total_pages > 1 {
+                    let mut px_cur = x - cell_gap + 5.0;
+                    set_rgba(&cr, with_alpha(theme.border_rgba(), 0.90));
+                    cr.set_line_width(DIVIDER_W);
+                    cr.move_to(px_cur + 0.5, row_cy - 6.5);
+                    cr.line_to(px_cur + 0.5, row_cy + 6.5);
+                    cr.stroke()?;
+                    px_cur += DIVIDER_W + 5.0;
+
+                    let prev_col = with_alpha(
+                        theme.muted_rgba(),
+                        if cur_page > 1 { 0.95 } else { 0.30 },
+                    );
+                    let next_col = with_alpha(
+                        theme.muted_rgba(),
+                        if cur_page < total_pages { 0.95 } else { 0.30 },
+                    );
+                    draw_page_chevron(&cr, px_cur, row_cy, false, prev_col);
+                    px_cur += CHEVRON_W + 2.0;
+
+                    let lbl = page_label.as_deref().unwrap_or("1/2");
+                    let p_lay = make_layout(
+                        &cr,
+                        &theme.font_family,
+                        theme.badge_font_size,
+                        pango::Weight::Normal,
+                        lbl,
+                    );
+                    set_rgba(&cr, theme.muted_rgba());
+                    draw_text_on_baseline(&cr, &p_lay, px_cur, baseline_y);
+                    px_cur += p_lay.pixel_size().0 as f64 + 2.0;
+
+                    draw_page_chevron(&cr, px_cur, row_cy, true, next_col);
+                }
             }
         }
     }

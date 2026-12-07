@@ -79,6 +79,9 @@ pub struct ZetaEngine {
     last_commit: Option<LastCommit>,
     /// True when the user opened the post-replace candidate picker via `Tab` in `StreamReplace`.
     stream_picker_active: bool,
+    /// Highlighted candidate index inside the open `Tab` picker (browsed without mutating the editor
+    /// on every Tab press so cursor/popup never jitter; committed atomically on Space/Return/1-9/next-key).
+    stream_picker_cursor: usize,
     manual_backspace_count: usize,
     recently_deleted: Option<DeletedCommit>,
     /// Session-lived (30m) correction cache so manual homophone fixes (`予以` -> `语义`)
@@ -140,6 +143,7 @@ impl ZetaEngine {
             last_commit_was_chinese: false,
             last_commit: None,
             stream_picker_active: false,
+            stream_picker_cursor: 0,
             manual_backspace_count: 0,
             recently_deleted: None,
             recent_corrections: HashMap::new(),
@@ -346,12 +350,21 @@ impl ZetaEngine {
         event: &KeyEvent,
         surrounding_before: Option<&str>,
     ) -> EngineAction {
-        // If the post-replace candidate picker is open (triggered via Tab), handle 1..9 / - / = / arrows / Esc
+        // If the post-replace candidate picker is open (triggered via Tab), handle Tab/arrows/- /=/1-9/Space/Return/Esc
         if self.stream_picker_active {
             if let Some(action) = self.handle_stream_picker_key(event) {
                 return action;
             }
+            // Any printable key while a different candidate is highlighted auto-commits that
+            // highlighted candidate together with the new character in ONE atomic replacement!
             self.stream_picker_active = false;
+            if !event.modifiers.has_non_shift() {
+                if let Some(ch) = event.as_ascii_char() {
+                    if let Some(action) = self.commit_stream_picker_and_append_char(ch) {
+                        return action;
+                    }
+                }
+            }
         }
 
         // Rehydrate `stream_word` from `surrounding_before` ONLY after a spurious client `reset()`
@@ -691,13 +704,13 @@ impl ZetaEngine {
         }
     }
 
-    /// In `StreamReplace` mode, pressing `Tab` within `stream_cycle_window_ms` cycles
-    /// alternative homophones in-place (`予以` -> `语义` -> `寓意`) AND opens the visible
-    /// 9-item candidate picker (`1-9` direct select, `-`/`=` pagination) while remembering
-    /// the correction for the rest of the session.
+    /// In `StreamReplace` mode, pressing `Tab` within `stream_cycle_window_ms` opens the
+    /// visible candidate picker and glides the selection highlight smoothly (`UpdatePreedit` only —
+    /// zero editor deletion / zero cursor jump / zero popup jitter while browsing!).
+    /// The highlighted choice commits atomically on `Space`, `Return`, `1-9`, or when typing the next key.
     fn try_cycle_stream_alternative(&mut self, delta: isize) -> Option<EngineAction> {
         let window = Duration::from_millis(self.config.general.stream_cycle_window_ms);
-        let (len, cur_idx) = {
+        let (len, base_idx) = {
             let last = self.last_commit.as_ref()?;
             if !last.from_stream_replace || last.timestamp.elapsed() > window {
                 return None;
@@ -705,10 +718,108 @@ impl ZetaEngine {
             if last.alternatives.len() < 2 {
                 return None;
             }
-            (last.alternatives.len(), last.alt_cursor)
+            let base = if self.stream_picker_active {
+                self.stream_picker_cursor
+            } else {
+                last.alt_cursor
+            };
+            (last.alternatives.len(), base)
         };
-        let next_idx = ((cur_idx as isize + delta).rem_euclid(len as isize)) as usize;
-        self.apply_stream_alternative_index(next_idx, true)
+        let next_idx = ((base_idx as isize + delta).rem_euclid(len as isize)) as usize;
+        self.preview_stream_alternative_index(next_idx)
+    }
+
+    /// Updates only the visual selection highlight in the post-replace candidate bar without
+    /// deleting/re-inserting text in the editor (eliminates cursor & popup jitter on Tab).
+    fn preview_stream_alternative_index(&mut self, target_idx: usize) -> Option<EngineAction> {
+        let last = self.last_commit.as_mut()?;
+        if target_idx >= last.alternatives.len() {
+            return None;
+        }
+        last.timestamp = Instant::now();
+        self.stream_picker_active = true;
+        self.stream_picker_cursor = target_idx;
+
+        let (page_cands, page_rel_idx, page_num, total_pages) =
+            slice_candidate_page(&last.alternatives, target_idx);
+        let total_alts = last.alternatives.len();
+        let rev = self.bump_revision();
+
+        Some(EngineAction::UpdatePreedit {
+            revision: rev,
+            preedit: String::new(),
+            cursor: 0,
+            candidates: page_cands,
+            selected_index: page_rel_idx,
+            mode_badge: self.mode_badge(),
+            llm_trigger: None,
+            hint: Some(format!(
+                "[选词 {}/{} · 第{}/{}页] Space/1-9确认 · -/=翻页 · Tab下一个",
+                target_idx + 1,
+                total_alts,
+                page_num,
+                total_pages
+            )),
+        })
+    }
+
+    /// When the user pressed `Tab` to highlight another candidate and immediately types a new character
+    /// without pressing Space/Return, atomically commit the highlighted candidate + that character.
+    fn commit_stream_picker_and_append_char(&mut self, ch: char) -> Option<EngineAction> {
+        let target_idx = self.stream_picker_cursor;
+        let last = self.last_commit.as_mut()?;
+        if target_idx >= last.alternatives.len() || target_idx == last.alt_cursor {
+            return None;
+        }
+        if !ch.is_ascii_alphabetic() {
+            return None;
+        }
+
+        let prev_committed = last.committed_text.clone();
+        let trailing = last.trailing_punct;
+        let prev_chars = prev_committed.chars().count();
+        let next_cand = last.alternatives[target_idx].clone();
+        let mut committed_word = next_cand.text.clone();
+        if let Some(p) = trailing {
+            committed_word.push(p);
+        }
+        let raw_clone = last.raw_input.clone();
+
+        self.ctx.observe_backspace(prev_chars);
+        self.ctx.observe_committed(&committed_word);
+        self.ctx.observe_committed(&ch.to_string());
+        self.last_commit_was_chinese = committed_word.chars().any(is_cjk);
+
+        last.alt_cursor = target_idx;
+        last.committed_text = committed_word.clone();
+        last.chosen_lang = next_cand.lang;
+        last.timestamp = Instant::now();
+
+        if let Some(tok) = self.semantic_window.back_mut() {
+            if tok.raw_input.eq_ignore_ascii_case(&raw_clone) {
+                tok.committed_text = next_cand.text.clone();
+                tok.lang = next_cand.lang;
+            }
+        }
+        self.record_session_correction(&raw_clone, &next_cand.text, next_cand.lang);
+
+        // Start tracking the newly typed ASCII letter seamlessly in stream_word
+        self.stream_word.clear();
+        self.stream_word.push(ch);
+        self.bump_revision();
+
+        let mut text_with_ch = committed_word;
+        text_with_ch.push(ch);
+        Some(EngineAction::Commit {
+            text: text_with_ch,
+            delete_before_chars: prev_chars,
+            mode_badge: self.mode_badge(),
+            is_undo_flip: false,
+            hint: None,
+            candidates: Vec::new(),
+            selected_index: 0,
+            semantic_trigger: None,
+        })
     }
 
     fn apply_stream_alternative_index(
@@ -791,7 +902,8 @@ impl ZetaEngine {
             return None;
         }
         let total = last.alternatives.len();
-        let cur_idx = last.alt_cursor;
+        let cur_idx = self.stream_picker_cursor.min(total - 1);
+        let committed_idx = last.alt_cursor;
         let cur_page = cur_idx / CANDIDATE_PAGE_SIZE;
         let total_pages = total.div_ceil(CANDIDATE_PAGE_SIZE);
 
@@ -803,7 +915,23 @@ impl ZetaEngine {
         if matches!(event.keyval, keysym::UP | keysym::LEFT) {
             return self.try_cycle_stream_alternative(-1);
         }
-        if matches!(event.keyval, keysym::ESCAPE | keysym::RETURN) {
+        if matches!(event.keyval, keysym::SPACE | keysym::RETURN | keysym::KP_ENTER) {
+            self.stream_picker_active = false;
+            if cur_idx != committed_idx {
+                return self.apply_stream_alternative_index(cur_idx, false);
+            }
+            return Some(EngineAction::UpdatePreedit {
+                revision: self.bump_revision(),
+                preedit: String::new(),
+                cursor: 0,
+                candidates: Vec::new(),
+                selected_index: 0,
+                mode_badge: self.mode_badge(),
+                llm_trigger: None,
+                hint: None,
+            });
+        }
+        if event.keyval == keysym::ESCAPE {
             self.stream_picker_active = false;
             return Some(EngineAction::UpdatePreedit {
                 revision: self.bump_revision(),
@@ -819,16 +947,16 @@ impl ZetaEngine {
         if event.keyval == keysym::PAGE_DOWN || event.as_ascii_char() == Some('=') {
             if cur_page + 1 < total_pages {
                 let target = ((cur_page + 1) * CANDIDATE_PAGE_SIZE).min(total - 1);
-                return self.apply_stream_alternative_index(target, true);
+                return self.preview_stream_alternative_index(target);
             }
-            return self.apply_stream_alternative_index(cur_idx, true);
+            return self.preview_stream_alternative_index(cur_idx);
         }
         if event.keyval == keysym::PAGE_UP || event.as_ascii_char() == Some('-') {
             if cur_page > 0 {
                 let target = (cur_page - 1) * CANDIDATE_PAGE_SIZE;
-                return self.apply_stream_alternative_index(target, true);
+                return self.preview_stream_alternative_index(target);
             }
-            return self.apply_stream_alternative_index(cur_idx, true);
+            return self.preview_stream_alternative_index(cur_idx);
         }
         if let Some(ch) = event.as_ascii_char() {
             if ('1'..='9').contains(&ch) {
@@ -1703,17 +1831,16 @@ impl ZetaEngine {
     /// immediately teaching the 30-min session correction cache (`raw -> replacement`).
     pub fn accept_pending_suggestion(
         &mut self,
-        surrounding_before: Option<&str>,
+        _surrounding_before: Option<&str>,
     ) -> Option<EngineAction> {
         let sugg = self.pending_suggestion.take()?;
         if sugg.revision != self.revision || !self.active_raw().is_empty() {
             return None;
         }
-        if let Some(before) = surrounding_before {
-            if !before.is_empty() && !before.ends_with(&sugg.expected_suffix) {
-                return None;
-            }
-        }
+        // NOTE: Do NOT reject explicit user `Alt+Return` when `surrounding_before` lags behind
+        // (Chromium/Electron `zwp_text_input_v3` often reports stale surrounding_text after
+        // virtual-keyboard replacements). `sugg.revision == self.revision` already guarantees
+        // zero keystrokes have occurred since the suggestion was generated.
 
         let new_lang = if sugg.replacement_text.chars().any(is_cjk) {
             if sugg.replacement_text.bytes().any(|b| b.is_ascii_alphabetic()) {
@@ -2105,8 +2232,20 @@ mod tests {
         let mut out = type_str(&mut engine, r#"print("aaa") nihao "#);
         assert_eq!(out, r#"print("aaa") 你好"#);
 
-        // Press Tab within cycle window -> cycles `你好` -> `拟好` in-place!
+        // Press Tab within cycle window -> opens zero-jitter candidate picker highlighting `拟好`!
         match engine.process_key(&KeyEvent::special(keysym::TAB, KeyModifiers::none()), None) {
+            EngineAction::UpdatePreedit {
+                candidates,
+                selected_index,
+                ..
+            } => {
+                assert_eq!(selected_index, 1);
+                assert_eq!(candidates[1].text, "拟好");
+            }
+            other => panic!("expected zero-jitter Tab preview UpdatePreedit, got {other:?}"),
+        }
+        // Confirm with Space -> single atomic replacement `你好` -> `拟好`!
+        match engine.process_key(&KeyEvent::special(keysym::SPACE, KeyModifiers::none()), None) {
             EngineAction::Commit {
                 text,
                 delete_before_chars,
@@ -2117,7 +2256,7 @@ mod tests {
                 }
                 out.push_str(&text);
             }
-            other => panic!("expected Tab cycle commit, got {other:?}"),
+            other => panic!("expected Space confirm commit, got {other:?}"),
         }
         assert_eq!(out, r#"print("aaa") 拟好"#);
 
@@ -2381,23 +2520,82 @@ mod tests {
         });
 
         let _ = type_str(&mut engine, "nihao ");
-        // Press Tab -> replaces with `拟好`, opens visible candidate bar, and remembers in session!
+        // Press Tab -> opens visible zero-jitter candidate bar highlighting `拟好`
         match engine.process_key(&KeyEvent::special(keysym::TAB, KeyModifiers::none()), None) {
-            EngineAction::Commit {
-                text, candidates, ..
+            EngineAction::UpdatePreedit {
+                candidates,
+                selected_index,
+                ..
             } => {
-                assert_eq!(text, "拟好");
                 assert!(
                     candidates.len() >= 2,
                     "Tab in stream mode should open visible candidate picker"
                 );
+                assert_eq!(selected_index, 1);
+                assert_eq!(candidates[1].text, "拟好");
             }
-            other => panic!("expected Tab picker commit, got {other:?}"),
+            other => panic!("expected zero-jitter Tab picker UpdatePreedit, got {other:?}"),
+        }
+        // Confirm with Space -> commits `拟好` and remembers in 30m session memory!
+        match engine.process_key(&KeyEvent::special(keysym::SPACE, KeyModifiers::none()), None) {
+            EngineAction::Commit { text, .. } => {
+                assert_eq!(text, "拟好");
+            }
+            other => panic!("expected Space confirm commit, got {other:?}"),
         }
 
         // Next time typing `nihao` in the same session, immediately prefers `拟好`!
         let out2 = type_str(&mut engine, "nihao ");
         assert_eq!(out2, "拟好");
+    }
+
+    #[test]
+    fn alt_return_accepts_semantic_suggestion_even_with_stale_wayland_surrounding() {
+        let mut cfg = ZetaConfig::default();
+        cfg.general.input_mode = InputMode::StreamReplace;
+        cfg.llm.semantic_verifier.enabled = true;
+        cfg.llm.semantic_verifier.profile = "openrouter".into();
+        let mut engine = ZetaEngine::new(
+            cfg,
+            Arc::new(MockPinyinEngine::default()),
+            Arc::new(MemoryStore::open_in_memory().unwrap()),
+        );
+        engine.set_window(WindowInfo {
+            app_class: "com.t3tools.T3Code".into(),
+            app_title: "Chat".into(),
+        });
+
+        let _ = type_str(&mut engine, "nihao ");
+        let rev = engine.revision();
+        let tok_id = engine.semantic_window.back().unwrap().id;
+        let sugg = engine
+            .prepare_semantic_suggestion(rev, tok_id, "拟好".into())
+            .expect("should prepare semantic suggestion");
+        assert_eq!(sugg.replacement_text, "拟好");
+
+        // Simulate Chromium/Electron Wayland reporting stale surrounding_before that does NOT
+        // end with "你好" — explicit user Alt+Return MUST still accept!
+        let action = engine.process_key(
+            &KeyEvent::special(
+                keysym::RETURN,
+                KeyModifiers {
+                    alt: true,
+                    ..Default::default()
+                },
+            ),
+            Some("stale_unupdated_chromium_buffer"),
+        );
+        match action {
+            EngineAction::Commit {
+                text,
+                delete_before_chars,
+                ..
+            } => {
+                assert_eq!(text, "拟好");
+                assert_eq!(delete_before_chars, 2);
+            }
+            other => panic!("expected Alt+Return Commit despite stale surrounding, got {other:?}"),
+        }
     }
 
     #[test]
@@ -2574,6 +2772,7 @@ mod tests {
 
         let _ = type_str(&mut engine, "nihao ");
         let _ = engine.process_key(&KeyEvent::special(keysym::TAB, KeyModifiers::none()), None);
+        let _ = engine.process_key(&KeyEvent::special(keysym::SPACE, KeyModifiers::none()), None);
         assert!(engine.recent_glossary(5).iter().any(|g| g == "nihao->拟好"));
 
         let mut new_cfg = cfg;
