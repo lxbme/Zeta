@@ -94,8 +94,7 @@ Confirmed architecture:
      - Memory & Custom Lexicon Manager (`ListMemory`/`ForgetMemory`/`ClearMemory` + live `user_words.txt` editor)
      - Health Diagnostics (`Doctor` live checklist & hot reload)
 3. **Verification Baseline**:
-   - `cargo test --workspace`: **42/42 passed**; `apps/zeta-gui` (`tsc && vite build`): clean 0-error production bundle; live daemon RPC round-trip (`get_models`, `get_theme`/`update_theme`, `get_user_words`/`save_user_words`, `select_local_backend`, `doctor` 7/7 HEALTHY) verified.
-   - Note: Native Linux Tauri shell compilation (`cd apps/zeta-gui && pnpm tauri build`) requires system `webkit2gtk-4.1` (Arch: `sudo pacman -S webkit2gtk-4.1`).
+   - `cargo test --workspace`: **42/42 passed**; `pnpm tauri build --no-bundle` (`webkit2gtk-4.1 2.54.4`): native 16MB Tauri v2 release binary (`~/.local/bin/zeta-gui`) built cleanly and live-verified on Hyprland against running `zeta-daemon` (real-time telemetry, mode/semantic toggles, daemon status, and all 7 Phase 3.2 RPCs verified; `doctor` 7/7 HEALTHY).
 
 ### Phase 3.3: Packaging & Cross-Platform Native Shells (Next)
 - Single-package Linux distribution (Arch `PKGBUILD` / AUR + systemd user units).

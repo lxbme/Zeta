@@ -2,6 +2,7 @@
 /apps/zeta-gui/node_modules/
 /apps/zeta-gui/dist/
 /apps/zeta-gui/src-tauri/target/
+/apps/zeta-gui/src-tauri/gen/
 /frontends/fcitx5-zeta/build/
 *.db
 *.db-shm
