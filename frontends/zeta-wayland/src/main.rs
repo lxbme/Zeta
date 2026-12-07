@@ -51,7 +51,12 @@ fn main() -> Result<()> {
     let qh = event_queue.handle();
 
     let session_id = format!("wayland-{}", std::process::id());
-    let mut state = WaylandImeState::new(session_id.clone(), socket_path.clone(), args.theme);
+    let mut state = WaylandImeState::new(
+        conn.clone(),
+        session_id.clone(),
+        socket_path.clone(),
+        args.theme,
+    );
 
     let display = conn.display();
     display.get_registry(&qh, ());

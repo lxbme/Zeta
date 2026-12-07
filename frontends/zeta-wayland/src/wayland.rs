@@ -51,6 +51,7 @@ struct RepeatState {
 }
 
 pub struct WaylandImeState {
+    pub conn: Connection,
     pub session_id: String,
     pub client: DaemonClient,
     pub popup: PopupRenderer,
@@ -73,7 +74,7 @@ pub struct WaylandImeState {
     active: bool,
     serial: u32,
     surrounding_before: Option<String>,
-    surrounding_supported: bool,
+    has_active_preedit: bool,
     is_password: bool,
     last_mode_badge: String,
     last_revision: u64,
@@ -81,6 +82,7 @@ pub struct WaylandImeState {
     // XKB & key forwarding state
     xkb_ctx: xkb::Context,
     xkb_state: Option<xkb::State>,
+    vk_mods: (u32, u32, u32, u32),
     grabbed_keys: HashSet<u32>,
     repeat_rate: i32,
     repeat_delay_ms: i32,
@@ -89,8 +91,14 @@ pub struct WaylandImeState {
 }
 
 impl WaylandImeState {
-    pub fn new(session_id: String, socket_path: PathBuf, theme_path: Option<PathBuf>) -> Self {
+    pub fn new(
+        conn: Connection,
+        session_id: String,
+        socket_path: PathBuf,
+        theme_path: Option<PathBuf>,
+    ) -> Self {
         Self {
+            conn,
             session_id,
             client: DaemonClient::new(socket_path),
             popup: PopupRenderer::new(theme_path),
@@ -107,12 +115,13 @@ impl WaylandImeState {
             active: false,
             serial: 0,
             surrounding_before: None,
-            surrounding_supported: false,
+            has_active_preedit: false,
             is_password: false,
             last_mode_badge: "流".to_string(),
             last_revision: 0,
             xkb_ctx: xkb::Context::new(xkb::CONTEXT_NO_FLAGS),
             xkb_state: None,
+            vk_mods: (0, 0, 0, 0),
             grabbed_keys: HashSet::new(),
             repeat_rate: 25,
             repeat_delay_ms: 400,
@@ -201,6 +210,7 @@ impl WaylandImeState {
                     let len = preedit.len() as i32;
                     im.set_preedit_string(preedit.clone(), len, len);
                     im.commit(self.serial);
+                    self.has_active_preedit = !preedit.is_empty();
                 }
                 if candidates.is_empty() && preedit.is_empty() {
                     self.popup.hide();
@@ -310,51 +320,67 @@ impl WaylandImeState {
         };
 
         if delete_before_chars > 0 {
-            let can_use_surrounding = self.surrounding_supported
-                && self
-                    .surrounding_before
-                    .as_ref()
-                    .is_some_and(|sb| sb.chars().count() >= delete_before_chars);
+            tracing::debug!(
+                serial = self.serial,
+                delete_before_chars,
+                text_bytes = text.len(),
+                vk_mods_depressed = self.vk_mods.0,
+                method = "virtual_keyboard_backspace",
+                "apply_delete_and_commit"
+            );
 
-            if can_use_surrounding {
-                let sb = self.surrounding_before.as_ref().unwrap();
-                let before_bytes: usize = sb
-                    .chars()
-                    .rev()
-                    .take(delete_before_chars)
-                    .map(char::len_utf8)
-                    .sum();
-                im.delete_surrounding_text(before_bytes as u32, 0);
-                // Keep local surrounding cache updated immediately for rapid Tab/Alt+BS follow-ups
-                let new_len = sb.len().saturating_sub(before_bytes);
-                if let Some(ref mut cur_sb) = self.surrounding_before {
-                    cur_sb.truncate(new_len);
-                    cur_sb.push_str(text);
+            // Use universal virtual-keyboard Backspace * N rather than `delete_surrounding_text`:
+            // Chromium/Electron's `zwp_text_input_v3` silently rejects `delete_surrounding_text`
+            // whenever its asynchronous SurroundingTextTracker lags wl_keyboard input or CJK byte offsets,
+            // and terminals like Kitty do not implement surrounding_text at all.
+            // Temporarily clear depressed/latched modifiers (e.g. Alt during Alt+Backspace / Alt+Return)
+            // so clients receive plain Backspace rather than Alt+Backspace (word-delete).
+            let (depressed, latched, locked, group) = self.vk_mods;
+            let cleared_mods = depressed != 0 || latched != 0;
+            if cleared_mods {
+                if let Some(ref vk) = self.vk {
+                    vk.modifiers(0, 0, locked, group);
                 }
-            } else {
-                // Fallback for Wayland clients that do not advertise surrounding_text (e.g. Kitty)
-                let ts = self.started_at.elapsed().as_millis() as u32;
+            }
+
+            let ts = self.started_at.elapsed().as_millis() as u32;
+            for i in 0..delete_before_chars {
+                let t = ts.wrapping_add((i as u32) * 2);
+                self.forward_key(t, EVDEV_KEY_BACKSPACE, true);
+                self.forward_key(t.wrapping_add(1), EVDEV_KEY_BACKSPACE, false);
+            }
+
+            if cleared_mods {
+                if let Some(ref vk) = self.vk {
+                    vk.modifiers(depressed, latched, locked, group);
+                }
+            }
+
+            let _ = self.conn.flush();
+            if !text.is_empty() {
+                let pace_ms = (10 + (delete_before_chars as u64)).min(25);
+                std::thread::sleep(Duration::from_millis(pace_ms));
+            }
+            if let Some(ref mut cur_sb) = self.surrounding_before {
                 for _ in 0..delete_before_chars {
-                    self.forward_key(ts, EVDEV_KEY_BACKSPACE, true);
-                    self.forward_key(ts, EVDEV_KEY_BACKSPACE, false);
+                    cur_sb.pop();
                 }
-                if let Some(ref mut cur_sb) = self.surrounding_before {
-                    for _ in 0..delete_before_chars {
-                        cur_sb.pop();
-                    }
-                    cur_sb.push_str(text);
-                }
+                cur_sb.push_str(text);
             }
         } else if let Some(ref mut cur_sb) = self.surrounding_before {
             cur_sb.push_str(text);
         }
 
-        // Always clear any prior preedit when committing
-        im.set_preedit_string(String::new(), 0, 0);
+        // Only clear preedit if we actually had one active (avoids spurious composition churn in Chromium)
+        if self.has_active_preedit {
+            im.set_preedit_string(String::new(), 0, 0);
+            self.has_active_preedit = false;
+        }
         if !text.is_empty() {
             im.commit_string(text.to_string());
         }
         im.commit(self.serial);
+        let _ = self.conn.flush();
     }
 
     fn process_key_press(
@@ -475,6 +501,7 @@ impl WaylandImeState {
                     let c = cursor.min(preedit.len()) as i32;
                     im.set_preedit_string(preedit.clone(), c, c);
                     im.commit(self.serial);
+                    self.has_active_preedit = !preedit.is_empty();
                 }
                 if preedit.is_empty() && candidates.is_empty() {
                     self.popup.hide();
@@ -716,7 +743,6 @@ impl Dispatch<ZwpInputMethodV2, ()> for WaylandImeState {
                 let was_active = state.active;
                 state.active = state.pending.active;
                 state.is_password = state.pending.is_password;
-                state.surrounding_supported = state.pending.has_surrounding;
                 state.surrounding_before = if state.pending.has_surrounding {
                     Some(extract_utf8_prefix(
                         &state.pending.surrounding_text,
@@ -725,8 +751,18 @@ impl Dispatch<ZwpInputMethodV2, ()> for WaylandImeState {
                 } else {
                     None
                 };
+                tracing::debug!(
+                    serial = state.serial,
+                    active = state.active,
+                    has_surrounding = state.pending.has_surrounding,
+                    surr_bytes = state.pending.surrounding_text.len(),
+                    surr_cursor = state.pending.surrounding_cursor,
+                    sb_chars = state.surrounding_before.as_ref().map(|s| s.chars().count()).unwrap_or(0),
+                    "im_v2::Done"
+                );
 
                 if state.active && !was_active {
+                    state.has_active_preedit = false;
                     let _ = state.client.request(&DaemonRequest::FocusIn {
                         session_id: state.session_id.clone(),
                         app_class: String::new(),
@@ -734,6 +770,7 @@ impl Dispatch<ZwpInputMethodV2, ()> for WaylandImeState {
                         is_password: state.is_password,
                     });
                 } else if !state.active && was_active {
+                    state.has_active_preedit = false;
                     state.active_repeat = None;
                     state.grabbed_keys.clear();
                     state.popup.hide();
@@ -795,6 +832,7 @@ impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for WaylandImeState {
                 group,
                 ..
             } => {
+                state.vk_mods = (mods_depressed, mods_latched, mods_locked, group);
                 if let Some(ref mut xkb_st) = state.xkb_state {
                     xkb_st.update_mask(mods_depressed, mods_latched, mods_locked, 0, 0, group);
                 }
