@@ -7,8 +7,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Result;
 use cairo::{
-    Antialias, Context, FontOptions, Format, HintMetrics, HintStyle, ImageSurface, LinearGradient,
-    LineCap, LineJoin,
+    Antialias, Context, FontOptions, Format, HintMetrics, HintStyle, ImageSurface, LineCap,
+    LineJoin,
 };
 use pango::FontDescription;
 use wayland_client::QueueHandle;
@@ -27,14 +27,14 @@ use zeta_core::{Candidate, Rgba, ThemeConfig};
 /// Default scale numerator (over 120) before compositor reports `wp_fractional_scale_v1`.
 const DEFAULT_SCALE_120: u32 = 160; // 1.333x fallback, immediately replaced by PreferredScale
 
-// macOS Sonoma / Sequoia IME unified optical geometry constants (logical px)
-const SHADOW_PAD_X: f64 = 8.0;
-const SHADOW_PAD_TOP: f64 = 5.0;
-const SHADOW_PAD_BOTTOM: f64 = 11.0;
+// 1:1 macOS Native Pinyin IME concentric geometry constants (logical px)
+const SHADOW_PAD_X: f64 = 10.0;
+const SHADOW_PAD_TOP: f64 = 6.0;
+const SHADOW_PAD_BOTTOM: f64 = 12.0;
 const ICON_BOX: f64 = 20.0;
 const KEYCAP_H: f64 = 20.0;
 const ARROW_W: f64 = 14.0;
-const CHEVRON_W: f64 = 12.0;
+const EXPAND_SLOT_W: f64 = 22.0;
 const DIVIDER_W: f64 = 1.0;
 
 #[allow(dead_code)]
@@ -316,7 +316,7 @@ fn format_keycap_label(raw: &str) -> String {
 }
 
 /// Manages the native Wayland `zwp_input_popup_surface_v2` and renders Zeta's
-/// macOS Sonoma/Sequoia-inspired translucent IME panel with 1:1 fractional-scale Cairo + Pango.
+/// 1:1 macOS Native Pinyin IME floating panel with exact fractional-scale Cairo + Pango.
 pub struct PopupRenderer {
     theme_path: Option<PathBuf>,
     last_theme_mtime: Option<SystemTime>,
@@ -326,6 +326,7 @@ pub struct PopupRenderer {
     viewport: Option<WpViewport>,
     fractional_scale: Option<WpFractionalScaleV1>,
     buffer: Option<WlBuffer>,
+    last_logical_size: (i32, i32),
     pub scale_120: u32,
     pub last_content: Option<PopupContent>,
     pub hide_deadline: Option<Instant>,
@@ -348,6 +349,7 @@ impl PopupRenderer {
             viewport: None,
             fractional_scale: None,
             buffer: None,
+            last_logical_size: (0, 0),
             scale_120: DEFAULT_SCALE_120,
             last_content: None,
             hide_deadline: None,
@@ -384,6 +386,14 @@ impl PopupRenderer {
     pub fn hide(&mut self) {
         self.hide_deadline = None;
         self.last_content = None;
+        // Explicitly unmap and damage the surface BEFORE destroying objects so Hyprland
+        // always clears the compositor damage region cleanly (zero ghosting / 残影).
+        if let Some(ref surf) = self.surface {
+            surf.attach(None, 0, 0);
+            surf.damage(0, 0, i32::MAX, i32::MAX);
+            surf.damage_buffer(0, 0, i32::MAX, i32::MAX);
+            surf.commit();
+        }
         if let Some(fs) = self.fractional_scale.take() {
             fs.destroy();
         }
@@ -399,6 +409,7 @@ impl PopupRenderer {
         if let Some(b) = self.buffer.take() {
             b.destroy();
         }
+        self.last_logical_size = (0, 0);
         self.visible = false;
     }
 
@@ -442,6 +453,30 @@ impl PopupRenderer {
             }
         }
 
+        let use_viewport = viewporter.is_some();
+        let effective_scale_120 = if use_viewport {
+            self.scale_120.max(120)
+        } else {
+            ((self.scale_120 + 60) / 120).max(1) * 120
+        };
+
+        let Ok((width_logical, height_logical, width_px, height_px, rgba_bytes)) =
+            render_capsule_argb(&self.theme, content, effective_scale_120)
+        else {
+            return;
+        };
+
+        // If the popup shrinks in either dimension, cleanly unmap & recreate the surface so
+        // Hyprland's CInputPopup never leaves stale right/bottom shadow ghost pixels (残影).
+        if self.visible
+            && (width_logical < self.last_logical_size.0
+                || height_logical < self.last_logical_size.1)
+        {
+            let saved_deadline = self.hide_deadline;
+            self.hide();
+            self.hide_deadline = saved_deadline;
+        }
+
         if self.surface.is_none() || self.popup.is_none() {
             let surf = compositor.create_surface(qh, ());
             let pop = im.get_input_popup_surface(&surf, qh, ());
@@ -454,19 +489,6 @@ impl PopupRenderer {
             self.surface = Some(surf);
             self.popup = Some(pop);
         }
-
-        let use_viewport = self.viewport.is_some();
-        let effective_scale_120 = if use_viewport {
-            self.scale_120.max(120)
-        } else {
-            ((self.scale_120 + 60) / 120).max(1) * 120
-        };
-
-        let Ok((width_logical, height_logical, width_px, height_px, rgba_bytes)) =
-            render_capsule_argb(&self.theme, content, effective_scale_120)
-        else {
-            return;
-        };
 
         let stride = width_px * 4;
 
@@ -487,12 +509,15 @@ impl PopupRenderer {
                 surf.set_buffer_scale(int_scale);
             }
             surf.attach(Some(&new_buf), 0, 0);
-            surf.damage_buffer(0, 0, width_px, height_px);
+            // Full surface + buffer damage guarantees zero stale edge pixels when resizing
+            surf.damage(0, 0, i32::MAX, i32::MAX);
+            surf.damage_buffer(0, 0, i32::MAX, i32::MAX);
             surf.commit();
         }
         if let Some(old) = self.buffer.replace(new_buf) {
             old.destroy();
         }
+        self.last_logical_size = (width_logical, height_logical);
         self.last_content = Some(content.clone());
         self.visible = true;
     }
@@ -567,11 +592,8 @@ fn draw_text_on_baseline(cr: &Context, lay: &pango::Layout, x: f64, baseline_y: 
 fn draw_icon_badge(cr: &Context, x: f64, center_y: f64, icon: BadgeIcon, color: Rgba, light: bool) {
     let top = center_y - ICON_BOX / 2.0;
     draw_rounded_rect(cr, x, top, ICON_BOX, ICON_BOX, 5.5);
-    set_rgba(cr, with_alpha(color, if light { 0.14 } else { 0.18 }));
-    cr.fill_preserve().ok();
-    set_rgba(cr, with_alpha(color, if light { 0.28 } else { 0.34 }));
-    cr.set_line_width(0.75);
-    cr.stroke().ok();
+    set_rgba(cr, with_alpha(color, if light { 0.13 } else { 0.18 }));
+    cr.fill().ok();
 
     let cx = x + ICON_BOX / 2.0;
     let cy = center_y;
@@ -581,14 +603,13 @@ fn draw_icon_badge(cr: &Context, x: f64, center_y: f64, icon: BadgeIcon, color: 
 
     match icon {
         BadgeIcon::Candidates => {
-            // Crisp geometric 'Z' macOS-style IME monogram
-            let half = 4.2;
+            let half = 4.0;
             cr.new_path();
             cr.move_to(cx - half, cy - half + 0.3);
             cr.line_to(cx + half, cy - half + 0.3);
             cr.line_to(cx - half, cy + half - 0.3);
             cr.line_to(cx + half, cy + half - 0.3);
-            cr.set_line_width(1.65);
+            cr.set_line_width(1.6);
             cr.stroke().ok();
         }
         BadgeIcon::Stream => {
@@ -630,7 +651,6 @@ fn draw_icon_badge(cr: &Context, x: f64, center_y: f64, icon: BadgeIcon, color: 
             cr.fill().ok();
         }
         BadgeIcon::Check => {
-            // SF `checkmark`
             cr.new_path();
             cr.move_to(cx - 4.0, cy + 0.3);
             cr.line_to(cx - 1.2, cy + 3.2);
@@ -639,7 +659,6 @@ fn draw_icon_badge(cr: &Context, x: f64, center_y: f64, icon: BadgeIcon, color: 
             cr.stroke().ok();
         }
         BadgeIcon::Privacy => {
-            // SF `lock.fill`
             draw_rounded_rect(cr, cx - 3.8, cy - 0.7, 7.6, 5.4, 1.5);
             cr.fill().ok();
             cr.new_path();
@@ -667,18 +686,18 @@ fn draw_vector_arrow(cr: &Context, x: f64, center_y: f64, color: Rgba) {
     cr.stroke().ok();
 }
 
-/// Draws a native macOS-style pagination chevron (`‹` or `›`) centered on `(x + CHEVRON_W/2, center_y)`.
-fn draw_chevron(cr: &Context, x: f64, center_y: f64, right: bool, color: Rgba) {
-    let cx = x + CHEVRON_W / 2.0;
-    let dx = if right { 2.0 } else { -2.0 };
+/// Draws the signature macOS native IME downward expand/page chevron (`∨`) on the right end.
+fn draw_macos_down_chevron(cr: &Context, x: f64, center_y: f64, color: Rgba) {
+    let cx = x + EXPAND_SLOT_W / 2.0;
+    let cy = center_y + 0.3;
     set_rgba(cr, color);
-    cr.set_line_width(1.35);
+    cr.set_line_width(1.4);
     cr.set_line_cap(LineCap::Round);
     cr.set_line_join(LineJoin::Round);
     cr.new_path();
-    cr.move_to(cx - dx, center_y - 3.4);
-    cr.line_to(cx + dx, center_y);
-    cr.line_to(cx - dx, center_y + 3.4);
+    cr.move_to(cx - 4.2, cy - 2.1);
+    cr.line_to(cx, cy + 2.3);
+    cr.line_to(cx + 4.2, cy - 2.1);
     cr.stroke().ok();
 }
 
@@ -706,13 +725,13 @@ fn draw_keycap(cr: &Context, theme: &ThemeConfig, x: f64, center_y: f64, label: 
     cr.set_line_width(0.8);
     cr.stroke().ok();
 
-    set_rgba(cr, with_alpha(theme.text_rgba(), 0.88));
-    cr.move_to(x + (kw - tw as f64) / 2.0, center_y - th as f64 / 2.0 - 0.5);
+    set_rgba(cr, with_alpha(theme.text_rgba(), 0.85));
+    cr.move_to(x + (kw - tw as f64) / 2.0, center_y - th as f64 / 2.0 - 0.4);
     pangocairo::functions::show_layout(cr, &lay);
     kw
 }
 
-/// Draws the signature macOS translucent panel with soft multi-layer floating shadow & top glass rim.
+/// Draws the 1:1 macOS Native IME panel: clean luminous surface, soft floating shadow, hairline border.
 fn draw_macos_panel(
     cr: &Context,
     px: f64,
@@ -722,15 +741,15 @@ fn draw_macos_panel(
     theme: &ThemeConfig,
     accent: AccentKind,
 ) -> Result<()> {
-    let radius = theme.border_radius.clamp(6.0, 14.0);
+    let radius = theme.border_radius.clamp(8.0, 14.0);
     let bg = theme.bg_rgba();
     let light = is_light_bg(bg);
 
-    // 1. Soft 3-layer macOS NSPanel floating shadow
+    // 1. Soft macOS NSPanel ambient + drop shadow
     for (spread, dy, alpha) in [
-        (3.5, 4.5, if light { 0.05 } else { 0.14 }),
-        (1.8, 2.5, if light { 0.08 } else { 0.22 }),
-        (0.5, 1.0, if light { 0.10 } else { 0.28 }),
+        (5.5, 4.5, if light { 0.035 } else { 0.12 }),
+        (3.0, 2.5, if light { 0.055 } else { 0.18 }),
+        (1.0, 1.0, if light { 0.075 } else { 0.24 }),
     ] {
         draw_rounded_rect(
             cr,
@@ -738,61 +757,41 @@ fn draw_macos_panel(
             py - spread * 0.4 + dy,
             pw + spread * 2.0,
             ph + spread * 1.4,
-            radius + spread * 0.6,
+            radius + spread * 0.65,
         );
         cr.set_source_rgba(0.0, 0.0, 0.0, alpha);
         cr.fill()?;
     }
 
-    // 2. Main translucent macOS vibrancy surface
+    // 2. Main clean macOS panel fill
     draw_rounded_rect(cr, px, py, pw, ph, radius);
     set_rgba(cr, bg);
-    cr.fill_preserve()?;
-
-    // Subtle vertical glass sheen (gives authentic macOS NSVisualEffectView depth)
-    let sheen = LinearGradient::new(px, py, px, py + ph * 0.55);
-    if light {
-        sheen.add_color_stop_rgba(0.0, 1.0, 1.0, 1.0, 0.35);
-        sheen.add_color_stop_rgba(1.0, 1.0, 1.0, 1.0, 0.0);
-    } else {
-        sheen.add_color_stop_rgba(0.0, 1.0, 1.0, 1.0, 0.045);
-        sheen.add_color_stop_rgba(1.0, 1.0, 1.0, 1.0, 0.0);
-    }
-    cr.set_source(&sheen)?;
     cr.fill()?;
 
-    // 3. Crisp outer hairline border (semantic / privacy softly tinted; normal clean hairline)
-    let bw = theme.border_width.clamp(0.75, 1.5);
+    // 3. Delicate outer hairline border (subtle light-gray in macOS light; soft rim in dark)
+    let bw = theme.border_width.clamp(0.75, 1.25);
     let border_col = match accent {
-        AccentKind::Semantic => with_alpha(theme.semantic_rgba(), 0.55),
-        AccentKind::Privacy => with_alpha(theme.privacy_rgba(), 0.55),
+        AccentKind::Semantic => with_alpha(theme.semantic_rgba(), 0.50),
+        AccentKind::Privacy => with_alpha(theme.privacy_rgba(), 0.50),
         AccentKind::Normal => theme.border_rgba(),
     };
-    draw_rounded_rect(cr, px + 0.5, py + 0.5, pw - 1.0, ph - 1.0, (radius - 0.5).max(4.0));
+    draw_rounded_rect(
+        cr,
+        px + 0.5,
+        py + 0.5,
+        pw - 1.0,
+        ph - 1.0,
+        (radius - 0.5).max(6.0),
+    );
     set_rgba(cr, border_col);
     cr.set_line_width(bw);
     cr.stroke()?;
 
-    // 4. Inner 0.75px macOS glass specular rim (dark mode signature detail)
-    if !light {
-        draw_rounded_rect(
-            cr,
-            px + 1.35,
-            py + 1.35,
-            pw - 2.7,
-            ph - 2.7,
-            (radius - 1.2).max(3.5),
-        );
-        cr.set_source_rgba(1.0, 1.0, 1.0, 0.05);
-        cr.set_line_width(0.75);
-        cr.stroke()?;
-    }
-
     Ok(())
 }
 
-/// Renders the macOS-styled floating IME panel into premultiplied ARGB8888 pixels at the exact
-/// fractional Wayland scale (`scale_120 / 120.0`, e.g. `160/120 = 1.333x`, `150/120 = 1.25x`).
+/// Renders the 1:1 macOS Native Pinyin IME floating panel into premultiplied ARGB8888 pixels
+/// at exact fractional Wayland scale (`scale_120 / 120.0`, e.g. `160/120 = 1.333x`).
 pub fn render_capsule_argb(
     theme: &ThemeConfig,
     content: &PopupContent,
@@ -802,42 +801,48 @@ pub fn render_capsule_argb(
     let scratch = ImageSurface::create(Format::ARgb32, 1, 1)?;
     let mcr = Context::new(&scratch)?;
 
-    // Shared typographic reference metrics (single source of truth for EVERY baseline!)
+    // Shared typographic reference metrics (single mathematical baseline for CJK, Latin & digits)
     let ref_lay = make_layout(
         &mcr,
         &theme.font_family,
         theme.font_size,
         pango::Weight::Normal,
-        "测试Ag",
+        "欢迎Ag",
     );
     let ref_h = ref_lay.pixel_size().1 as f64;
     let ref_baseline = ref_lay.baseline() as f64 / pango::SCALE as f64;
 
-    let row_h = (ref_h + 7.0).max(26.0).round();
-    let pad_x = theme.padding_x.clamp(6.0, 16.0);
-    let pad_y = theme.padding_y.clamp(4.0, 12.0);
-    let seg_gap = theme.item_gap.clamp(5.0, 14.0);
-    let cell_pad_x = 8.0;
-    let cell_num_gap = 4.5;
-    let cell_gap = 2.0;
+    // Exact 1:1 macOS concentric ratios:
+    // outer radius R_outer = theme.border_radius (11px), uniform inset = 4px -> inner pill R_inner = 7px!
+    let inset = theme.padding_y.clamp(3.5, 6.0);
+    let outer_radius = theme.border_radius.clamp(8.0, 14.0);
+    let inner_radius = (outer_radius - inset).max(5.0);
 
-    // Pre-measure exact symmetric panel dimensions (ZERO lopsided padding!)
-    let (panel_w, panel_h, has_preedit_row, preedit_row_h) = match content {
+    // Exact macOS pill height (~28px inside ~36px outer bar -> 28/36 = 0.78 ratio!)
+    let pill_h = (ref_h + 6.0).max(28.0).round();
+    let seg_gap = theme.item_gap.clamp(5.0, 12.0);
+    let cell_pad_x = 9.0;
+    let cell_num_gap = 4.0;
+    let cell_gap = 3.0;
+
+    let (panel_w, panel_h) = match content {
         PopupContent::Hidden => {
             return Ok((1, 1, 1, 1, vec![0; 4]));
         }
         PopupContent::Segments { segments, .. } => {
+            let side_pad = inset + 5.0; // balanced padding for icon + hint bar
             let mut inner_w = ICON_BOX;
             for seg in segments {
                 inner_w += seg_gap;
                 match seg {
                     CapsuleSegment::Text { text, bold, .. } => {
                         let w_wt = if *bold {
-                            pango::Weight::Semibold
+                            pango::Weight::Medium
                         } else {
                             pango::Weight::Normal
                         };
-                        let lay = make_layout(&mcr, &theme.font_family, theme.font_size, w_wt, text);
+                        let lay =
+                            make_layout(&mcr, &theme.font_family, theme.font_size, w_wt, text);
                         inner_w += lay.pixel_size().0 as f64;
                     }
                     CapsuleSegment::Arrow { .. } => {
@@ -851,38 +856,34 @@ pub fn render_capsule_argb(
                     }
                 }
             }
-            let pw = (pad_x * 2.0 + inner_w).clamp(96.0, 1200.0).ceil();
-            let ph = (pad_y * 2.0 + row_h).ceil();
-            (pw, ph, false, 0.0)
+            let pw = (side_pad * 2.0 + inner_w).clamp(96.0, 1200.0).ceil();
+            let ph = (inset * 2.0 + pill_h).ceil();
+            (pw, ph)
         }
         PopupContent::Candidates {
-            preedit,
             candidates,
             page_label,
             show_page_keys,
             ..
         } => {
-            // Measure candidate row width symmetrically
-            let mut cand_inner_w = 0.0;
-            if preedit.is_empty() {
-                // Single-row mode (Stream Tab picker): leading Zeta icon in candidate row
-                cand_inner_w += ICON_BOX + seg_gap;
-            }
+            // 1:1 macOS Native Horizontal Candidate Bar:
+            // Starts directly at `inset` (4px) so candidate #1's blue pill nests concentrically!
+            // Ends with macOS signature downward chevron `∨` (clean, no noisy divider).
+            let mut inner_w = 0.0;
             for (idx, c) in candidates.iter().enumerate() {
                 let num_str = format!("{}", idx + 1);
                 let num_lay = make_layout(
                     &mcr,
                     &theme.font_family,
                     theme.badge_font_size,
-                    pango::Weight::Medium,
+                    pango::Weight::Normal,
                     &num_str,
                 );
-                // Measure with Semibold so selection never causes horizontal jitter!
                 let txt_lay = make_layout(
                     &mcr,
                     &theme.font_family,
                     theme.font_size,
-                    pango::Weight::Medium,
+                    pango::Weight::Normal,
                     &c.text,
                 );
                 let cell_w = cell_pad_x * 2.0
@@ -890,52 +891,20 @@ pub fn render_capsule_argb(
                     + cell_num_gap
                     + txt_lay.pixel_size().0 as f64;
                 if idx > 0 {
-                    cand_inner_w += cell_gap;
+                    inner_w += cell_gap;
                 }
-                cand_inner_w += cell_w;
+                inner_w += cell_w;
             }
-            if page_label.is_some() || *show_page_keys {
-                cand_inner_w += seg_gap + DIVIDER_W + seg_gap;
-                if *show_page_keys {
-                    cand_inner_w += CHEVRON_W;
-                }
-                if let Some(pl) = page_label {
-                    let p_lay = make_layout(
-                        &mcr,
-                        &theme.font_family,
-                        theme.badge_font_size,
-                        pango::Weight::Medium,
-                        pl,
-                    );
-                    cand_inner_w += 3.0 + p_lay.pixel_size().0 as f64 + 3.0;
-                }
-                if *show_page_keys {
-                    cand_inner_w += CHEVRON_W;
-                }
-            }
-
-            if !preedit.is_empty() {
-                // Authentic macOS 2-row panel: Top pinyin preedit row + hairline + Bottom candidate row
-                let p_lay = make_layout(
-                    &mcr,
-                    &theme.font_family,
-                    theme.font_size,
-                    pango::Weight::Medium,
-                    preedit,
-                );
-                let preedit_inner_w = ICON_BOX + seg_gap + p_lay.pixel_size().0 as f64 + 8.0;
-                let pw = (pad_x * 2.0 + cand_inner_w.max(preedit_inner_w))
-                    .clamp(150.0, 1500.0)
-                    .ceil();
-                let pre_h = (ref_h + 4.0).max(22.0).round();
-                // Exact symmetric vertical rhythm around the hairline divider
-                let ph = (pad_y + pre_h + pad_y + 1.0 + pad_y + row_h + pad_y).ceil();
-                (pw, ph, true, pre_h)
+            // Right-side macOS downward chevron `∨` (and subtle page badge only if multi-page)
+            if *show_page_keys || page_label.is_some() {
+                inner_w += 2.0 + EXPAND_SLOT_W;
             } else {
-                let pw = (pad_x * 2.0 + cand_inner_w).clamp(120.0, 1500.0).ceil();
-                let ph = (pad_y * 2.0 + row_h).ceil();
-                (pw, ph, false, 0.0)
+                // Even single-page macOS candidate bar shows the subtle `∨` chevron
+                inner_w += 2.0 + EXPAND_SLOT_W;
             }
+            let pw = (inset + inner_w + inset + 2.0).clamp(110.0, 1500.0).ceil();
+            let ph = (inset * 2.0 + pill_h).ceil();
+            (pw, ph)
         }
     };
 
@@ -972,6 +941,10 @@ pub fn render_capsule_argb(
         };
         draw_macos_panel(&cr, px, py, panel_w, panel_h, theme, panel_accent)?;
 
+        let row_cy = py + panel_h / 2.0;
+        // Optical CJK + Latin shared baseline centered inside `pill_h`
+        let baseline_y = row_cy - ref_h / 2.0 + ref_baseline - 0.8;
+
         match content {
             PopupContent::Hidden => {}
             PopupContent::Segments {
@@ -979,10 +952,8 @@ pub fn render_capsule_argb(
                 accent,
                 segments,
             } => {
-                let row_cy = py + panel_h / 2.0;
-                // Optical CJK + Latin baseline (compensates for Pango descender box padding)
-                let baseline_y = row_cy - ref_h / 2.0 + ref_baseline - 0.8;
-                let mut x = px + pad_x;
+                let side_pad = inset + 5.0;
+                let mut x = px + side_pad;
 
                 draw_icon_badge(&cr, x, row_cy, *icon, accent_rgba(theme, *accent), light);
                 x += ICON_BOX;
@@ -998,7 +969,7 @@ pub fn render_capsule_argb(
                             accent: txt_acc,
                         } => {
                             let w_wt = if *bold {
-                                pango::Weight::Semibold
+                                pango::Weight::Medium
                             } else {
                                 pango::Weight::Normal
                             };
@@ -1043,85 +1014,13 @@ pub fn render_capsule_argb(
                 }
             }
             PopupContent::Candidates {
-                preedit,
                 candidates,
                 selected_index,
-                page_label,
-                show_page_keys,
+                ..
             } => {
-                // 1. Optional top Preedit Row (authentic macOS 2-row Pinyin panel)
-                let cand_row_cy = if has_preedit_row {
-                    let pre_cy = py + pad_y + preedit_row_h / 2.0;
-                    let pre_baseline_y = pre_cy - ref_h / 2.0 + ref_baseline - 0.8;
-                    let mut px_cur = px + pad_x;
+                // Exact concentric starting x = px + inset (matches top/bottom inset = 4px!)
+                let mut x = px + inset;
 
-                    draw_icon_badge(
-                        &cr,
-                        px_cur,
-                        pre_cy,
-                        BadgeIcon::Candidates,
-                        theme.accent_rgba(),
-                        light,
-                    );
-                    px_cur += ICON_BOX + seg_gap;
-
-                    let p_lay = make_layout(
-                        &cr,
-                        &theme.font_family,
-                        theme.font_size,
-                        pango::Weight::Medium,
-                        preedit,
-                    );
-                    let pw = p_lay.pixel_size().0 as f64;
-                    set_rgba(&cr, theme.text_rgba());
-                    draw_text_on_baseline(&cr, &p_lay, px_cur, pre_baseline_y);
-
-                    // Subtle macOS vertical accent caret at end of preedit
-                    let caret_x = px_cur + pw + 2.5;
-                    set_rgba(&cr, theme.accent_rgba());
-                    cr.set_line_width(1.5);
-                    cr.set_line_cap(LineCap::Round);
-                    cr.move_to(caret_x, pre_cy - 6.5);
-                    cr.line_to(caret_x, pre_cy + 6.5);
-                    cr.stroke()?;
-
-                    // Full-width macOS horizontal hairline separator
-                    let sep_y = py + pad_y + preedit_row_h + pad_y + 0.5;
-                    set_rgba(
-                        &cr,
-                        if light {
-                            Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.09 }
-                        } else {
-                            Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.09 }
-                        },
-                    );
-                    cr.set_line_width(0.8);
-                    cr.move_to(px + 1.0, sep_y);
-                    cr.line_to(px + panel_w - 1.0, sep_y);
-                    cr.stroke()?;
-
-                    sep_y + 0.5 + pad_y + row_h / 2.0
-                } else {
-                    py + panel_h / 2.0
-                };
-
-                // 2. Candidate Row (uniform cell height = row_h, single shared optical baseline!)
-                let cand_baseline_y = cand_row_cy - ref_h / 2.0 + ref_baseline - 0.8;
-                let mut x = px + pad_x;
-
-                if !has_preedit_row {
-                    draw_icon_badge(
-                        &cr,
-                        x,
-                        cand_row_cy,
-                        BadgeIcon::Candidates,
-                        theme.accent_rgba(),
-                        light,
-                    );
-                    x += ICON_BOX + seg_gap;
-                }
-
-                let cell_radius = (theme.border_radius - 4.0).clamp(5.0, 7.0);
                 for (idx, cand) in candidates.iter().enumerate() {
                     let selected = idx == *selected_index;
                     let num_str = format!("{}", idx + 1);
@@ -1129,14 +1028,14 @@ pub fn render_capsule_argb(
                         &cr,
                         &theme.font_family,
                         theme.badge_font_size,
-                        pango::Weight::Medium,
+                        pango::Weight::Normal,
                         &num_str,
                     );
                     let txt_lay = make_layout(
                         &cr,
                         &theme.font_family,
                         theme.font_size,
-                        pango::Weight::Medium,
+                        pango::Weight::Normal,
                         &cand.text,
                     );
                     let nw = num_lay.pixel_size().0 as f64;
@@ -1147,23 +1046,23 @@ pub fn render_capsule_argb(
                         draw_rounded_rect(
                             &cr,
                             x,
-                            cand_row_cy - row_h / 2.0,
+                            py + inset,
                             cell_w,
-                            row_h,
-                            cell_radius,
+                            pill_h,
+                            inner_radius,
                         );
                         set_rgba(&cr, theme.accent_rgba());
                         cr.fill()?;
                     }
 
-                    // Candidate number & text on EXACT SAME baseline
+                    // Candidate index & text on the exact same optical baseline
                     let num_col = if selected {
-                        with_alpha(theme.accent_text_rgba(), 0.78)
+                        with_alpha(theme.accent_text_rgba(), 0.88)
                     } else {
                         theme.muted_rgba()
                     };
                     set_rgba(&cr, num_col);
-                    draw_text_on_baseline(&cr, &num_lay, x + cell_pad_x, cand_baseline_y);
+                    draw_text_on_baseline(&cr, &num_lay, x + cell_pad_x, baseline_y);
 
                     let txt_col = if selected {
                         theme.accent_text_rgba()
@@ -1175,43 +1074,20 @@ pub fn render_capsule_argb(
                         &cr,
                         &txt_lay,
                         x + cell_pad_x + nw + cell_num_gap,
-                        cand_baseline_y,
+                        baseline_y,
                     );
 
                     x += cell_w + cell_gap;
                 }
 
-                // 3. macOS-style pagination chevrons on right end (`‹ 1/3 ›`)
-                if page_label.is_some() || *show_page_keys {
-                    x += seg_gap - cell_gap;
-                    set_rgba(&cr, with_alpha(theme.border_rgba(), 0.95));
-                    cr.set_line_width(DIVIDER_W);
-                    cr.move_to(x + 0.5, cand_row_cy - 7.0);
-                    cr.line_to(x + 0.5, cand_row_cy + 7.0);
-                    cr.stroke()?;
-                    x += DIVIDER_W + seg_gap;
-
-                    let chevron_col = with_alpha(theme.muted_rgba(), 0.85);
-                    if *show_page_keys {
-                        draw_chevron(&cr, x, cand_row_cy, false, chevron_col);
-                        x += CHEVRON_W;
-                    }
-                    if let Some(pl) = page_label {
-                        let p_lay = make_layout(
-                            &cr,
-                            &theme.font_family,
-                            theme.badge_font_size,
-                            pango::Weight::Medium,
-                            pl,
-                        );
-                        set_rgba(&cr, theme.muted_rgba());
-                        draw_text_on_baseline(&cr, &p_lay, x + 3.0, cand_baseline_y);
-                        x += 3.0 + p_lay.pixel_size().0 as f64 + 3.0;
-                    }
-                    if *show_page_keys {
-                        draw_chevron(&cr, x, cand_row_cy, true, chevron_col);
-                    }
-                }
+                // Right-side macOS signature downward chevron `∨`
+                let chevron_x = x - cell_gap + 2.0;
+                draw_macos_down_chevron(
+                    &cr,
+                    chevron_x,
+                    row_cy,
+                    with_alpha(theme.muted_rgba(), 0.90),
+                );
             }
         }
     }
@@ -1254,7 +1130,7 @@ mod tests {
 
     #[test]
     fn renders_semantic_hint_and_candidate_capsules_to_nonempty_argb() {
-        let theme = ThemeConfig::preset("macos-dark");
+        let theme = ThemeConfig::preset("macos-light");
 
         let content1 = PopupContent::from_hint(
             "语义建议: 予以验证 → 语义验证 (Alt+Return 采纳)",
@@ -1268,33 +1144,33 @@ mod tests {
         let (w2, h2, pw2, ph2, bytes2) = render_capsule_argb(
             &theme,
             &PopupContent::Candidates {
-                preedit: "yijianchehui".into(),
+                preedit: "huanyingnixiazaitiyan".into(),
                 candidates: vec![
                     Candidate {
-                        text: "意见撤回".into(),
-                        raw_input: "yijianchehui".into(),
+                        text: "欢迎你下载体验".into(),
+                        raw_input: "huanyingnixiazaitiyan".into(),
                         lang: CandidateLang::Chinese,
                         score: 1.0,
                         source: CandidateSource::Rime,
                         comment: None,
                     },
                     Candidate {
-                        text: "一键撤回".into(),
-                        raw_input: "yijianchehui".into(),
+                        text: "欢迎你".into(),
+                        raw_input: "huanyingni".into(),
                         lang: CandidateLang::Chinese,
                         score: 0.9,
                         source: CandidateSource::Rime,
                         comment: None,
                     },
                 ],
-                selected_index: 1,
+                selected_index: 0,
                 page_label: Some("1/3".into()),
                 show_page_keys: true,
             },
-            150,
+            160,
         )
         .unwrap();
-        assert!(w2 > 140 && h2 > 40);
+        assert!(w2 > 140 && h2 > 28);
         assert_eq!(bytes2.len(), (pw2 * ph2 * 4) as usize);
         assert!(bytes2.iter().any(|&b| b != 0));
     }
@@ -1303,47 +1179,48 @@ mod tests {
     #[ignore]
     fn render_macos_popup_gallery() {
         let out_path = std::env::var("ZETA_PREVIEW_PNG")
-            .unwrap_or_else(|_| "/tmp/zeta-macos-popup-gallery.png".into());
-        let scale_120 = 240u32; // 2x retina for razor-sharp visual review
+            .unwrap_or_else(|_| "/tmp/zeta-macos-1to1.ppm".into());
+        let scale_120 = 240u32; // 2x retina for razor-sharp visual comparison
 
-        let sample_cands = vec![
+        // Exact candidates from user's macOS reference screenshot!
+        let ref_cands = vec![
             Candidate {
-                text: "意见撤回".into(),
-                raw_input: "yijianchehui".into(),
+                text: "欢迎你下载体验".into(),
+                raw_input: "huanyingnixiazaitiyan".into(),
                 lang: CandidateLang::Chinese,
                 score: 1.0,
                 source: CandidateSource::Rime,
                 comment: None,
             },
             Candidate {
-                text: "一键撤回".into(),
-                raw_input: "yijianchehui".into(),
+                text: "欢迎你".into(),
+                raw_input: "huanyingni".into(),
                 lang: CandidateLang::Chinese,
                 score: 0.95,
                 source: CandidateSource::Rime,
                 comment: None,
             },
             Candidate {
-                text: "GitHub".into(),
-                raw_input: "yijianchehui".into(),
-                lang: CandidateLang::English,
-                score: 0.9,
+                text: "欢迎".into(),
+                raw_input: "huanying".into(),
+                lang: CandidateLang::Chinese,
+                score: 0.90,
                 source: CandidateSource::Rime,
                 comment: None,
             },
             Candidate {
-                text: "一件撤回".into(),
-                raw_input: "yijianchehui".into(),
+                text: "幻影".into(),
+                raw_input: "huanying".into(),
                 lang: CandidateLang::Chinese,
                 score: 0.85,
                 source: CandidateSource::Rime,
                 comment: None,
             },
             Candidate {
-                text: "一箭撤回".into(),
-                raw_input: "yijianchehui".into(),
+                text: "寰映".into(),
+                raw_input: "huanying".into(),
                 lang: CandidateLang::Chinese,
-                score: 0.8,
+                score: 0.80,
                 source: CandidateSource::Rime,
                 comment: None,
             },
@@ -1351,61 +1228,57 @@ mod tests {
 
         let items = vec![
             PopupContent::Candidates {
-                preedit: "yijian'chehui".into(),
-                candidates: sample_cands.clone(),
-                selected_index: 1,
+                preedit: "huan'ying'ni'xia'zai'ti'yan".into(),
+                candidates: ref_cands,
+                selected_index: 0,
                 page_label: Some("1/3".into()),
                 show_page_keys: true,
             },
-            PopupContent::Candidates {
-                preedit: String::new(),
-                candidates: sample_cands,
-                selected_index: 1,
-                page_label: Some("1/3".into()),
-                show_page_keys: true,
-            },
-            PopupContent::from_hint("已替换 → 上传到 Github · Tab 换词(上传到 GitHub) · Alt+BS 撤销", false),
+            PopupContent::from_hint(
+                "已替换 → 上传到 Github · Tab 换词(上传到 GitHub) · Alt+BS 撤销",
+                false,
+            ),
             PopupContent::from_hint("语义建议: 无赶方案 → 无感方案 (Alt+Return 采纳)", true),
             PopupContent::from_hint("已修正: 无赶方案 → 无感方案 (Alt+BS撤回)", false),
         ];
 
-        // Composite Dark half (top) + Light half (bottom)
-        let canvas_w = 1360;
-        let canvas_h = 1340;
+        let canvas_w = 1220;
+        let canvas_h = 980;
         let mut canvas = ImageSurface::create(Format::ARgb32, canvas_w, canvas_h).unwrap();
         {
             let cr = Context::new(&canvas).unwrap();
 
-            // Dark desktop background (top half)
-            cr.set_source_rgb(0.08, 0.08, 0.095);
+            // Light white canvas (top half — matching user's exact reference!)
+            cr.set_source_rgb(0.985, 0.985, 0.99);
             cr.rectangle(0.0, 0.0, canvas_w as f64, (canvas_h / 2) as f64);
             cr.fill().unwrap();
 
-            // Light desktop background (bottom half)
-            cr.set_source_rgb(0.91, 0.92, 0.94);
+            // Dark desktop canvas (bottom half — macos-dark variant)
+            cr.set_source_rgb(0.09, 0.09, 0.105);
             cr.rectangle(0.0, (canvas_h / 2) as f64, canvas_w as f64, (canvas_h / 2) as f64);
             cr.fill().unwrap();
 
-            for (half_idx, preset) in ["macos-dark", "macos-light"].iter().enumerate() {
+            for (half_idx, preset) in ["macos-light", "macos-dark"].iter().enumerate() {
                 let theme = ThemeConfig::preset(preset);
                 let mut y = (half_idx as i32) * (canvas_h / 2) + 28;
                 for item in &items {
-                    let (_, _, pw, ph, bytes) = render_capsule_argb(&theme, item, scale_120).unwrap();
-                    let img = ImageSurface::create_for_data(bytes, Format::ARgb32, pw, ph, pw * 4).unwrap();
+                    let (_, _, pw, ph, bytes) =
+                        render_capsule_argb(&theme, item, scale_120).unwrap();
+                    let img =
+                        ImageSurface::create_for_data(bytes, Format::ARgb32, pw, ph, pw * 4)
+                            .unwrap();
                     cr.set_source_surface(&img, 40.0, y as f64).unwrap();
                     cr.paint().unwrap();
-                    y += ph + 8;
+                    y += ph + 6;
                 }
             }
         }
         canvas.flush();
         let data = canvas.data().unwrap();
-        // Write PPM (P6) directly so zero extra crates are needed!
         let mut out = Vec::with_capacity((canvas_w * canvas_h * 3 + 32) as usize);
         let header = format!("P6\n{canvas_w} {canvas_h}\n255\n");
         out.extend_from_slice(header.as_bytes());
         for px in data.chunks_exact(4) {
-            // Cairo ARgb32 on little-endian is [B, G, R, A]
             out.push(px[2]);
             out.push(px[1]);
             out.push(px[0]);

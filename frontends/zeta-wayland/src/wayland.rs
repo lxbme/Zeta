@@ -186,7 +186,7 @@ impl WaylandImeState {
 
         if let Some(hide_at) = self.popup.hide_deadline {
             if now >= hide_at {
-                self.popup.hide();
+                self.hide_popup();
             }
         }
 
@@ -223,7 +223,7 @@ impl WaylandImeState {
                     self.has_active_preedit = !preedit.is_empty();
                 }
                 if candidates.is_empty() && preedit.is_empty() {
-                    self.popup.hide();
+                    self.hide_popup();
                 } else {
                     self.show_popup(
                         &PopupContent::Candidates {
@@ -271,10 +271,17 @@ impl WaylandImeState {
                     let content = PopupContent::from_hint(&h, false);
                     self.show_popup(&content, qh);
                 } else {
-                    self.popup.hide();
+                    self.hide_popup();
                 }
             }
             _ => {}
+        }
+    }
+
+    fn hide_popup(&mut self) {
+        if self.popup.is_visible() {
+            self.popup.hide();
+            let _ = self.conn.flush();
         }
     }
 
@@ -289,6 +296,7 @@ impl WaylandImeState {
                 self.fractional_scale_mgr.as_ref(),
                 qh,
             );
+            let _ = self.conn.flush();
         }
     }
 
@@ -483,7 +491,7 @@ impl WaylandImeState {
                     self.last_revision = st.revision;
                 }
                 if self.popup.is_visible() {
-                    self.popup.hide();
+                    self.hide_popup();
                 }
                 // Update local surrounding cache for passed-through ASCII/Backspace/Return so rapid
                 // StreamReplace commits & rehydration stay exact even before client echoes `surrounding_text`.
@@ -540,7 +548,7 @@ impl WaylandImeState {
                     self.has_active_preedit = !preedit.is_empty();
                 }
                 if preedit.is_empty() && candidates.is_empty() {
-                    self.popup.hide();
+                    self.hide_popup();
                 } else {
                     let (page_label, show_page_keys) = extract_page_info(hint.as_deref());
                     self.show_popup(
@@ -590,7 +598,7 @@ impl WaylandImeState {
                     let content = PopupContent::from_hint(&h, false);
                     self.show_popup(&content, qh);
                 } else {
-                    self.popup.hide();
+                    self.hide_popup();
                 }
             }
         }
@@ -817,7 +825,7 @@ impl Dispatch<ZwpInputMethodV2, ()> for WaylandImeState {
                     state.has_active_preedit = false;
                     state.active_repeat = None;
                     state.grabbed_keys.clear();
-                    state.popup.hide();
+                    state.hide_popup();
                     let _ = state.client.request(&DaemonRequest::Reset {
                         session_id: state.session_id.clone(),
                     });
