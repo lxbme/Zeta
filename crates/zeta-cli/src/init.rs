@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use zeta_core::{InputMode, ZetaConfig};
+use zeta_core::{InputMode, ThemeConfig, ZetaConfig};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -99,6 +99,36 @@ pub fn run_init(config: &ZetaConfig, config_path: Option<PathBuf>, check_only: b
             detail: "Created user_words.txt template".into(),
             hint: None,
         });
+    }
+
+    // 2b. theme.toml (floating capsule style)
+    if let Some(theme_path) = ThemeConfig::default_theme_path() {
+        if theme_path.exists() {
+            steps.push(InitStep {
+                id: "theme_toml".into(),
+                path: theme_path.display().to_string(),
+                status: InitStepStatus::Present,
+                detail: "Floating capsule theme file present".into(),
+                hint: None,
+            });
+        } else if check_only {
+            steps.push(InitStep {
+                id: "theme_toml".into(),
+                path: theme_path.display().to_string(),
+                status: InitStepStatus::Missing,
+                detail: "Floating capsule theme.toml not created yet (built-in Catppuccin Mocha active)".into(),
+                hint: Some("Run `zeta-cli init` to materialize ~/.config/zeta/theme.toml for customization.".into()),
+            });
+        } else {
+            ThemeConfig::default().save_to(&theme_path)?;
+            steps.push(InitStep {
+                id: "theme_toml".into(),
+                path: theme_path.display().to_string(),
+                status: InitStepStatus::Created,
+                detail: "Created default Catppuccin Mocha theme.toml".into(),
+                hint: None,
+            });
+        }
     }
 
     // 3. Rime shared data & schema (`rime-ice` or `/usr/share/rime-data`)

@@ -66,12 +66,25 @@ Architectural principle: **One Control Plane, Many Frontends** — all observabi
 
 ---
 
-## Phase 3 — Standalone Cross-Platform Productization
-1. **Standalone Linux Frontend (`frontends/zeta-wayland`)**:
-   - Native Rust Wayland `zwp_input_method_v2` + `zwp_virtual_keyboard_v1` + `wlr-layer-shell` minimal 1-line micro-bubble UI, completely removing Fcitx5 dependency.
-   - Single-package distribution (Arch `PKGBUILD` / AUR).
-2. **Desktop Tray & Settings GUI**:
-   - Live mode indicator (`EN` / `中` / `AI` / Privacy shield), one-click mode toggle, LLM backend selector, lexicon & memory editor.
-3. **Cross-Platform Frontends (Reusing Rust Core)**:
-   - macOS: Swift `InputMethodKit` shell + MLX/Ollama
-   - Windows: `TSF` shell + llama.cpp/Ollama
+## Phase 3 — Standalone Cross-Platform Productization (In Progress)
+Confirmed architecture:
+- **Decoupled UI**: High-frequency cursor-following floating capsule lives inside each native IME frontend (zero WebView overhead, <1ms repaint); low-frequency desktop tray & settings/telemetry center lives in on-demand **Tauri v2** (`apps/zeta-gui`) consuming `zeta-protocol`.
+- **Themeable Bubble**: Font, colors, radius, padding, and timeouts are externalized into `ThemeConfig` (`~/.config/zeta/theme.toml` + built-in presets), hot-reloaded live and editable from the Phase 3.2 GUI.
+- **Linux Focus**: Pure native Wayland (`zwp_input_method_v2`) without XWayland legacy baggage (`fcitx5-zeta` remains in repo as optional fallback).
+
+### Phase 3.1: Standalone Linux Wayland Frontend (`frontends/zeta-wayland`) (Current)
+1. **Theme System (`zeta-core::theme`)**:
+   - `ThemeConfig` with RGBA hex palette, font family/size, capsule border radius/padding, semantic/privacy accent colors, and built-in presets (`catppuccin-mocha`, `catppuccin-latte`, `tokyo-night`, `minimal-light`), hot-reloaded from `~/.config/zeta/theme.toml`.
+2. **Zero-Polling Async Event Push (`zeta-protocol` + `zeta-daemon`)**:
+   - Add `DaemonRequest::Subscribe { session_id }` so `zeta-wayland` (and future GUI) receives `AsyncUpdate` / `SemanticHint` / `AsyncCommit` instantaneously instead of 300ms polling.
+3. **Pure Rust Wayland IME (`frontends/zeta-wayland`)**:
+   - `zwp_input_method_v2` + `zwp_input_method_keyboard_grab_v2` + `zwp_virtual_keyboard_v1` + `xkbcommon` with exact key press/release pairing, key repeat, native `Password`/`Pin` purpose bypass, and UTF-8 byte-accurate `delete_surrounding_text` (with `Backspace * N` fallback).
+   - Minimal borderless 1-line floating capsule (`zwp_input_popup_surface_v2` + HiDPI Cairo/Pango SHM): completely invisible during normal typing, surfaces smoothly for post-replace hints, semantic suggestion pills, and `Tab` candidate selection.
+
+### Phase 3.2: Desktop Tray & Control Center GUI (`apps/zeta-gui` — Tauri v2)
+- On-demand Tauri v2 settings & observability app + system tray, reusing `zeta-protocol` (`GetStats`, `Doctor`, `ReloadConfig`, `UpdateRuntimeConfig`, `ListMemory`/`ForgetMemory`/`ClearMemory`) and `init` onboarding wizard, plus visual theme picker/editor for `theme.toml`.
+
+### Phase 3.3: Packaging & Cross-Platform Native Shells
+- Single-package Linux distribution (Arch `PKGBUILD` / AUR + systemd user units).
+- macOS: Swift `InputMethodKit` shell + native `NSPanel` capsule + `zeta-core`/daemon.
+- Windows: `TSF` thin shell + Direct2D capsule + Named Pipe IPC to `zeta-daemon`.

@@ -1,0 +1,14 @@
+[Unit]
+Description=Zeta Standalone Native Wayland IME Frontend (zwp_input_method_v2)
+After=graphical-session.target zeta-daemon.service
+Wants=zeta-daemon.service
+Conflicts=fcitx5-session.service
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/zeta-wayland -c %h/.config/zeta/config.toml -t %h/.config/zeta/theme.toml
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

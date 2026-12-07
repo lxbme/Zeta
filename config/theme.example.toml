@@ -1,0 +1,28 @@
+# Zeta Floating Capsule Theme (`~/.config/zeta/theme.toml`)
+# Hot-reloaded automatically every ~2s by `zeta-wayland` (no restart needed).
+# Built-in presets: "catppuccin-mocha" | "catppuccin-latte" | "tokyo-night" | "minimal-light"
+
+preset = "catppuccin-mocha"
+font_family = "Noto Sans CJK SC, Sans"
+font_size = 13.0
+badge_font_size = 10.5
+
+# RGBA hex (#RRGGBB or #RRGGBBAA)
+background = "#1e1e2ef0"
+border_color = "#45475acc"
+border_width = 1.0
+border_radius = 10.0
+padding_x = 12.0
+padding_y = 6.5
+item_gap = 10.0
+
+text_color = "#cdd6f4"
+muted_color = "#9399b2"
+accent_color = "#89b4fa"
+accent_text_color = "#11111b"
+semantic_accent_color = "#a6e3a1"
+privacy_accent_color = "#f38ba8"
+
+# Auto-hide durations in milliseconds (0 = keep visible until next keystroke)
+hint_timeout_ms = 3200
+semantic_hint_timeout_ms = 6500

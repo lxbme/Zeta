@@ -118,6 +118,10 @@ pub enum DaemonRequest {
         session_id: String,
         revision: u64,
     },
+    /// Opens a long-lived server-push stream for async events (`AsyncUpdate`, `SemanticHint`, `AsyncCommit`).
+    Subscribe {
+        session_id: String,
+    },
     Reset {
         session_id: String,
     },

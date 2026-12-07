@@ -10,7 +10,7 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{Mutex, RwLock, mpsc};
 use tokio::task::AbortHandle;
 use zeta_core::{
     EngineAction, EnglishLexicon, KeyEvent, LlmStrategy, MemoryStore, MockPinyinEngine,
@@ -47,7 +47,20 @@ struct SessionEntry {
     pending_llm: Option<AbortHandle>,
     pending_semantic: Option<AbortHandle>,
     async_update: Option<DaemonResponse>,
+    push_tx: Option<mpsc::UnboundedSender<DaemonResponse>>,
     last_active: Instant,
+}
+
+impl SessionEntry {
+    fn emit_async(&mut self, resp: DaemonResponse) {
+        if let Some(ref tx) = self.push_tx {
+            if tx.send(resp.clone()).is_ok() {
+                return;
+            }
+            self.push_tx = None;
+        }
+        self.async_update = Some(resp);
+    }
 }
 
 struct RuntimeBundle {
@@ -81,6 +94,7 @@ impl DaemonState {
             pending_llm: None,
             pending_semantic: None,
             async_update: None,
+            push_tx: None,
             last_active: Instant::now(),
         }
     }
@@ -635,16 +649,54 @@ async fn handle_connection(stream: UnixStream, state: Arc<DaemonState>) -> Resul
         if line.trim().is_empty() {
             continue;
         }
-        let resp = match serde_json::from_str::<DaemonRequest>(&line) {
-            Ok(req) => dispatch_request(req, &state).await,
-            Err(e) => DaemonResponse::Error {
-                message: format!("invalid JSON request: {e}"),
-            },
-        };
-        let mut encoded = serde_json::to_string(&resp)?;
-        encoded.push('\n');
-        writer.write_all(encoded.as_bytes()).await?;
-        writer.flush().await?;
+        match serde_json::from_str::<DaemonRequest>(&line) {
+            Ok(DaemonRequest::Subscribe { session_id }) => {
+                let (tx, mut rx) = mpsc::unbounded_channel();
+                {
+                    let (cfg, lex) = {
+                        let rt = state.runtime.read().await;
+                        (rt.config.clone(), rt.lexicon.clone())
+                    };
+                    let mut sessions = state.sessions.lock().await;
+                    let entry = sessions
+                        .entry(session_id.clone())
+                        .or_insert_with(|| state.create_session_entry(&cfg, &lex));
+                    entry.last_active = Instant::now();
+                    entry.push_tx = Some(tx);
+                }
+                let mut ok_line = serde_json::to_string(&DaemonResponse::Ok)?;
+                ok_line.push('\n');
+                writer.write_all(ok_line.as_bytes()).await?;
+                writer.flush().await?;
+
+                while let Some(pushed) = rx.recv().await {
+                    let mut encoded = serde_json::to_string(&pushed)?;
+                    encoded.push('\n');
+                    if writer.write_all(encoded.as_bytes()).await.is_err()
+                        || writer.flush().await.is_err()
+                    {
+                        break;
+                    }
+                }
+                return Ok(());
+            }
+            Ok(req) => {
+                let resp = dispatch_request(req, &state).await;
+                let mut encoded = serde_json::to_string(&resp)?;
+                encoded.push('\n');
+                writer.write_all(encoded.as_bytes()).await?;
+                writer.flush().await?;
+            }
+            Err(e) => {
+                let resp = DaemonResponse::Error {
+                    message: format!("invalid JSON request: {e}"),
+                };
+                let mut encoded = serde_json::to_string(&resp)?;
+                encoded.push('\n');
+                writer.write_all(encoded.as_bytes()).await?;
+                writer.flush().await?;
+            }
+        }
     }
     Ok(())
 }
@@ -815,6 +867,7 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
             }
             DaemonResponse::Ok
         }
+        DaemonRequest::Subscribe { .. } => DaemonResponse::Ok,
         DaemonRequest::PollAsync {
             session_id,
             revision,
@@ -1029,7 +1082,7 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
                                             outcome.text,
                                             is_rewrite,
                                         ) {
-                                            sess.async_update = Some(DaemonResponse::AsyncUpdate {
+                                            sess.emit_async(DaemonResponse::AsyncUpdate {
                                                 revision,
                                                 preedit,
                                                 candidates,
@@ -1116,12 +1169,11 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
                                                 false,
                                                 true,
                                             );
-                                            sess.async_update =
-                                                Some(DaemonResponse::SemanticHint {
-                                                    revision: sugg.revision,
-                                                    hint: sugg.hint,
-                                                    mode_badge: "语义建议".to_string(),
-                                                });
+                                            sess.emit_async(DaemonResponse::SemanticHint {
+                                                revision: sugg.revision,
+                                                hint: sugg.hint,
+                                                mode_badge: "语义建议".to_string(),
+                                            });
                                         }
                                         SemanticApplyMode::AutoApply => {
                                             let expected_suffix = sugg.expected_suffix.clone();
@@ -1139,15 +1191,14 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
                                                     true,
                                                     true,
                                                 );
-                                                sess.async_update =
-                                                    Some(DaemonResponse::AsyncCommit {
-                                                        revision: outcome.revision,
-                                                        text,
-                                                        delete_before_chars,
-                                                        expected_suffix,
-                                                        mode_badge,
-                                                        hint,
-                                                    });
+                                                sess.emit_async(DaemonResponse::AsyncCommit {
+                                                    revision: outcome.revision,
+                                                    text,
+                                                    delete_before_chars,
+                                                    expected_suffix,
+                                                    mode_badge,
+                                                    hint,
+                                                });
                                             }
                                         }
                                     }
