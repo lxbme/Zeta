@@ -22,6 +22,8 @@ accent_color = "#89b4fa"
 accent_text_color = "#11111b"
 semantic_accent_color = "#a6e3a1"
 privacy_accent_color = "#f38ba8"
+keycap_bg = "#313244e8"
+keycap_border = "#585b70cc"
 
 # Auto-hide durations in milliseconds (0 = keep visible until next keystroke)
 hint_timeout_ms = 3200

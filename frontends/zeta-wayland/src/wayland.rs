@@ -30,7 +30,7 @@ use zeta_core::{EngineAction, KeyModifiers, keysym};
 use zeta_protocol::{DaemonRequest, DaemonResponse};
 
 use crate::client::DaemonClient;
-use crate::popup::{AccentKind, PopupContent, PopupRenderer};
+use crate::popup::{PopupContent, PopupRenderer};
 
 const EVDEV_KEY_BACKSPACE: u32 = 14;
 
@@ -207,11 +207,11 @@ impl WaylandImeState {
                 } else {
                     self.show_popup(
                         &PopupContent::Candidates {
-                            badge: self.last_mode_badge.clone(),
                             preedit,
                             candidates,
                             selected_index,
-                            hint: None,
+                            page_label: None,
+                            show_page_keys: false,
                         },
                         qh,
                     );
@@ -220,27 +220,21 @@ impl WaylandImeState {
             DaemonResponse::SemanticHint {
                 revision,
                 hint,
-                mode_badge,
+                ..
             } => {
                 if revision != self.last_revision || hint.is_empty() {
                     return;
                 }
-                self.show_popup(
-                    &PopupContent::Hint {
-                        badge: short_badge(&mode_badge),
-                        text: hint,
-                        accent: AccentKind::Semantic,
-                    },
-                    qh,
-                );
+                let content = PopupContent::from_hint(&hint, true);
+                self.show_popup(&content, qh);
             }
             DaemonResponse::AsyncCommit {
                 revision,
                 text,
                 delete_before_chars,
                 expected_suffix,
-                mode_badge,
                 hint,
+                ..
             } => {
                 if revision != self.last_revision {
                     return;
@@ -254,14 +248,8 @@ impl WaylandImeState {
                 }
                 self.apply_delete_and_commit(delete_before_chars, &text);
                 if let Some(h) = hint.filter(|s| !s.is_empty()) {
-                    self.show_popup(
-                        &PopupContent::Hint {
-                            badge: short_badge(&mode_badge),
-                            text: h,
-                            accent: AccentKind::Semantic,
-                        },
-                        qh,
-                    );
+                    let content = PopupContent::from_hint(&h, false);
+                    self.show_popup(&content, qh);
                 } else {
                     self.popup.hide();
                 }
@@ -491,13 +479,14 @@ impl WaylandImeState {
                 if preedit.is_empty() && candidates.is_empty() {
                     self.popup.hide();
                 } else {
+                    let (page_label, show_page_keys) = extract_page_info(hint.as_deref());
                     self.show_popup(
                         &PopupContent::Candidates {
-                            badge: self.last_mode_badge.clone(),
                             preedit,
                             candidates,
                             selected_index,
-                            hint,
+                            page_label,
+                            show_page_keys,
                         },
                         qh,
                     );
@@ -523,26 +512,20 @@ impl WaylandImeState {
                 self.apply_delete_and_commit(delete_before_chars, &text);
 
                 if !candidates.is_empty() {
-                    let compact_hint = hint.as_deref().map(compact_picker_hint);
+                    let (page_label, show_page_keys) = extract_page_info(hint.as_deref());
                     self.show_popup(
                         &PopupContent::Candidates {
-                            badge: "选词".to_string(),
                             preedit: String::new(),
                             candidates,
                             selected_index,
-                            hint: compact_hint,
+                            page_label,
+                            show_page_keys,
                         },
                         qh,
                     );
                 } else if let Some(h) = hint.filter(|s| !s.is_empty()) {
-                    self.show_popup(
-                        &PopupContent::Hint {
-                            badge: self.last_mode_badge.clone(),
-                            text: h,
-                            accent: AccentKind::Normal,
-                        },
-                        qh,
-                    );
+                    let content = PopupContent::from_hint(&h, false);
+                    self.show_popup(&content, qh);
                 } else {
                     self.popup.hide();
                 }
@@ -589,16 +572,18 @@ impl WaylandImeState {
     }
 }
 
-fn compact_picker_hint(hint: &str) -> String {
-    // Turn verbose Fcitx5 aux string `[选词 2/27 · 第1/3页] 1-9直选 · -/=翻页 · Tab下一个`
-    // into a sleek compact capsule suffix like `1/3页 · -/=` so 9 four-char candidates never clip.
-    if let (Some(start), Some(end)) = (hint.find('第'), hint.find('页')) {
+fn extract_page_info(hint: Option<&str>) -> (Option<String>, bool) {
+    let Some(h) = hint else {
+        return (None, false);
+    };
+    if let (Some(start), Some(end)) = (h.find('第'), h.find('页')) {
         if end > start {
-            let page_part = &hint[start + '第'.len_utf8()..end + '页'.len_utf8()];
-            return format!("{page_part} · -/=");
+            let page_num = &h[start + '第'.len_utf8()..end];
+            let multi_page = !page_num.ends_with("/1");
+            return (Some(page_num.to_string()), multi_page);
         }
     }
-    hint.to_string()
+    (None, false)
 }
 
 fn short_badge(badge: &str) -> String {

@@ -88,6 +88,10 @@ pub struct ThemeConfig {
     pub semantic_accent_color: String,
     /// Highlight color for privacy / password bypass indicator.
     pub privacy_accent_color: String,
+    /// Fill color for keyboard shortcut keycaps (`Tab`, `Alt ↵`, `Alt ⌫`, `-`, `=`).
+    pub keycap_bg: String,
+    /// Border color for keyboard shortcut keycaps.
+    pub keycap_border: String,
     /// Auto-hide duration (ms) for post-replace stream hints (`0` = keep until next key).
     pub hint_timeout_ms: u64,
     /// Auto-hide duration (ms) for semantic suggestion capsules.
@@ -121,6 +125,8 @@ impl ThemeConfig {
                 accent_text_color: "#ffffff".into(),
                 semantic_accent_color: "#40a02b".into(),
                 privacy_accent_color: "#d20f39".into(),
+                keycap_bg: "#dce0e8e6".into(),
+                keycap_border: "#9ca0b099".into(),
                 hint_timeout_ms: 3200,
                 semantic_hint_timeout_ms: 6500,
             },
@@ -142,6 +148,8 @@ impl ThemeConfig {
                 accent_text_color: "#15161e".into(),
                 semantic_accent_color: "#9ece6a".into(),
                 privacy_accent_color: "#f7768e".into(),
+                keycap_bg: "#292e42e6".into(),
+                keycap_border: "#565f89aa".into(),
                 hint_timeout_ms: 3200,
                 semantic_hint_timeout_ms: 6500,
             },
@@ -163,6 +171,8 @@ impl ThemeConfig {
                 accent_text_color: "#11111b".into(),
                 semantic_accent_color: "#a6e3a1".into(),
                 privacy_accent_color: "#f38ba8".into(),
+                keycap_bg: "#313244e8".into(),
+                keycap_border: "#585b70cc".into(),
                 hint_timeout_ms: 3200,
                 semantic_hint_timeout_ms: 6500,
             },
@@ -244,6 +254,12 @@ impl ThemeConfig {
     }
     pub fn privacy_rgba(&self) -> Rgba {
         Rgba::parse_or(&self.privacy_accent_color, Rgba { r: 0.95, g: 0.55, b: 0.66, a: 1.0 })
+    }
+    pub fn keycap_bg_rgba(&self) -> Rgba {
+        Rgba::parse_or(&self.keycap_bg, Rgba { r: 0.19, g: 0.20, b: 0.27, a: 0.91 })
+    }
+    pub fn keycap_border_rgba(&self) -> Rgba {
+        Rgba::parse_or(&self.keycap_border, Rgba { r: 0.35, g: 0.36, b: 0.44, a: 0.80 })
     }
 }
 
