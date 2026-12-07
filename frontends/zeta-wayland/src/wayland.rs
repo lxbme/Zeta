@@ -12,7 +12,13 @@ use wayland_client::protocol::wl_shm::WlShm;
 use wayland_client::protocol::wl_shm_pool::WlShmPool;
 use wayland_client::protocol::wl_surface::WlSurface;
 use wayland_client::{Connection, Dispatch, QueueHandle, WEnum, delegate_noop};
+use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
+use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::{
+    self, WpFractionalScaleV1,
+};
 use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::ContentPurpose;
+use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
+use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 use wayland_protocols_misc::zwp_input_method_v2::client::zwp_input_method_keyboard_grab_v2::{
     self, ZwpInputMethodKeyboardGrabV2,
 };
@@ -61,6 +67,8 @@ pub struct WaylandImeState {
     pub seat: Option<WlSeat>,
     pub compositor: Option<WlCompositor>,
     pub shm: Option<WlShm>,
+    pub viewporter: Option<WpViewporter>,
+    pub fractional_scale_mgr: Option<WpFractionalScaleManagerV1>,
     pub im_manager: Option<ZwpInputMethodManagerV2>,
     pub vk_manager: Option<ZwpVirtualKeyboardManagerV1>,
 
@@ -106,6 +114,8 @@ impl WaylandImeState {
             seat: None,
             compositor: None,
             shm: None,
+            viewporter: None,
+            fractional_scale_mgr: None,
             im_manager: None,
             vk_manager: None,
             im: None,
@@ -270,7 +280,33 @@ impl WaylandImeState {
 
     fn show_popup(&mut self, content: &PopupContent, qh: &QueueHandle<Self>) {
         if let (Some(comp), Some(shm), Some(im)) = (&self.compositor, &self.shm, &self.im) {
-            self.popup.show(content, comp, shm, im, qh);
+            self.popup.show(
+                content,
+                comp,
+                shm,
+                im,
+                self.viewporter.as_ref(),
+                self.fractional_scale_mgr.as_ref(),
+                qh,
+            );
+        }
+    }
+
+    fn handle_preferred_scale(&mut self, scale_120: u32, qh: &QueueHandle<Self>) {
+        if scale_120 == 0 || scale_120 == self.popup.scale_120 {
+            return;
+        }
+        tracing::debug!(
+            old_scale = self.popup.scale_120,
+            new_scale = scale_120,
+            factor = format!("{:.3}", scale_120 as f64 / 120.0),
+            "popup fractional scale updated"
+        );
+        self.popup.scale_120 = scale_120;
+        if self.popup.is_visible() {
+            if let Some(content) = self.popup.last_content.clone() {
+                self.show_popup(&content, qh);
+            }
         }
     }
 
@@ -694,6 +730,14 @@ impl Dispatch<WlRegistry, ()> for WaylandImeState {
                 "wl_shm" if state.shm.is_none() => {
                     state.shm = Some(registry.bind::<WlShm, _, _>(name, 1, qh, ()));
                 }
+                "wp_viewporter" if state.viewporter.is_none() => {
+                    state.viewporter = Some(registry.bind::<WpViewporter, _, _>(name, 1, qh, ()));
+                }
+                "wp_fractional_scale_manager_v1" if state.fractional_scale_mgr.is_none() => {
+                    state.fractional_scale_mgr = Some(
+                        registry.bind::<WpFractionalScaleManagerV1, _, _>(name, 1, qh, ()),
+                    );
+                }
                 "zwp_input_method_manager_v2" if state.im_manager.is_none() => {
                     state.im_manager =
                         Some(registry.bind::<ZwpInputMethodManagerV2, _, _>(name, 1, qh, ()));
@@ -862,12 +906,30 @@ impl Dispatch<ZwpInputPopupSurfaceV2, ()> for WaylandImeState {
     }
 }
 
+impl Dispatch<WpFractionalScaleV1, ()> for WaylandImeState {
+    fn event(
+        state: &mut Self,
+        _: &WpFractionalScaleV1,
+        event: wp_fractional_scale_v1::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
+            state.handle_preferred_scale(scale, qh);
+        }
+    }
+}
+
 delegate_noop!(WaylandImeState: ignore WlSeat);
 delegate_noop!(WaylandImeState: ignore WlCompositor);
 delegate_noop!(WaylandImeState: ignore WlShm);
 delegate_noop!(WaylandImeState: ignore WlShmPool);
 delegate_noop!(WaylandImeState: ignore WlBuffer);
 delegate_noop!(WaylandImeState: ignore WlSurface);
+delegate_noop!(WaylandImeState: ignore WpViewporter);
+delegate_noop!(WaylandImeState: ignore WpViewport);
+delegate_noop!(WaylandImeState: ignore WpFractionalScaleManagerV1);
 delegate_noop!(WaylandImeState: ignore ZwpInputMethodManagerV2);
 delegate_noop!(WaylandImeState: ignore ZwpVirtualKeyboardManagerV1);
 delegate_noop!(WaylandImeState: ignore ZwpVirtualKeyboardV1);

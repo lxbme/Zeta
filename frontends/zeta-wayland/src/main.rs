@@ -1,5 +1,6 @@
 mod client;
 mod popup;
+mod tray;
 mod wayland;
 
 use std::os::unix::io::AsRawFd;
@@ -73,6 +74,14 @@ fn main() -> Result<()> {
         );
         println!("  wl_shm:                      {}", state.shm.is_some());
         println!(
+            "  wp_viewporter:               {}",
+            state.viewporter.is_some()
+        );
+        println!(
+            "  wp_fractional_scale_v1:      {}",
+            state.fractional_scale_mgr.is_some()
+        );
+        println!(
             "  zwp_input_method_manager_v2: {}",
             state.im_manager.is_some()
         );
@@ -108,6 +117,7 @@ fn main() -> Result<()> {
         anyhow::bail!("Wayland seat already claimed by another IME (stop fcitx5 first)");
     }
 
+    let _tray_handle = tray::spawn_waybar_tray(socket_path.clone());
     let subscriber = PushSubscriber::spawn(socket_path.clone(), session_id.clone())?;
     let push_fd = subscriber.wake_fd();
     let mut last_theme_check = Instant::now();

@@ -2,10 +2,15 @@
 
 mod ipc;
 
+#[cfg(not(target_os = "linux"))]
 use tauri::menu::{Menu, MenuItem};
+#[cfg(not(target_os = "linux"))]
 use tauri::tray::TrayIconBuilder;
+#[cfg(not(target_os = "linux"))]
 use tauri::Manager;
-use zeta_core::{DownloadMirror, InputMode, SemanticApplyMode, ThemeConfig};
+#[cfg(not(target_os = "linux"))]
+use zeta_core::{InputMode, SemanticApplyMode};
+use zeta_core::{DownloadMirror, ThemeConfig};
 use zeta_protocol::{
     ConfigSummary, DaemonRequest, DaemonResponse, DoctorReport, LocalBackendMode, MemoryEntryDto,
     ModelsOverviewDto, RuntimeConfigPatch,
@@ -165,77 +170,85 @@ fn save_user_words(content: String) -> Result<(String, String), String> {
 fn main() {
     tauri::Builder::default()
         .setup(|app| {
-            let show_i = MenuItem::with_id(app, "show", "打开 Zeta 控制中心", true, None::<&str>)?;
-            let stream_i =
-                MenuItem::with_id(app, "mode_stream", "切换为流式替换模式", true, None::<&str>)?;
-            let popup_i =
-                MenuItem::with_id(app, "mode_popup", "切换为传统弹窗模式", true, None::<&str>)?;
-            let sem_i = MenuItem::with_id(
-                app,
-                "sem_suggest",
-                "开启语义校验（轻提示）",
-                true,
-                None::<&str>,
-            )?;
-            let reload_i = MenuItem::with_id(app, "reload", "热重载配置与词库", true, None::<&str>)?;
-            let quit_i = MenuItem::with_id(app, "quit", "退出控制中心", true, None::<&str>)?;
+            // On Linux Wayland, `zeta-wayland` owns the persistent Waybar StatusNotifierItem tray icon
+            // so launching the on-demand Control Center does not create a duplicate tray entry.
+            #[cfg(not(target_os = "linux"))]
+            {
+                let show_i =
+                    MenuItem::with_id(app, "show", "打开 Zeta 控制中心", true, None::<&str>)?;
+                let stream_i =
+                    MenuItem::with_id(app, "mode_stream", "切换为流式替换模式", true, None::<&str>)?;
+                let popup_i =
+                    MenuItem::with_id(app, "mode_popup", "切换为传统弹窗模式", true, None::<&str>)?;
+                let sem_i = MenuItem::with_id(
+                    app,
+                    "sem_suggest",
+                    "开启语义校验（轻提示）",
+                    true,
+                    None::<&str>,
+                )?;
+                let reload_i =
+                    MenuItem::with_id(app, "reload", "热重载配置与词库", true, None::<&str>)?;
+                let quit_i = MenuItem::with_id(app, "quit", "退出控制中心", true, None::<&str>)?;
 
-            let menu = Menu::with_items(
-                app,
-                &[&show_i, &stream_i, &popup_i, &sem_i, &reload_i, &quit_i],
-            )?;
+                let menu = Menu::with_items(
+                    app,
+                    &[&show_i, &stream_i, &popup_i, &sem_i, &reload_i, &quit_i],
+                )?;
 
-            let mut tray = TrayIconBuilder::new()
-                .menu(&menu)
-                .tooltip("Zeta LLM 智能中英文输入法");
-            if let Some(icon) = app.default_window_icon() {
-                tray = tray.icon(icon.clone());
-            }
-            let _ = tray
-                .on_menu_event(|app, event| match event.id.as_ref() {
-                    "show" => {
-                        if let Some(win) = app.get_webview_window("main") {
-                            let _ = win.show();
-                            let _ = win.set_focus();
+                let mut tray = TrayIconBuilder::new()
+                    .menu(&menu)
+                    .tooltip("Zeta LLM 智能中英文输入法");
+                if let Some(icon) = app.default_window_icon() {
+                    tray = tray.icon(icon.clone());
+                }
+                let _ = tray
+                    .on_menu_event(|app, event| match event.id.as_ref() {
+                        "show" => {
+                            if let Some(win) = app.get_webview_window("main") {
+                                let _ = win.show();
+                                let _ = win.set_focus();
+                            }
                         }
-                    }
-                    "mode_stream" => {
-                        let _ = ipc::call_daemon(&DaemonRequest::UpdateRuntimeConfig {
-                            patch: RuntimeConfigPatch {
-                                input_mode: Some(InputMode::StreamReplace),
-                                ..Default::default()
-                            },
-                            persist: true,
-                        });
-                    }
-                    "mode_popup" => {
-                        let _ = ipc::call_daemon(&DaemonRequest::UpdateRuntimeConfig {
-                            patch: RuntimeConfigPatch {
-                                input_mode: Some(InputMode::PreeditPopup),
-                                ..Default::default()
-                            },
-                            persist: true,
-                        });
-                    }
-                    "sem_suggest" => {
-                        let _ = ipc::call_daemon(&DaemonRequest::UpdateRuntimeConfig {
-                            patch: RuntimeConfigPatch {
-                                semantic_enabled: Some(true),
-                                semantic_apply_mode: Some(SemanticApplyMode::Suggest),
-                                ..Default::default()
-                            },
-                            persist: true,
-                        });
-                    }
-                    "reload" => {
-                        let _ = ipc::call_daemon(&DaemonRequest::ReloadConfig);
-                    }
-                    "quit" => {
-                        app.exit(0);
-                    }
-                    _ => {}
-                })
-                .build(app);
+                        "mode_stream" => {
+                            let _ = ipc::call_daemon(&DaemonRequest::UpdateRuntimeConfig {
+                                patch: RuntimeConfigPatch {
+                                    input_mode: Some(InputMode::StreamReplace),
+                                    ..Default::default()
+                                },
+                                persist: true,
+                            });
+                        }
+                        "mode_popup" => {
+                            let _ = ipc::call_daemon(&DaemonRequest::UpdateRuntimeConfig {
+                                patch: RuntimeConfigPatch {
+                                    input_mode: Some(InputMode::PreeditPopup),
+                                    ..Default::default()
+                                },
+                                persist: true,
+                            });
+                        }
+                        "sem_suggest" => {
+                            let _ = ipc::call_daemon(&DaemonRequest::UpdateRuntimeConfig {
+                                patch: RuntimeConfigPatch {
+                                    semantic_enabled: Some(true),
+                                    semantic_apply_mode: Some(SemanticApplyMode::Suggest),
+                                    ..Default::default()
+                                },
+                                persist: true,
+                            });
+                        }
+                        "reload" => {
+                            let _ = ipc::call_daemon(&DaemonRequest::ReloadConfig);
+                        }
+                        "quit" => {
+                            app.exit(0);
+                        }
+                        _ => {}
+                    })
+                    .build(app);
+            }
+            let _ = app;
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

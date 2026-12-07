@@ -6,18 +6,23 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Result;
-use cairo::{Context, Format, ImageSurface, LineCap, LineJoin};
+use cairo::{Antialias, Context, FontOptions, Format, HintMetrics, HintStyle, ImageSurface, LineCap, LineJoin};
 use pango::FontDescription;
 use wayland_client::QueueHandle;
 use wayland_client::protocol::wl_buffer::WlBuffer;
 use wayland_client::protocol::wl_compositor::WlCompositor;
 use wayland_client::protocol::wl_shm::{Format as ShmFormat, WlShm};
 use wayland_client::protocol::wl_surface::WlSurface;
+use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
+use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::WpFractionalScaleV1;
+use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
+use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 use wayland_protocols_misc::zwp_input_method_v2::client::zwp_input_method_v2::ZwpInputMethodV2;
 use wayland_protocols_misc::zwp_input_method_v2::client::zwp_input_popup_surface_v2::ZwpInputPopupSurfaceV2;
 use zeta_core::{Candidate, Rgba, ThemeConfig};
 
-const BUFFER_SCALE: i32 = 2;
+/// Default scale numerator (over 120) before compositor reports `wp_fractional_scale_v1`.
+const DEFAULT_SCALE_120: u32 = 160; // 1.333x fallback, immediately replaced by PreferredScale
 const BADGE_SIZE: f64 = 20.0;
 const ARROW_WIDTH: f64 = 15.0;
 
@@ -287,7 +292,11 @@ pub struct PopupRenderer {
     pub theme: ThemeConfig,
     surface: Option<WlSurface>,
     popup: Option<ZwpInputPopupSurfaceV2>,
+    viewport: Option<WpViewport>,
+    fractional_scale: Option<WpFractionalScaleV1>,
     buffer: Option<WlBuffer>,
+    pub scale_120: u32,
+    pub last_content: Option<PopupContent>,
     pub hide_deadline: Option<Instant>,
     visible: bool,
 }
@@ -305,7 +314,11 @@ impl PopupRenderer {
             theme,
             surface: None,
             popup: None,
+            viewport: None,
+            fractional_scale: None,
             buffer: None,
+            scale_120: DEFAULT_SCALE_120,
+            last_content: None,
             hide_deadline: None,
             visible: false,
         }
@@ -339,6 +352,13 @@ impl PopupRenderer {
 
     pub fn hide(&mut self) {
         self.hide_deadline = None;
+        self.last_content = None;
+        if let Some(fs) = self.fractional_scale.take() {
+            fs.destroy();
+        }
+        if let Some(vp) = self.viewport.take() {
+            vp.destroy();
+        }
         if let Some(p) = self.popup.take() {
             p.destroy();
         }
@@ -351,16 +371,21 @@ impl PopupRenderer {
         self.visible = false;
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn show<D>(
         &mut self,
         content: &PopupContent,
         compositor: &WlCompositor,
         shm: &WlShm,
         im: &ZwpInputMethodV2,
+        viewporter: Option<&WpViewporter>,
+        fractional_scale_mgr: Option<&WpFractionalScaleManagerV1>,
         qh: &QueueHandle<D>,
     ) where
         D: wayland_client::Dispatch<WlSurface, ()>
             + wayland_client::Dispatch<ZwpInputPopupSurfaceV2, ()>
+            + wayland_client::Dispatch<WpViewport, ()>
+            + wayland_client::Dispatch<WpFractionalScaleV1, ()>
             + wayland_client::Dispatch<wayland_client::protocol::wl_shm_pool::WlShmPool, ()>
             + wayland_client::Dispatch<WlBuffer, ()>
             + 'static,
@@ -386,21 +411,33 @@ impl PopupRenderer {
             }
         }
 
-        let Ok((width_logical, height_logical, rgba_bytes)) =
-            render_capsule_argb(&self.theme, content)
-        else {
-            return;
-        };
-
         if self.surface.is_none() || self.popup.is_none() {
             let surf = compositor.create_surface(qh, ());
             let pop = im.get_input_popup_surface(&surf, qh, ());
+            if let Some(vp_mgr) = viewporter {
+                self.viewport = Some(vp_mgr.get_viewport(&surf, qh, ()));
+            }
+            if let Some(fs_mgr) = fractional_scale_mgr {
+                self.fractional_scale = Some(fs_mgr.get_fractional_scale(&surf, qh, ()));
+            }
             self.surface = Some(surf);
             self.popup = Some(pop);
         }
 
-        let width_px = width_logical * BUFFER_SCALE;
-        let height_px = height_logical * BUFFER_SCALE;
+        let use_viewport = self.viewport.is_some();
+        let effective_scale_120 = if use_viewport {
+            self.scale_120.max(120)
+        } else {
+            // Integer-scale fallback when compositor does not advertise wp_viewporter
+            ((self.scale_120 + 60) / 120).max(1) * 120
+        };
+
+        let Ok((width_logical, height_logical, width_px, height_px, rgba_bytes)) =
+            render_capsule_argb(&self.theme, content, effective_scale_120)
+        else {
+            return;
+        };
+
         let stride = width_px * 4;
 
         let Ok(fd) = create_shm_fd(&rgba_bytes) else {
@@ -412,7 +449,14 @@ impl PopupRenderer {
         pool.destroy();
 
         if let Some(ref surf) = self.surface {
-            surf.set_buffer_scale(BUFFER_SCALE);
+            if let Some(ref vp) = self.viewport {
+                // Exact 1:1 physical-pixel rendering via wp_fractional_scale_v1 + wp_viewporter
+                surf.set_buffer_scale(1);
+                vp.set_destination(width_logical, height_logical);
+            } else {
+                let int_scale = (effective_scale_120 / 120).max(1) as i32;
+                surf.set_buffer_scale(int_scale);
+            }
             surf.attach(Some(&new_buf), 0, 0);
             surf.damage_buffer(0, 0, width_px, height_px);
             surf.commit();
@@ -420,6 +464,7 @@ impl PopupRenderer {
         if let Some(old) = self.buffer.replace(new_buf) {
             old.destroy();
         }
+        self.last_content = Some(content.clone());
         self.visible = true;
     }
 }
@@ -640,8 +685,14 @@ fn draw_keycap(cr: &Context, theme: &ThemeConfig, x: f64, center_y: f64, label: 
     kw
 }
 
-/// Renders the borderless 1-line capsule into premultiplied ARGB8888 pixels at 2x HiDPI scale.
-fn render_capsule_argb(theme: &ThemeConfig, content: &PopupContent) -> Result<(i32, i32, Vec<u8>)> {
+/// Renders the borderless 1-line capsule into premultiplied ARGB8888 pixels at the exact
+/// fractional Wayland scale (`scale_120 / 120.0`, e.g. `160/120 = 1.333x`, `150/120 = 1.25x`).
+fn render_capsule_argb(
+    theme: &ThemeConfig,
+    content: &PopupContent,
+    scale_120: u32,
+) -> Result<(i32, i32, i32, i32, Vec<u8>)> {
+    let scale_f = (scale_120 as f64 / 120.0).clamp(1.0, 4.0);
     let scratch = ImageSurface::create(Format::ARgb32, 1, 1)?;
     let mcr = Context::new(&scratch)?;
 
@@ -652,7 +703,7 @@ fn render_capsule_argb(theme: &ThemeConfig, content: &PopupContent) -> Result<(i
 
     let (logical_w, logical_h) = match content {
         PopupContent::Hidden => {
-            return Ok((1, 1, vec![0; 4 * (BUFFER_SCALE * BUFFER_SCALE) as usize]));
+            return Ok((1, 1, 1, 1, vec![0; 4]));
         }
         PopupContent::Segments { segments, .. } => {
             let mut total_w = pad_x * 2.0 + BADGE_SIZE;
@@ -734,15 +785,21 @@ fn render_capsule_argb(theme: &ThemeConfig, content: &PopupContent) -> Result<(i
         }
     };
 
-    // Render crisp 2x HiDPI ARGB8888 surface
-    let mut surface = ImageSurface::create(
-        Format::ARgb32,
-        logical_w * BUFFER_SCALE,
-        logical_h * BUFFER_SCALE,
-    )?;
+    // Render crisp 1:1 physical-pixel ARGB8888 surface at exact fractional scale
+    let phys_w = ((logical_w as f64) * scale_f).round().max(1.0) as i32;
+    let phys_h = ((logical_h as f64) * scale_f).round().max(1.0) as i32;
+    let mut surface = ImageSurface::create(Format::ARgb32, phys_w, phys_h)?;
     {
         let cr = Context::new(&surface)?;
-        cr.scale(BUFFER_SCALE as f64, BUFFER_SCALE as f64);
+        let mut fopts = FontOptions::new()?;
+        fopts.set_antialias(Antialias::Gray);
+        fopts.set_hint_style(HintStyle::Slight);
+        fopts.set_hint_metrics(HintMetrics::On);
+        cr.set_font_options(&fopts);
+        cr.scale(
+            phys_w as f64 / logical_w as f64,
+            phys_h as f64 / logical_h as f64,
+        );
 
         cr.set_operator(cairo::Operator::Clear);
         cr.paint()?;
@@ -966,7 +1023,7 @@ fn render_capsule_argb(theme: &ThemeConfig, content: &PopupContent) -> Result<(i
 
     surface.flush();
     let data = surface.data()?;
-    Ok((logical_w, logical_h, data.to_vec()))
+    Ok((logical_w, logical_h, phys_w, phys_h, data.to_vec()))
 }
 
 #[cfg(test)]
@@ -1005,15 +1062,12 @@ mod tests {
             "语义建议: 予以验证 → 语义验证 (Alt+Return 采纳)",
             true,
         );
-        let (w1, h1, bytes1) = render_capsule_argb(&theme, &content1).unwrap();
+        let (w1, h1, pw1, ph1, bytes1) = render_capsule_argb(&theme, &content1, 160).unwrap();
         assert!(w1 > 100 && h1 > 20);
-        assert_eq!(
-            bytes1.len(),
-            (w1 * BUFFER_SCALE * h1 * BUFFER_SCALE * 4) as usize
-        );
+        assert_eq!(bytes1.len(), (pw1 * ph1 * 4) as usize);
         assert!(bytes1.iter().any(|&b| b != 0));
 
-        let (w2, h2, bytes2) = render_capsule_argb(
+        let (w2, h2, pw2, ph2, bytes2) = render_capsule_argb(
             &theme,
             &PopupContent::Candidates {
                 preedit: "yijianchehui".into(),
@@ -1039,13 +1093,11 @@ mod tests {
                 page_label: Some("1/3".into()),
                 show_page_keys: true,
             },
+            150,
         )
         .unwrap();
         assert!(w2 > 140 && h2 > 20);
-        assert_eq!(
-            bytes2.len(),
-            (w2 * BUFFER_SCALE * h2 * BUFFER_SCALE * 4) as usize
-        );
+        assert_eq!(bytes2.len(), (pw2 * ph2 * 4) as usize);
         assert!(bytes2.iter().any(|&b| b != 0));
     }
 }
