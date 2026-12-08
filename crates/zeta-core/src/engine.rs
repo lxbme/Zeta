@@ -3275,4 +3275,99 @@ mod tests {
         let out_smart = type_str(&mut engine, "nihao.");
         assert_eq!(out_smart, "你好。");
     }
+
+    #[test]
+    fn uppercase_prefix_mixed_pinyin_triggers_in_stream_and_preedit_modes() {
+        for mode in [InputMode::StreamReplace, InputMode::PreeditPopup] {
+            let mut cfg = ZetaConfig::default();
+            cfg.general.input_mode = mode;
+            let mut engine = ZetaEngine::new(
+                cfg,
+                Arc::new(MockPinyinEngine::default()),
+                Arc::new(MemoryStore::open_in_memory().unwrap()),
+            );
+            engine.set_window(WindowInfo {
+                app_class: "com.t3tools.T3Code".into(),
+                app_title: "为项目挑选合适域名".into(),
+            });
+
+            // Exact reported scenario: `zetatype.com ` + Chinese + `DNSfuwu `
+            let mut field = String::from("zetatype.com 的");
+            engine.ctx.observe_committed(&field);
+            for ch in "DNSfuwu ".chars() {
+                let ev = if ch == ' ' {
+                    KeyEvent::special(keysym::SPACE, KeyModifiers::none())
+                } else {
+                    KeyEvent::from_char(ch)
+                };
+                match engine.process_key(&ev, Some(&field)) {
+                    EngineAction::PassThrough { .. } => field.push(ch),
+                    EngineAction::Commit {
+                        text,
+                        delete_before_chars,
+                        ..
+                    } => {
+                        for _ in 0..delete_before_chars {
+                            field.pop();
+                        }
+                        field.push_str(&text);
+                    }
+                    EngineAction::UpdatePreedit { .. } => {}
+                }
+            }
+            assert_eq!(
+                field, "zetatype.com 的DNS 服务",
+                "DNSfuwu failed to trigger in mode {mode:?}"
+            );
+
+            // Alt+Backspace undo-flip still recovers raw `DNSfuwu` cleanly
+            let alt_bs = KeyEvent::special(
+                keysym::BACKSPACE,
+                KeyModifiers {
+                    alt: true,
+                    ..Default::default()
+                },
+            );
+            match engine.process_key(&alt_bs, Some(&field)) {
+                EngineAction::Commit {
+                    text,
+                    delete_before_chars,
+                    is_undo_flip,
+                    ..
+                } => {
+                    assert!(is_undo_flip);
+                    for _ in 0..delete_before_chars {
+                        field.pop();
+                    }
+                    field.push_str(&text);
+                }
+                other => panic!("expected Alt+Backspace undo in {mode:?}, got {other:?}"),
+            }
+            assert_eq!(field, "zetatype.com 的DNSfuwu");
+
+            // Fresh line: verify unknown acronyms, mixed-case brands, and PascalCase code identifiers
+            engine.set_window(WindowInfo {
+                app_class: "firefox".into(),
+                app_title: "Chat".into(),
+            });
+            assert_eq!(type_str(&mut engine, "XYZfuwu "), "XYZ 服务");
+            engine.ctx.line_buf.reset_line();
+            assert_eq!(type_str(&mut engine, "VSCodepeizhi "), "VSCode 配置");
+            engine.ctx.line_buf.reset_line();
+            assert_eq!(type_str(&mut engine, "macOSpeizhi "), "macOS 配置");
+            engine.ctx.line_buf.reset_line();
+            assert_eq!(type_str(&mut engine, "iOSkaifa "), "iOS 开发");
+
+            // PascalCase identifiers and pure acronyms stay untouched English
+            engine.ctx.line_buf.reset_line();
+            let code_out = type_str(&mut engine, "HTTPCode ");
+            assert_eq!(code_out.trim_end(), "HTTPCode", "HTTPCode broke in {mode:?}");
+            engine.ctx.line_buf.reset_line();
+            let data_out = type_str(&mut engine, "JSONData ");
+            assert_eq!(data_out.trim_end(), "JSONData", "JSONData broke in {mode:?}");
+            engine.ctx.line_buf.reset_line();
+            let dns_out = type_str(&mut engine, "DNS ");
+            assert_eq!(dns_out.trim_end(), "DNS", "DNS broke in {mode:?}");
+        }
+    }
 }
