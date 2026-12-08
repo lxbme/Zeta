@@ -29,6 +29,11 @@ jobs:
       - name: Run workspace unit tests
         run: cargo test --workspace
 
+      - name: Verify no-rime feature builds (cross-platform fallback)
+        run: |
+          cargo check -p zeta-daemon --no-default-features
+          cargo check -p zeta-cli --no-default-features
+
       - name: Build release binaries
         run: cargo build --release
 
@@ -36,6 +41,34 @@ jobs:
         run: |
           ./target/release/zeta-cli --mock-pinyin bench -f benchmarks/cases.json
           ./target/release/zeta-cli --mock-pinyin bench -f benchmarks/cases_phase2.json --stream
+
+  windows-core-check:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Test cross-platform core, LLM, and Named Pipe IPC on Windows
+        run: |
+          cargo test -p zeta-core -p zeta-llm
+          cargo test -p zeta-protocol --features tokio-ipc
+
+      - name: Test zeta-daemon and zeta-cli on Windows (mock pinyin)
+        run: |
+          cargo test -p zeta-daemon --no-default-features
+          cargo test -p zeta-cli --no-default-features
+
+      - name: Check Tauri GUI Rust backend on Windows
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force apps/zeta-gui/dist | Out-Null
+          Set-Content -Path apps/zeta-gui/dist/index.html -Value "<!doctype html>"
+          cargo check --manifest-path apps/zeta-gui/src-tauri/Cargo.toml
 
   gui-frontend-check:
     runs-on: ubuntu-latest

@@ -1,6 +1,14 @@
+mod assets;
+#[cfg(unix)]
 mod hyprland;
+#[cfg(unix)]
+mod niri;
 mod sidecar;
+#[cfg(unix)]
+mod sway;
 mod window;
+#[cfg(target_os = "linux")]
+mod wlr_toplevel;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -10,9 +18,10 @@ use std::time::{Duration, Instant, SystemTime};
 use anyhow::{Context, Result};
 use clap::Parser;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex, RwLock, mpsc};
 use tokio::task::AbortHandle;
+#[cfg(feature = "rime")]
+use zeta_core::auto_detect_rime_assets;
 use zeta_core::{
     EngineAction, EnglishLexicon, KeyEvent, LlmProfile, LlmStrategy, MemoryStore,
     MockPinyinEngine, PinyinEngine, SemanticApplyMode, TelemetryStore, ThemeConfig, WindowInfo,
@@ -20,13 +29,17 @@ use zeta_core::{
     find_llama_server_bin, keysym,
 };
 use zeta_llm::{LlmClient, LlmError};
+use zeta_protocol::ipc::{AsyncIpcListener, AsyncIpcStream};
 use zeta_protocol::{
-    CheckSeverity, ConfigSummary, DaemonRequest, DaemonResponse, DoctorCheck, DoctorReport,
-    LlmProfileDto, LlmProfileUpsert, LocalBackendMode, MemoryEntryDto, ModelStatusDto,
-    ModelsOverviewDto, PROTOCOL_VERSION, ProfileProbeResult, RuntimeConfigPatch,
+    AssetInstallKind, CheckSeverity, ConfigSummary, DaemonRequest, DaemonResponse, DoctorCheck,
+    DoctorReport, LlmProfileDto, LlmProfileUpsert, LocalBackendMode, MemoryEntryDto,
+    ModelStatusDto, ModelsOverviewDto, PROTOCOL_VERSION, ProfileProbeResult, RuntimeBackend,
+    RuntimeConfigPatch,
 };
+#[cfg(feature = "rime")]
 use zeta_rime::RimePinyinEngine;
 
+use crate::assets::ManagedAssetInstaller;
 use crate::sidecar::ManagedLlamaSidecar;
 use crate::window::{WindowTracker, detect_window_tracker};
 
@@ -83,6 +96,7 @@ struct DaemonState {
     memory: Arc<MemoryStore>,
     telemetry: Arc<TelemetryStore>,
     sidecar: Arc<ManagedLlamaSidecar>,
+    assets: Arc<ManagedAssetInstaller>,
     window_tracker: Arc<dyn WindowTracker>,
     active_window: Arc<RwLock<WindowInfo>>,
     sessions: Mutex<HashMap<String, SessionEntry>>,
@@ -121,6 +135,7 @@ impl DaemonState {
             semantic_idle_ms: rt.config.llm.semantic_verifier.idle_ms,
             daily_max_requests: rt.config.llm.semantic_verifier.daily_max_requests,
             daily_max_cost_usd: rt.config.llm.semantic_verifier.daily_max_cost_usd,
+            onboarding_completed: rt.config.general.onboarding_completed,
             last_reload_error: rt.last_reload_error.clone(),
             reload_count: rt.reload_count,
         }
@@ -521,6 +536,9 @@ impl DaemonState {
         if let Some(max_cost) = patch.daily_max_cost_usd {
             next_cfg.llm.semantic_verifier.daily_max_cost_usd = max_cost.max(0.0);
         }
+        if let Some(done) = patch.onboarding_completed {
+            next_cfg.general.onboarding_completed = done;
+        }
         next_cfg.validate()?;
 
         if persist {
@@ -875,17 +893,40 @@ async fn main() -> Result<()> {
         tracing::info!("using mock pinyin engine");
         Arc::new(MockPinyinEngine::default())
     } else {
-        let user_dir = config.resolved_rime_user_dir();
-        match RimePinyinEngine::new(
-            &config.general.rime_shared_data_dir,
-            &user_dir,
-            &config.general.rime_schema,
-        ) {
-            Ok(engine) => Arc::new(engine),
-            Err(e) => {
-                tracing::warn!(error = %e, "failed to initialize librime, falling back to mock pinyin");
-                Arc::new(MockPinyinEngine::default())
+        #[cfg(feature = "rime")]
+        {
+            let user_dir = config.resolved_rime_user_dir();
+            let configured_schema = config
+                .general
+                .rime_shared_data_dir
+                .join(format!("{}.schema.yaml", config.general.rime_schema));
+            let (shared_dir, schema_name) = if configured_schema.exists() {
+                (
+                    config.general.rime_shared_data_dir.clone(),
+                    config.general.rime_schema.clone(),
+                )
+            } else {
+                let (detected_dir, detected_schema) = auto_detect_rime_assets();
+                tracing::info!(
+                    configured = %configured_schema.display(),
+                    detected_dir = %detected_dir.display(),
+                    detected_schema = %detected_schema,
+                    "configured Rime schema not found; using auto-detected Rime dictionary"
+                );
+                (detected_dir, detected_schema)
+            };
+            match RimePinyinEngine::new(&shared_dir, &user_dir, &schema_name) {
+                Ok(engine) => Arc::new(engine),
+                Err(e) => {
+                    tracing::warn!(error = %e, "failed to initialize librime, falling back to mock pinyin");
+                    Arc::new(MockPinyinEngine::default())
+                }
             }
+        }
+        #[cfg(not(feature = "rime"))]
+        {
+            tracing::warn!("built without `rime` feature; falling back to mock pinyin");
+            Arc::new(MockPinyinEngine::default())
         }
     };
 
@@ -894,6 +935,7 @@ async fn main() -> Result<()> {
     let stats_path = config.resolved_stats_path();
     let telemetry = Arc::new(TelemetryStore::open(Some(stats_path)));
     let sidecar = Arc::new(ManagedLlamaSidecar::new());
+    let assets = Arc::new(ManagedAssetInstaller::new());
     let lexicon = Arc::new(EnglishLexicon::from_config(&config));
     let mut init_llm_cfg = config.llm.clone();
     if init_llm_cfg.active_profile == "managed_local" {
@@ -925,6 +967,7 @@ async fn main() -> Result<()> {
         memory,
         telemetry,
         sidecar,
+        assets,
         window_tracker,
         active_window,
         sessions: Mutex::new(HashMap::new()),
@@ -948,17 +991,10 @@ async fn main() -> Result<()> {
         }
     }
 
-    if let Some(parent) = socket_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    if socket_path.exists() {
-        let _ = std::fs::remove_file(&socket_path);
-    }
-
-    let listener = UnixListener::bind(&socket_path)
-        .with_context(|| format!("binding unix socket {}", socket_path.display()))?;
+    let mut listener = AsyncIpcListener::bind(&socket_path)
+        .with_context(|| format!("binding IPC endpoint {}", socket_path.display()))?;
     tracing::info!(
-        socket = %socket_path.display(),
+        endpoint = %socket_path.display(),
         protocol_version = PROTOCOL_VERSION,
         pinyin = state.pinyin.name(),
         tracker = state.window_tracker.name(),
@@ -970,7 +1006,7 @@ async fn main() -> Result<()> {
         tokio::select! {
             accept_res = listener.accept() => {
                 match accept_res {
-                    Ok((stream, _)) => {
+                    Ok(stream) => {
                         let st = state.clone();
                         tokio::spawn(async move {
                             if let Err(e) = handle_connection(stream, st).await {
@@ -979,7 +1015,7 @@ async fn main() -> Result<()> {
                         });
                     }
                     Err(e) => {
-                        tracing::error!(error = %e, "socket accept failed");
+                        tracing::error!(error = %e, "IPC accept failed");
                     }
                 }
             }
@@ -992,12 +1028,12 @@ async fn main() -> Result<()> {
 
     state.sidecar.stop().await;
     state.telemetry.flush();
-    let _ = std::fs::remove_file(&socket_path);
+    listener.cleanup();
     Ok(())
 }
 
-async fn handle_connection(stream: UnixStream, state: Arc<DaemonState>) -> Result<()> {
-    let (reader, mut writer) = stream.into_split();
+async fn handle_connection(stream: AsyncIpcStream, state: Arc<DaemonState>) -> Result<()> {
+    let (reader, mut writer) = tokio::io::split(stream);
     let mut lines = BufReader::new(reader).lines();
 
     while let Some(line) = lines.next_line().await? {
@@ -1255,6 +1291,46 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
         DaemonRequest::ProbeLlmProfile { name } => DaemonResponse::ProfileProbe {
             result: state.probe_llm_profile(&name).await,
         },
+        DaemonRequest::GetAssets => {
+            let cfg = state.runtime.read().await.config.clone();
+            DaemonResponse::Assets {
+                status: state.assets.status(&cfg, state.pinyin.name()).await,
+            }
+        }
+        DaemonRequest::InstallRimeDict {
+            include_wanxiang,
+            mirror,
+        } => {
+            let m = mirror.unwrap_or(state.runtime.read().await.config.llm.managed_local.mirror);
+            match state
+                .assets
+                .start_rime_dict_install(include_wanxiang, m, state.config_path.clone())
+                .await
+            {
+                Ok(detail) => DaemonResponse::AssetTaskStarted {
+                    kind: AssetInstallKind::RimeDict,
+                    detail,
+                },
+                Err(e) => DaemonResponse::Error {
+                    message: format!("starting rime dictionary install failed: {e:#}"),
+                },
+            }
+        }
+        DaemonRequest::InstallLlamaRuntime { backend } => {
+            match state
+                .assets
+                .start_llama_runtime_install(backend.unwrap_or(RuntimeBackend::Auto))
+                .await
+            {
+                Ok(detail) => DaemonResponse::AssetTaskStarted {
+                    kind: AssetInstallKind::LlamaRuntime,
+                    detail,
+                },
+                Err(e) => DaemonResponse::Error {
+                    message: format!("starting llama-server runtime install failed: {e:#}"),
+                },
+            }
+        }
         DaemonRequest::CloseSession { session_id } => {
             let mut sessions = state.sessions.lock().await;
             if let Some(mut removed) = sessions.remove(&session_id) {

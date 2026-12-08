@@ -143,16 +143,7 @@ impl ZetaTray {
     }
 
     fn launch_gui(&self) {
-        let mut candidates = Vec::new();
-        if let Ok(home) = std::env::var("HOME") {
-            candidates.push(PathBuf::from(home).join(".local/bin/zeta-gui"));
-        }
-        candidates.push(PathBuf::from("zeta-gui"));
-
-        for bin in candidates {
-            if bin.is_absolute() && !bin.exists() {
-                continue;
-            }
+        if let Some(bin) = zeta_core::find_companion_binary("zeta-gui") {
             match Command::new(&bin)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -160,10 +151,22 @@ impl ZetaTray {
                 .spawn()
             {
                 Ok(_) => return,
-                Err(e) => tracing::debug!(bin = %bin.display(), error = %e, "failed to launch zeta-gui"),
+                Err(e) => {
+                    tracing::warn!(bin = %bin.display(), error = %e, "failed to launch zeta-gui");
+                }
             }
         }
-        tracing::warn!("zeta-gui binary not found in ~/.local/bin or PATH");
+        tracing::warn!("zeta-gui binary not found (install zeta-ime-gui or use zeta-cli)");
+        let _ = Command::new("notify-send")
+            .args([
+                "--app-name=Zeta",
+                "未安装 Zeta 控制中心 (zeta-gui)",
+                "请安装 zeta-ime-gui 软件包，或使用 `zeta-cli` 管理设置。",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
     }
 }
 

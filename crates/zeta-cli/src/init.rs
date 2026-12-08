@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use zeta_core::{InputMode, ThemeConfig, ZetaConfig};
+use zeta_core::{InputMode, ThemeConfig, ZetaConfig, find_companion_binary};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -36,7 +36,7 @@ pub fn run_init(config: &ZetaConfig, config_path: Option<PathBuf>, check_only: b
     // 1. config.toml
     let cfg_path = config_path
         .or_else(ZetaConfig::default_config_path)
-        .unwrap_or_else(|| PathBuf::from("/tmp/zeta-config.toml"));
+        .unwrap_or_else(|| std::env::temp_dir().join("zeta-config.toml"));
     if cfg_path.exists() {
         steps.push(InitStep {
             id: "config_toml".into(),
@@ -186,58 +186,102 @@ pub fn run_init(config: &ZetaConfig, config_path: Option<PathBuf>, check_only: b
         });
     }
 
-    // 5. Fcitx5 addon binary (Linux)
-    let addon_candidates = [
-        dirs::data_local_dir().map(|d| d.join("fcitx5/addon/zeta.conf")),
-        Some(PathBuf::from("/usr/lib/fcitx5/libzeta.so")),
-        dirs::home_dir().map(|h| h.join(".local/lib/fcitx5/libzeta.so")),
-    ];
-    let addon_found = addon_candidates
-        .into_iter()
-        .flatten()
-        .find(|p| p.exists());
-    if let Some(p) = addon_found {
-        steps.push(InitStep {
-            id: "fcitx5_addon".into(),
-            path: p.display().to_string(),
-            status: InitStepStatus::Present,
-            detail: "Fcitx5 Zeta frontend addon installed".into(),
-            hint: None,
-        });
-    } else {
-        steps.push(InitStep {
-            id: "fcitx5_addon".into(),
-            path: "~/.local/lib/fcitx5/libzeta.so".into(),
-            status: InitStepStatus::Missing,
-            detail: "Fcitx5 frontend addon not detected".into(),
-            hint: Some("Build and install frontends/fcitx5-zeta via CMake.".into()),
-        });
-    }
-
-    // 6. systemd user unit (Linux)
-    if let Some(cfg_dir) = dirs::config_dir() {
-        let unit_path = cfg_dir.join("systemd/user/zeta-daemon.service");
-        if unit_path.exists() {
+    // 5. Native IME frontend (Linux Wayland)
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(p) = find_companion_binary("zeta-wayland") {
             steps.push(InitStep {
-                id: "systemd_service".into(),
-                path: unit_path.display().to_string(),
+                id: "wayland_frontend".into(),
+                path: p.display().to_string(),
                 status: InitStepStatus::Present,
-                detail: "User systemd service unit installed".into(),
+                detail: "Standalone native Wayland IME frontend (zeta-wayland) installed".into(),
                 hint: None,
             });
         } else {
             steps.push(InitStep {
-                id: "systemd_service".into(),
-                path: unit_path.display().to_string(),
+                id: "wayland_frontend".into(),
+                path: "/usr/bin/zeta-wayland".into(),
                 status: InitStepStatus::Missing,
-                detail: "User systemd service unit not installed".into(),
-                hint: Some("Install zeta-daemon.service into ~/.config/systemd/user/ and enable it.".into()),
+                detail: "zeta-wayland binary not found in sibling dir, PATH, or ~/.local/bin".into(),
+                hint: Some(
+                    "Install the `zeta-ime` package or build `cargo build --release -p zeta-wayland`."
+                        .into(),
+                ),
             });
         }
     }
 
+    // 5b. Desktop Control Center GUI (optional split package `zeta-ime-gui`)
+    if let Some(p) = find_companion_binary("zeta-gui") {
+        steps.push(InitStep {
+            id: "zeta_gui".into(),
+            path: p.display().to_string(),
+            status: InitStepStatus::Present,
+            detail: "Zeta Desktop Control Center (zeta-gui) installed".into(),
+            hint: None,
+        });
+    } else {
+        steps.push(InitStep {
+            id: "zeta_gui".into(),
+            path: "/usr/bin/zeta-gui".into(),
+            status: InitStepStatus::Missing,
+            detail: "Zeta Desktop Control Center not installed (optional)".into(),
+            hint: Some(
+                "Install the optional `zeta-ime-gui` package to manage settings/themes/models visually."
+                    .into(),
+            ),
+        });
+    }
+
+    // 6. systemd user units (Linux: system `/usr/lib/systemd/user` or user `~/.config/systemd/user`)
+    #[cfg(target_os = "linux")]
+    {
+        let sys_daemon = PathBuf::from("/usr/lib/systemd/user/zeta-daemon.service");
+        let sys_wayland = PathBuf::from("/usr/lib/systemd/user/zeta-wayland.service");
+        let user_dir = dirs::config_dir().map(|d| d.join("systemd/user"));
+        let user_daemon = user_dir.as_ref().map(|d| d.join("zeta-daemon.service"));
+        let user_wayland = user_dir.as_ref().map(|d| d.join("zeta-wayland.service"));
+
+        let daemon_unit = [Some(sys_daemon), user_daemon]
+            .into_iter()
+            .flatten()
+            .find(|p| p.exists());
+        let wayland_unit = [Some(sys_wayland), user_wayland]
+            .into_iter()
+            .flatten()
+            .find(|p| p.exists());
+
+        match (daemon_unit, wayland_unit) {
+            (Some(d), Some(_)) => {
+                steps.push(InitStep {
+                    id: "systemd_service".into(),
+                    path: d.display().to_string(),
+                    status: InitStepStatus::Present,
+                    detail: "systemd user units (zeta-daemon + zeta-wayland) installed".into(),
+                    hint: None,
+                });
+            }
+            _ => {
+                steps.push(InitStep {
+                    id: "systemd_service".into(),
+                    path: "/usr/lib/systemd/user/zeta-daemon.service".into(),
+                    status: InitStepStatus::Missing,
+                    detail: "systemd user units not fully installed (optional)".into(),
+                    hint: Some(
+                        "Install via AUR (`zeta-ime`) or tarball `install.sh`, then run `systemctl --user enable --now zeta-daemon zeta-wayland`."
+                            .into(),
+                    ),
+                });
+            }
+        }
+    }
+
     let ready = steps.iter().all(|s| {
-        s.status != InitStepStatus::Missing || s.id == "wanxiang_gram" || s.id == "systemd_service"
+        s.status != InitStepStatus::Missing
+            || matches!(
+                s.id.as_str(),
+                "wanxiang_gram" | "systemd_service" | "zeta_gui"
+            )
     });
     Ok(InitReport {
         ready,

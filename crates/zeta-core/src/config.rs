@@ -87,20 +87,64 @@ pub struct GeneralConfig {
     pub stream_fallback_apps: Vec<String>,
     /// Window (ms) after an in-place stream replacement during which `Tab` cycles homophones.
     pub stream_cycle_window_ms: u64,
+    /// Whether the first-run GUI onboarding wizard has been completed or dismissed.
+    pub onboarding_completed: bool,
 }
 
 impl Default for GeneralConfig {
     fn default() -> Self {
+        let (rime_shared_data_dir, rime_schema) = auto_detect_rime_assets();
         Self {
             socket_path: None,
             memory_db_path: None,
-            rime_schema: "pinyin_simp".to_string(),
-            rime_shared_data_dir: PathBuf::from("/usr/share/rime-data"),
+            rime_schema,
+            rime_shared_data_dir,
             rime_user_data_dir: None,
             input_mode: InputMode::PreeditPopup,
             stream_fallback_apps: Vec::new(),
             stream_cycle_window_ms: 4_000,
+            onboarding_completed: false,
         }
+    }
+}
+
+pub fn default_rime_ice_dir() -> PathBuf {
+    if let Some(data_dir) = dirs::data_local_dir() {
+        return data_dir.join("zeta").join("rime-ice");
+    }
+    std::env::temp_dir().join("zeta-rime-ice")
+}
+
+/// Auto-detects the best installed Rime dictionary directory and schema:
+/// 1. Zeta-managed `~/.local/share/zeta/rime-ice` (`rime_ice`)
+/// 2. System `/usr/share/rime-data` (`rime_ice` if installed, else `pinyin_simp`)
+/// 3. Fallback default path (`pinyin_simp`)
+pub fn auto_detect_rime_assets() -> (PathBuf, String) {
+    let user_ice = default_rime_ice_dir();
+    if user_ice.join("rime_ice.schema.yaml").exists() {
+        return (user_ice, "rime_ice".to_string());
+    }
+    let sys_dir = default_rime_shared_data_dir();
+    if sys_dir.join("rime_ice.schema.yaml").exists() {
+        return (sys_dir, "rime_ice".to_string());
+    }
+    if sys_dir.join("pinyin_simp.schema.yaml").exists() {
+        return (sys_dir, "pinyin_simp".to_string());
+    }
+    (sys_dir, "pinyin_simp".to_string())
+}
+
+fn default_rime_shared_data_dir() -> PathBuf {
+    #[cfg(unix)]
+    {
+        PathBuf::from("/usr/share/rime-data")
+    }
+    #[cfg(windows)]
+    {
+        if let Some(data_dir) = dirs::data_local_dir() {
+            return data_dir.join("zeta").join("rime-data");
+        }
+        std::env::temp_dir().join("zeta-rime-data")
     }
 }
 
@@ -504,19 +548,37 @@ impl ZetaConfig {
 
     pub fn resolved_stats_path(&self) -> PathBuf {
         if let Some(data_dir) = dirs::data_local_dir() {
-            return data_dir.join("zeta/stats.json");
+            return data_dir.join("zeta").join("stats.json");
         }
-        PathBuf::from("/tmp/zeta-stats.json")
+        std::env::temp_dir().join("zeta-stats.json")
     }
 
     pub fn resolved_socket_path(&self) -> PathBuf {
         if let Some(ref p) = self.general.socket_path {
             return p.clone();
         }
-        if let Ok(runtime) = std::env::var("XDG_RUNTIME_DIR") {
-            return PathBuf::from(runtime).join("zeta.sock");
+        #[cfg(unix)]
+        {
+            if let Ok(runtime) = std::env::var("XDG_RUNTIME_DIR") {
+                return PathBuf::from(runtime).join("zeta.sock");
+            }
+            std::env::temp_dir().join("zeta.sock")
         }
-        PathBuf::from("/tmp/zeta.sock")
+        #[cfg(windows)]
+        {
+            let suffix = std::env::var("USERNAME")
+                .ok()
+                .map(|u| {
+                    u.chars()
+                        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                        .collect::<String>()
+                })
+                .filter(|s| !s.is_empty());
+            match suffix {
+                Some(user) => PathBuf::from(format!(r"\\.\pipe\zeta-daemon-{user}")),
+                None => PathBuf::from(r"\\.\pipe\zeta-daemon"),
+            }
+        }
     }
 
     pub fn resolved_memory_db_path(&self) -> PathBuf {
@@ -524,9 +586,9 @@ impl ZetaConfig {
             return p.clone();
         }
         if let Some(data_dir) = dirs::data_local_dir() {
-            return data_dir.join("zeta/memory.db");
+            return data_dir.join("zeta").join("memory.db");
         }
-        PathBuf::from("/tmp/zeta-memory.db")
+        std::env::temp_dir().join("zeta-memory.db")
     }
 
     pub fn resolved_user_words_path(&self) -> PathBuf {
@@ -534,9 +596,9 @@ impl ZetaConfig {
             return p.clone();
         }
         if let Some(cfg_dir) = dirs::config_dir() {
-            return cfg_dir.join("zeta/user_words.txt");
+            return cfg_dir.join("zeta").join("user_words.txt");
         }
-        PathBuf::from("/tmp/zeta-user-words.txt")
+        std::env::temp_dir().join("zeta-user-words.txt")
     }
 
     pub fn resolved_rime_user_dir(&self) -> PathBuf {
@@ -544,10 +606,39 @@ impl ZetaConfig {
             return p.clone();
         }
         if let Some(data_dir) = dirs::data_local_dir() {
-            return data_dir.join("zeta/rime-user");
+            return data_dir.join("zeta").join("rime-user");
         }
-        PathBuf::from("/tmp/zeta-rime-user")
+        std::env::temp_dir().join("zeta-rime-user")
     }
+}
+
+/// Locates a companion Zeta executable (e.g. `zeta-gui`, `zeta-wayland`, `zeta-daemon`)
+/// using a consistent package-friendly order:
+/// 1. Same directory as the currently running executable (`/usr/bin`, Windows install dir, etc.)
+/// 2. `PATH`
+/// 3. `~/.local/bin` (user tarball install)
+pub fn find_companion_binary(name: &str) -> Option<PathBuf> {
+    let exe_name = if cfg!(windows) && !name.ends_with(".exe") {
+        format!("{name}.exe")
+    } else {
+        name.to_string()
+    };
+
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(cur) = std::env::current_exe() {
+        if let Some(dir) = cur.parent() {
+            candidates.push(dir.join(&exe_name));
+        }
+    }
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            candidates.push(dir.join(&exe_name));
+        }
+    }
+    if let Some(home) = dirs::home_dir() {
+        candidates.push(home.join(".local").join("bin").join(&exe_name));
+    }
+    candidates.into_iter().find(|p| p.is_file())
 }
 
 #[cfg(test)]

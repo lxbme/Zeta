@@ -1,16 +1,16 @@
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::io::{AsRawFd, OwnedFd, RawFd};
-use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
+use zeta_protocol::ipc::SyncIpcStream;
 use zeta_protocol::{DaemonRequest, DaemonResponse};
 
 /// Persistent synchronous NDJSON client to `zeta-daemon` with automatic fail-open reconnect.
 pub struct DaemonClient {
     socket_path: PathBuf,
-    conn: Option<BufReader<UnixStream>>,
+    conn: Option<BufReader<SyncIpcStream>>,
 }
 
 impl DaemonClient {
@@ -21,9 +21,9 @@ impl DaemonClient {
         }
     }
 
-    fn ensure_connected(&mut self) -> Option<&mut BufReader<UnixStream>> {
+    fn ensure_connected(&mut self) -> Option<&mut BufReader<SyncIpcStream>> {
         if self.conn.is_none() {
-            if let Ok(stream) = UnixStream::connect(&self.socket_path) {
+            if let Ok(stream) = SyncIpcStream::connect(&self.socket_path) {
                 let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
                 let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
                 self.conn = Some(BufReader::new(stream));
@@ -82,7 +82,7 @@ impl PushSubscriber {
             .spawn(move || {
                 let write_fd = wake_write_fd;
                 loop {
-                    match UnixStream::connect(&socket_path) {
+                    match SyncIpcStream::connect(&socket_path) {
                         Ok(mut stream) => {
                             let sub = DaemonRequest::Subscribe {
                                 session_id: session_id.clone(),

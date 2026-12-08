@@ -118,6 +118,42 @@ impl ManagedLlamaSidecar {
         };
 
         let mut cmd = Command::new(&bin);
+        if let Some(bin_dir) = bin.parent() {
+            cmd.current_dir(bin_dir);
+            #[cfg(target_os = "linux")]
+            {
+                let mut val = bin_dir.as_os_str().to_os_string();
+                if let Some(existing) = std::env::var_os("LD_LIBRARY_PATH") {
+                    if !existing.is_empty() {
+                        val.push(":");
+                        val.push(existing);
+                    }
+                }
+                cmd.env("LD_LIBRARY_PATH", val);
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let mut val = bin_dir.as_os_str().to_os_string();
+                if let Some(existing) = std::env::var_os("DYLD_LIBRARY_PATH") {
+                    if !existing.is_empty() {
+                        val.push(":");
+                        val.push(existing);
+                    }
+                }
+                cmd.env("DYLD_LIBRARY_PATH", val);
+            }
+            #[cfg(windows)]
+            {
+                let mut val = bin_dir.as_os_str().to_os_string();
+                if let Some(existing) = std::env::var_os("PATH") {
+                    if !existing.is_empty() {
+                        val.push(";");
+                        val.push(existing);
+                    }
+                }
+                cmd.env("PATH", val);
+            }
+        }
         cmd.arg("--model")
             .arg(&model_path)
             .arg("--host")

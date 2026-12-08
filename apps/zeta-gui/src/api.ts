@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
+  AssetStatusDto,
   ConfigSummary,
   DaemonStatus,
   DoctorReport,
@@ -10,6 +11,7 @@ import type {
   MemoryEntryDto,
   ModelsOverviewDto,
   ProfileProbeResult,
+  RuntimeBackend,
   RuntimeConfigPatch,
   StatsSnapshot,
   ThemeConfig,
@@ -491,5 +493,38 @@ export const api = {
     if (isTauriRuntime()) return invoke<[string, string]>("save_user_words", { content });
     mockWords = content;
     return ["~/.config/zeta/user_words.txt", mockWords];
+  },
+
+  async getAssets(): Promise<AssetStatusDto> {
+    if (isTauriRuntime()) return invoke<AssetStatusDto>("get_assets");
+    return {
+      rime_shared_dir: "~/.local/share/zeta/rime-ice",
+      rime_schema: "rime_ice",
+      rime_schema_ready: true,
+      rime_ice_installed: true,
+      rime_ice_dir: "~/.local/share/zeta/rime-ice",
+      wanxiang_gram_installed: true,
+      wanxiang_gram_path: "~/.local/share/zeta/rime-ice/wanxiang-lts-zh-hans.gram",
+      llama_runtime_installed: false,
+      llama_runtime_dir: "~/.local/share/zeta/runtime/llama.cpp",
+      active_pinyin_engine: "librime",
+    };
+  },
+
+  async installRimeDict(includeWanxiang = true, mirror?: DownloadMirror): Promise<string> {
+    if (isTauriRuntime()) {
+      return invoke<string>("install_rime_dict", {
+        includeWanxiang,
+        mirror: mirror ?? null,
+      });
+    }
+    return "~/.local/share/zeta/rime-ice";
+  },
+
+  async installLlamaRuntime(backend: RuntimeBackend = "auto"): Promise<string> {
+    if (isTauriRuntime()) {
+      return invoke<string>("install_llama_runtime", { backend });
+    }
+    return "~/.local/share/zeta/runtime/llama.cpp";
   },
 };

@@ -120,9 +120,16 @@ pub fn builtin_model_catalog() -> Vec<ModelCatalogEntry> {
 
 pub fn default_models_dir() -> PathBuf {
     if let Some(data) = dirs::data_local_dir() {
-        return data.join("zeta/models");
+        return data.join("zeta").join("models");
     }
-    PathBuf::from("/tmp/zeta-models")
+    std::env::temp_dir().join("zeta-models")
+}
+
+pub fn default_llama_runtime_dir() -> PathBuf {
+    if let Some(data) = dirs::data_local_dir() {
+        return data.join("zeta").join("runtime").join("llama.cpp");
+    }
+    std::env::temp_dir().join("zeta-llama-runtime")
 }
 
 pub fn resolve_model_file(cfg: &ManagedLocalConfig) -> Option<PathBuf> {
@@ -150,16 +157,27 @@ pub fn find_llama_server_bin(cfg: &ManagedLocalConfig) -> Option<PathBuf> {
     }
 
     let mut candidates: Vec<PathBuf> = Vec::new();
+    // 1. Zeta-managed prebuilt runtime directory (~/.local/share/zeta/runtime/llama.cpp/)
+    candidates.push(default_llama_runtime_dir().join(exe_name));
+    // 2. Legacy/custom local sidecar bin dir (~/.local/share/zeta/bin/)
     if let Some(data) = dirs::data_local_dir() {
-        candidates.push(data.join("zeta/bin").join(exe_name));
+        candidates.push(data.join("zeta").join("bin").join(exe_name));
     }
-    if let Some(home) = dirs::home_dir() {
-        candidates.push(home.join(".local/bin").join(exe_name));
+    // 3. Sibling of current executable (bundled install / Windows)
+    if let Ok(cur) = std::env::current_exe() {
+        if let Some(dir) = cur.parent() {
+            candidates.push(dir.join(exe_name));
+        }
     }
+    // 4. System PATH (e.g. Arch `llama.cpp` package)
     if let Ok(path_var) = std::env::var("PATH") {
         for dir in std::env::split_paths(&path_var) {
             candidates.push(dir.join(exe_name));
         }
+    }
+    // 5. User ~/.local/bin fallback
+    if let Some(home) = dirs::home_dir() {
+        candidates.push(home.join(".local").join("bin").join(exe_name));
     }
     candidates.into_iter().find(|p| is_executable_file(p))
 }

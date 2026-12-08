@@ -40,9 +40,22 @@ fn add_include_paths(build: &mut cc::Build, include_paths: &[PathBuf]) {
 fn main() {
     println!("cargo:rerun-if-changed=csrc/rime_shim.c");
     println!("cargo:rerun-if-changed=csrc/rime_shim.h");
+    println!("cargo:rerun-if-env-changed=RIME_DIR");
 
     let mut include_paths = Vec::new();
-    if let Ok(lib) = pkg_config::Config::new().probe("rime") {
+    if let Some(rime_dir) = std::env::var_os("RIME_DIR").map(PathBuf::from) {
+        let inc = rime_dir.join("include");
+        let lib = rime_dir.join("lib");
+        if inc.exists() {
+            include_paths.push(inc);
+        }
+        if lib.exists() {
+            println!("cargo:rustc-link-search=native={}", lib.display());
+        } else {
+            println!("cargo:rustc-link-search=native={}", rime_dir.display());
+        }
+        println!("cargo:rustc-link-lib=rime");
+    } else if let Ok(lib) = pkg_config::Config::new().probe("rime") {
         include_paths = lib.include_paths;
     } else {
         println!("cargo:rustc-link-lib=rime");

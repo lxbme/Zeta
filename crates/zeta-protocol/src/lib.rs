@@ -1,3 +1,5 @@
+pub mod ipc;
+
 use serde::{Deserialize, Serialize};
 use zeta_core::{
     Candidate, CandidateLang, DownloadMirror, EngineAction, InputMode, KeyModifiers,
@@ -29,6 +31,8 @@ pub struct RuntimeConfigPatch {
     pub daily_max_requests: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daily_max_cost_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub onboarding_completed: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -44,6 +48,8 @@ pub struct ConfigSummary {
     pub semantic_idle_ms: u64,
     pub daily_max_requests: u32,
     pub daily_max_cost_usd: f64,
+    #[serde(default)]
+    pub onboarding_completed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_reload_error: Option<String>,
     pub reload_count: u64,
@@ -213,6 +219,56 @@ pub enum LocalBackendMode {
     Disabled,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssetInstallKind {
+    RimeDict,
+    LlamaRuntime,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeBackend {
+    Auto,
+    Vulkan,
+    Cpu,
+}
+
+impl Default for RuntimeBackend {
+    fn default() -> Self {
+        Self::Auto
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AssetTaskProgressDto {
+    pub kind: AssetInstallKind,
+    pub stage: String,
+    pub message: String,
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AssetStatusDto {
+    pub rime_shared_dir: String,
+    pub rime_schema: String,
+    pub rime_schema_ready: bool,
+    pub rime_ice_installed: bool,
+    pub rime_ice_dir: String,
+    pub wanxiang_gram_installed: bool,
+    pub wanxiang_gram_path: String,
+    pub llama_runtime_installed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llama_runtime_path: Option<String>,
+    pub llama_runtime_dir: String,
+    pub active_pinyin_engine: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_task: Option<AssetTaskProgressDto>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum DaemonRequest {
@@ -319,6 +375,17 @@ pub enum DaemonRequest {
     ProbeLlmProfile {
         name: String,
     },
+    GetAssets,
+    InstallRimeDict {
+        #[serde(default = "default_true")]
+        include_wanxiang: bool,
+        #[serde(default)]
+        mirror: Option<DownloadMirror>,
+    },
+    InstallLlamaRuntime {
+        #[serde(default)]
+        backend: Option<RuntimeBackend>,
+    },
 }
 
 fn default_true() -> bool {
@@ -413,6 +480,13 @@ pub enum DaemonResponse {
     },
     ProfileProbe {
         result: ProfileProbeResult,
+    },
+    Assets {
+        status: AssetStatusDto,
+    },
+    AssetTaskStarted {
+        kind: AssetInstallKind,
+        detail: String,
     },
     NoUpdate,
     Ok,

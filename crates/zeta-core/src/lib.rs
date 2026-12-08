@@ -12,7 +12,8 @@ pub mod types;
 
 pub use config::{
     InputMode, KeyCombo, LexiconConfig, LlmConfig, LlmProfile, LlmProviderKind, LlmStrategy,
-    PrivacyConfig, SemanticApplyMode, SemanticVerifierConfig, ZetaConfig,
+    PrivacyConfig, SemanticApplyMode, SemanticVerifierConfig, ZetaConfig, auto_detect_rime_assets,
+    default_rime_ice_dir, find_companion_binary,
 };
 pub use context::{
     ContextTracker, LineContextBuffer, SessionLexicon, classify_window, infer_sub_mode,
@@ -24,7 +25,8 @@ pub use lexicon::EnglishLexicon;
 pub use memory::{MemoryEntry, MemoryRecord, MemoryStore};
 pub use models::{
     DownloadMirror, ManagedLocalConfig, ModelCatalogEntry, builtin_model_catalog,
-    default_models_dir, detect_system_ram_gb, find_llama_server_bin, resolve_model_file,
+    default_llama_runtime_dir, default_models_dir, detect_system_ram_gb, find_llama_server_bin,
+    resolve_model_file,
 };
 pub use pinyin::{MockPinyinEngine, PinyinCandidate, PinyinEngine};
 pub use telemetry::{StatsSnapshot, TelemetryStore, current_utc_day_key, estimate_cloud_cost_usd};

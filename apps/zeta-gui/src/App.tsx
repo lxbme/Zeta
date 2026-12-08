@@ -10,17 +10,20 @@ import {
   RefreshCw,
   RotateCcw,
   SlidersHorizontal,
+  Sparkles,
 } from "lucide-react";
 import logoUrl from "./assets/logo.png";
 import { api, THEME_PRESETS } from "./api";
 import { DiagnosticsView } from "./components/DiagnosticsView";
 import { MemoryView } from "./components/MemoryView";
 import { ModelsView } from "./components/ModelsView";
+import { OnboardingWizard } from "./components/OnboardingWizard";
 import { QuickSetupView } from "./components/QuickSetupView";
 import { TelemetryDashboard } from "./components/TelemetryDashboard";
 import { ThemeView } from "./components/ThemeView";
 import { Button } from "./components/ui/button";
 import type {
+  AssetStatusDto,
   ConfigSummary,
   DaemonStatus,
   DoctorReport,
@@ -31,6 +34,7 @@ import type {
   MemoryEntryDto,
   ModelsOverviewDto,
   ProfileProbeResult,
+  RuntimeBackend,
   RuntimeConfigPatch,
   SemanticApplyMode,
   StatsSnapshot,
@@ -112,6 +116,9 @@ export function App() {
   const [wordsContent, setWordsContent] = useState("");
   const [savedWordsContent, setSavedWordsContent] = useState("");
   const [doctor, setDoctor] = useState<DoctorReport | null>(null);
+  const [assets, setAssets] = useState<AssetStatusDto | null>(null);
+  const [showOnboarding, setShowOnboarding] = useState(false);
+  const [onboardingAutoChecked, setOnboardingAutoChecked] = useState(false);
   const [mirror, setMirror] = useState<DownloadMirror>("hf_mirror");
 
   const [refreshing, setRefreshing] = useState(false);
@@ -130,16 +137,26 @@ export function App() {
   const refreshCore = useCallback(async () => {
     setRefreshing(true);
     try {
-      const [st, sp, md, cfg] = await Promise.all([
+      const [st, sp, md, cfg, ast] = await Promise.all([
         api.getStatus(),
         api.getStats(),
         api.getModels(),
         api.getConfig().catch(() => null),
+        api.getAssets().catch(() => null),
       ]);
       setStatus(st);
       setStats(sp);
       setModels(md);
-      if (cfg) setConfig(cfg);
+      if (cfg) {
+        setConfig(cfg);
+        if (!onboardingAutoChecked) {
+          setOnboardingAutoChecked(true);
+          if (cfg.onboarding_completed === false) {
+            setShowOnboarding(true);
+          }
+        }
+      }
+      if (ast) setAssets(ast);
       setMirror(md.mirror);
       setDaemonError(null);
     } catch (err) {
@@ -182,6 +199,61 @@ export function App() {
     }, 900);
     return () => window.clearInterval(id);
   }, [models?.active_download?.status]);
+
+  useEffect(() => {
+    const stage = assets?.active_task?.stage;
+    if (stage !== "downloading" && stage !== "extracting" && stage !== "resolving") return;
+    const id = window.setInterval(() => {
+      void api
+        .getAssets()
+        .then((next) => {
+          setAssets(next);
+          if (next.active_task?.stage === "completed") {
+            void api.getModels().then(setModels).catch(() => {});
+          }
+        })
+        .catch(() => {});
+    }, 800);
+    return () => window.clearInterval(id);
+  }, [assets?.active_task?.stage]);
+
+  const handleInstallRimeDict = async (includeWanxiang: boolean) => {
+    try {
+      await api.installRimeDict(includeWanxiang, mirror);
+      const ast = await api.getAssets();
+      setAssets(ast);
+      flash("开始后台拉取雾凇拼音词库");
+    } catch (e) {
+      flash(`拉取词库失败: ${String(e)}`, "error");
+    }
+  };
+
+  const handleInstallLlamaRuntime = async (backend: RuntimeBackend = "auto") => {
+    try {
+      await api.installLlamaRuntime(backend);
+      const ast = await api.getAssets();
+      setAssets(ast);
+      flash("开始后台下载 llama-server 运行时");
+    } catch (e) {
+      flash(`下载运行时失败: ${String(e)}`, "error");
+    }
+  };
+
+  const handleApplyThemePreset = async (presetKey: string) => {
+    const preset = THEME_PRESETS[presetKey];
+    if (!preset) return;
+    await handleSaveTheme(preset);
+  };
+
+  const handleCompleteOnboarding = async () => {
+    setShowOnboarding(false);
+    try {
+      await api.updateRuntimeConfig({ onboarding_completed: true }, true);
+      await refreshCore();
+    } catch {
+      // Non-fatal if daemon offline
+    }
+  };
 
   const handleModeChange = async (mode: InputMode) => {
     try {
@@ -499,6 +571,15 @@ export function App() {
             <RefreshCw className="h-3 w-3" />
             热重载配置
           </Button>
+          <Button
+            size="xs"
+            variant="ghost"
+            className="w-full text-[#8e8e98] hover:text-white"
+            onClick={() => setShowOnboarding(true)}
+          >
+            <Sparkles className="h-3 w-3" />
+            首次引导向导
+          </Button>
         </div>
       </aside>
 
@@ -558,10 +639,12 @@ export function App() {
             <ModelsView
               models={models}
               config={config}
+              assets={assets}
               mirror={mirror}
               onMirrorChange={setMirror}
               onSelectBackend={handleSelectBackend}
               onDownload={handleDownloadModel}
+              onInstallRuntime={handleInstallLlamaRuntime}
               onUpdateRuntime={handleUpdateRuntime}
               onUpsertProfile={handleUpsertProfile}
               onDeleteProfile={handleDeleteProfile}
@@ -602,6 +685,24 @@ export function App() {
           )}
         </div>
       </main>
+
+      {showOnboarding && (
+        <OnboardingWizard
+          status={status}
+          assets={assets}
+          models={models}
+          theme={theme}
+          mirror={mirror}
+          onInstallRimeDict={handleInstallRimeDict}
+          onInstallLlamaRuntime={handleInstallLlamaRuntime}
+          onDownloadModel={handleDownloadModel}
+          onSelectBackend={handleSelectBackend}
+          onUpsertProfile={handleUpsertProfile}
+          onProbeProfile={handleProbeProfile}
+          onApplyThemePreset={handleApplyThemePreset}
+          onComplete={handleCompleteOnboarding}
+        />
+      )}
 
       {/* Subtle Floating Toast */}
       {toast && (

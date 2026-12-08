@@ -15,6 +15,7 @@ import {
   XCircle,
 } from "lucide-react";
 import type {
+  AssetStatusDto,
   ConfigSummary,
   DownloadMirror,
   LlmProfileDto,
@@ -23,6 +24,7 @@ import type {
   LocalBackendMode,
   ModelsOverviewDto,
   ProfileProbeResult,
+  RuntimeBackend,
   RuntimeConfigPatch,
   SemanticApplyMode,
 } from "../types";
@@ -35,10 +37,12 @@ import { Tabs, TabsList, TabsTrigger } from "./ui/tabs";
 interface Props {
   models: ModelsOverviewDto | null;
   config: ConfigSummary | null;
+  assets: AssetStatusDto | null;
   mirror: DownloadMirror;
   onMirrorChange: (mirror: DownloadMirror) => void;
   onSelectBackend: (mode: LocalBackendMode, modelId?: string, ollamaProfile?: string) => void;
   onDownload: (modelId: string) => void;
+  onInstallRuntime: (backend?: RuntimeBackend) => Promise<void>;
   onUpdateRuntime: (patch: RuntimeConfigPatch, message?: string) => Promise<void>;
   onUpsertProfile: (
     profile: LlmProfileUpsert,
@@ -223,10 +227,12 @@ function sidecarText(state?: string): { label: string; dot: string } {
 export function ModelsView({
   models,
   config,
+  assets,
   mirror,
   onMirrorChange,
   onSelectBackend,
   onDownload,
+  onInstallRuntime,
   onUpdateRuntime,
   onUpsertProfile,
   onDeleteProfile,
@@ -996,17 +1002,38 @@ export function ModelsView({
                 description={
                   models?.server_bin_found
                     ? models.server_bin_path
-                    : "未在 PATH 中找到 llama-server，请先安装 llama.cpp 或切换为「外部节点」"
+                    : assets?.active_task?.kind === "llama_runtime"
+                      ? assets.active_task.message
+                      : "未检测到 llama-server，可一键拉取官方预编译运行时（自动适配 Vulkan/CPU）"
                 }
               >
-                <span className="flex items-center gap-1.5 text-[12px] text-[#a1a1aa]">
-                  <span
-                    className={`h-1.5 w-1.5 rounded-full ${
-                      models?.server_bin_found ? "bg-emerald-400" : "bg-amber-400"
-                    }`}
-                  />
-                  {models?.server_bin_found ? "已就绪" : "未安装"}
-                </span>
+                {models?.server_bin_found ? (
+                  <span className="flex items-center gap-1.5 text-[12px] text-[#a1a1aa]">
+                    <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+                    已就绪
+                  </span>
+                ) : (
+                  <Button
+                    size="xs"
+                    disabled={
+                      assets?.active_task?.kind === "llama_runtime" &&
+                      (assets.active_task.stage === "downloading" ||
+                        assets.active_task.stage === "extracting" ||
+                        assets.active_task.stage === "resolving")
+                    }
+                    onClick={() => onInstallRuntime("auto")}
+                  >
+                    {assets?.active_task?.kind === "llama_runtime" &&
+                    (assets.active_task.stage === "downloading" ||
+                      assets.active_task.stage === "extracting" ||
+                      assets.active_task.stage === "resolving") ? (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    ) : (
+                      <Download className="h-3 w-3" />
+                    )}
+                    一键安装运行时
+                  </Button>
+                )}
               </SettingsRow>
 
               <SettingsRow
