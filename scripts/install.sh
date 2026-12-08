@@ -682,6 +682,9 @@ EOF
   for unit in zeta-daemon.service zeta-wayland.service; do
     if [[ -f "${CORE_DIR}/systemd/${unit}" ]]; then
       sed "s|@BINDIR@|${BINDIR}|g" "${CORE_DIR}/systemd/${unit}" > "${TMP_DIR}/${unit}"
+      if [[ "${unit}" == "zeta-daemon.service" ]] && ! grep -q '^EnvironmentFile=' "${TMP_DIR}/${unit}"; then
+        sed -i '/^\[Service\]$/a EnvironmentFile=-%h/.config/zeta/secrets.env' "${TMP_DIR}/${unit}"
+      fi
       run_as_install_owner install -m644 "${TMP_DIR}/${unit}" "${SYSTEMD_USER_DIR}/${unit}"
     fi
   done
