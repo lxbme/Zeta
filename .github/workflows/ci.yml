@@ -18,7 +18,7 @@ jobs:
       - name: Install system build dependencies (librime, Wayland, Cairo/Pango)
         run: |
           sudo apt-get update
-          sudo apt-get install -y librime-dev pkg-config cmake g++ libxkbcommon-dev libwayland-dev libcairo2-dev libpango1.0-dev
+          sudo apt-get install -y librime-dev rime-data-pinyin-simp pkg-config cmake g++ libxkbcommon-dev libwayland-dev libcairo2-dev libpango1.0-dev
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
