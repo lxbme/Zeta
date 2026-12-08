@@ -184,17 +184,17 @@ curl -fsSL https://zetatype.com/install.sh | bash -s -- --uninstall
 
 ### Option 2: Manual Linux Release Tarball
 
-Download the latest `v0.1.0` tarballs from [GitHub Releases](https://github.com/lxbme/Zeta/releases):
+Download the latest `v0.1.1` tarballs from [GitHub Releases](https://github.com/lxbme/Zeta/releases):
 
 ```bash
 # 1. Core IME (installs to ~/.local by default; pass --prefix /usr/local for system-wide)
-tar -xzf zeta-v0.1.0-linux-x86_64.tar.gz
-cd zeta-v0.1.0-linux-x86_64
+tar -xzf zeta-v0.1.1-linux-x86_64.tar.gz
+cd zeta-v0.1.1-linux-x86_64
 ./install.sh
 
 # 2. Optional: Desktop Control Center GUI
-tar -xzf zeta-gui-v0.1.0-linux-x86_64.tar.gz
-cd zeta-gui-v0.1.0-linux-x86_64
+tar -xzf zeta-gui-v0.1.1-linux-x86_64.tar.gz
+cd zeta-gui-v0.1.1-linux-x86_64
 ./install.sh
 ```
 

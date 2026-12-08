@@ -2640,7 +2640,7 @@ dependencies = [
 
 [[package]]
 name = "zeta-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -2657,7 +2657,7 @@ dependencies = [
 
 [[package]]
 name = "zeta-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "dirs",
@@ -2669,7 +2669,7 @@ dependencies = [
 
 [[package]]
 name = "zeta-daemon"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -2692,7 +2692,7 @@ dependencies = [
 
 [[package]]
 name = "zeta-llm"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "regex",
@@ -2707,7 +2707,7 @@ dependencies = [
 
 [[package]]
 name = "zeta-protocol"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -2717,7 +2717,7 @@ dependencies = [
 
 [[package]]
 name = "zeta-rime"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "cc",
@@ -2729,7 +2729,7 @@ dependencies = [
 
 [[package]]
 name = "zeta-wayland"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "cairo-rs",
