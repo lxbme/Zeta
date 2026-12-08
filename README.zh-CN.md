@@ -158,7 +158,31 @@ Zeta 采用核心与 GUI 拆包设计，极简终端用户无需安装 WebKit �
 - **`zeta-ime`** *（核心包，零 WebKit 依赖）*：`zeta-daemon`、`zeta-wayland`、`zeta-cli`、systemd 用户服务与示例配置。
 - **`zeta-ime-gui`** *（可选包）*：Tauri v2 桌面控制中心（`zeta-gui`）、桌面入口与图标。
 
-### 方式一：通用 Linux 预编译发布包（推荐）
+### 方式一：一键在线安装（推荐）
+
+自动完成依赖检测、拉取最新 `linux-x86_64` 预编译包并校验 SHA-256、初始化配置、下载雾凇拼音与万象词库，以及启用 systemd 用户服务：
+
+```bash
+curl -fsSL https://zetatype.com/install.sh | bash
+```
+
+常用参数（通过 `| bash -s -- <参数>` 传入，亦可先阅读 [scripts/install.sh](scripts/install.sh) 源码）：
+
+```bash
+# 仅装核心输入法（零 WebKit 依赖）
+curl -fsSL https://zetatype.com/install.sh | bash -s -- --core-only
+
+# 自动通过系统包管理器（pacman / apt / dnf / zypper）补齐缺少的运行库
+curl -fsSL https://zetatype.com/install.sh | bash -s -- --install-deps
+
+# 国内下载镜像加速 / 一键卸载（保留 ~/.config/zeta 与用户数据）
+curl -fsSL https://zetatype.com/install.sh | bash -s -- --mirror https://ghfast.top
+curl -fsSL https://zetatype.com/install.sh | bash -s -- --uninstall
+```
+
+> **可选本地 AI**：装完后直接打开 `zeta-gui` 跟随 3 步向导配置，或在安装时传入 `--with-llm`，也可按下方 CLI 命令按需启用。
+
+### 方式二：手动下载 Linux 预编译发布包
 
 从 [GitHub Releases](https://github.com/lxbme/Zeta/releases) 下载最新 `v0.1.0` 压缩包：
 
@@ -176,7 +200,7 @@ cd zeta-gui-v0.1.0-linux-x86_64
 
 > **运行依赖**：`librime`、`libxkbcommon`、`wayland`、`cairo`、`pango`（若安装 `zeta-gui`，还需 `webkit2gtk-4.1` 与 `gtk3`）。如需卸载，在解压目录执行 `./uninstall.sh`（会保留 `~/.config/zeta` 与用户数据）。
 
-### 方式二：Arch Linux（本地 `makepkg` 拆包安装）
+### 方式三：Arch Linux（本地 `makepkg` 拆包安装）
 
 仓库 [packaging/arch/](packaging/arch/) 已内置预编译包（`zeta-ime-bin` / `zeta-ime-gui-bin`）与源码包（`zeta-ime` / `zeta-ime-gui`）两套 PKGBUILD：
 
@@ -193,7 +217,7 @@ makepkg -p PKGBUILD-bin -si
 makepkg -si
 ```
 
-### 启用与首次配置
+### 手动启用与首次配置（适用于方式二 / 三）
 
 1. **停止其他 Wayland 输入法**（如 `fcitx5` / `ibus`），确保 `zeta-wayland` 独占 `zwp_input_method_v2`。
 2. **初始化配置并启动 systemd 用户服务**：

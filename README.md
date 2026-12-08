@@ -158,7 +158,31 @@ Zeta is split into two lightweight components so headless/minimal users never pu
 - **`zeta-ime`** *(core, zero WebKit deps)*: `zeta-daemon`, `zeta-wayland`, `zeta-cli`, systemd user units, example configs.
 - **`zeta-ime-gui`** *(optional)*: Tauri v2 Desktop Control Center (`zeta-gui`), `.desktop` launcher, icons.
 
-### Option 1: Prebuilt Linux Release Tarball (Recommended)
+### Option 1: One-Line Installer (Recommended)
+
+Automatically verifies system dependencies, downloads the latest `linux-x86_64` release with SHA-256 verification, initializes config, fetches Chinese dictionaries (`rime-ice` + `wanxiang`), and enables systemd user services:
+
+```bash
+curl -fsSL https://zetatype.com/install.sh | bash
+```
+
+Common options (pass via `| bash -s -- <flags>` or inspect [scripts/install.sh](scripts/install.sh) first):
+
+```bash
+# Headless / core only (zero WebKit dependency)
+curl -fsSL https://zetatype.com/install.sh | bash -s -- --core-only
+
+# Auto-install missing runtime libraries (pacman / apt / dnf / zypper)
+curl -fsSL https://zetatype.com/install.sh | bash -s -- --install-deps
+
+# Use a GitHub download mirror prefix, or uninstall later (keeps ~/.config/zeta & user data)
+curl -fsSL https://zetatype.com/install.sh | bash -s -- --mirror https://ghfast.top
+curl -fsSL https://zetatype.com/install.sh | bash -s -- --uninstall
+```
+
+> **Optional local AI**: launch `zeta-gui` for the 3-step Onboarding Wizard, pass `--with-llm` to `install.sh`, or run the `zeta-cli models` commands below.
+
+### Option 2: Manual Linux Release Tarball
 
 Download the latest `v0.1.0` tarballs from [GitHub Releases](https://github.com/lxbme/Zeta/releases):
 
@@ -176,7 +200,7 @@ cd zeta-gui-v0.1.0-linux-x86_64
 
 > **Runtime dependencies**: `librime`, `libxkbcommon`, `wayland`, `cairo`, `pango` (plus `webkit2gtk-4.1` and `gtk3` if installing `zeta-gui`). To uninstall later, run `./uninstall.sh` from the extracted tarball (your `~/.config/zeta` and user data are preserved).
 
-### Option 2: Arch Linux (`makepkg` Split Packages)
+### Option 3: Arch Linux (`makepkg` Split Packages)
 
 Split PKGBUILDs are maintained in [packaging/arch/](packaging/arch/) for both prebuilt binaries (`zeta-ime-bin` / `zeta-ime-gui-bin`) and source builds (`zeta-ime` / `zeta-ime-gui`):
 
@@ -193,7 +217,7 @@ makepkg -p PKGBUILD-bin -si
 makepkg -si
 ```
 
-### Enable & First-Run Setup
+### Manual Enable & First-Run Setup (for Option 2 / 3)
 
 1. **Stop competing Wayland IMEs** (`fcitx5` / `ibus`) so `zeta-wayland` can claim `zwp_input_method_v2`.
 2. **Initialize config and start systemd user services**:

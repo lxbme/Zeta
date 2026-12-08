@@ -93,3 +93,13 @@ jobs:
 
       - name: Type-check and build GUI frontend
         run: pnpm build
+
+  shell-scripts-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate bash syntax and ShellCheck
+        run: |
+          bash -n scripts/install.sh packaging/tarball/install.sh packaging/tarball/uninstall.sh
+          shellcheck scripts/install.sh packaging/tarball/install.sh packaging/tarball/uninstall.sh

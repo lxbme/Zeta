@@ -47,8 +47,10 @@ rm -f \
   "${SHAREDIR}/applications/dev.zeta.ime.desktop" \
   "${SHAREDIR}/icons/hicolor/32x32/apps/zeta.png" \
   "${SHAREDIR}/icons/hicolor/128x128/apps/zeta.png" \
-  "${SHAREDIR}/icons/hicolor/256x256/apps/zeta.png"
-rm -rf "${SHAREDIR}/zeta"
+  "${SHAREDIR}/icons/hicolor/256x256/apps/zeta.png" \
+  "${SHAREDIR}/zeta/config.example.toml" \
+  "${SHAREDIR}/zeta/theme.example.toml"
+rmdir "${SHAREDIR}/zeta" 2>/dev/null || true
 
 if [[ "${TOUCH_SYSTEMD}" -eq 1 ]] && command -v systemctl >/dev/null 2>&1 && [[ "${EUID}" -ne 0 ]]; then
   systemctl --user daemon-reload || true
