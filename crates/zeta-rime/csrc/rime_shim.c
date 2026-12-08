@@ -114,23 +114,62 @@ int zeta_rime_query(
     /* Inspect each candidate's unconsumed raw pinyin suffix (`text_after_selection`)
      * so callers can distinguish full-input candidates from partial-prefix candidates
      * (e.g. `意见` + `chehui` inside `yijianchehui`) without mutating Rime's userdb. */
-    if (count > 0 &&
-        RIME_API_AVAILABLE(api, highlight_candidate) &&
-        RIME_API_AVAILABLE(api, get_candidate_preview) &&
-        RIME_API_AVAILABLE(api, free_candidate_preview)) {
+#if defined(ZETA_HAVE_RIME_HIGHLIGHT_CANDIDATE)
+    if (count > 0 && RIME_API_AVAILABLE(api, highlight_candidate)) {
+#if defined(ZETA_HAVE_RIME_CANDIDATE_PREVIEW)
+        int use_preview_api =
+            RIME_API_AVAILABLE(api, get_candidate_preview) &&
+            RIME_API_AVAILABLE(api, free_candidate_preview);
+#endif
         for (int i = 0; i < count; i++) {
-            if (i > 0) {
-                api->highlight_candidate((RimeSessionId)session, (size_t)i);
+            if (i > 0 && !api->highlight_candidate((RimeSessionId)session, (size_t)i)) {
+                break;
             }
-            RIME_STRUCT(RimeCandidatePreview, pv);
-            if (api->get_candidate_preview((RimeSessionId)session, &pv)) {
-                if (pv.text_after_selection && pv.text_after_selection[0] != '\0') {
-                    out_buf[i].remaining = dup_cstr(pv.text_after_selection);
+#if defined(ZETA_HAVE_RIME_CANDIDATE_PREVIEW)
+            if (use_preview_api) {
+                RIME_STRUCT(RimeCandidatePreview, pv);
+                if (api->get_candidate_preview((RimeSessionId)session, &pv)) {
+                    if (pv.text_after_selection && pv.text_after_selection[0] != '\0') {
+                        out_buf[i].remaining = dup_cstr(pv.text_after_selection);
+                    }
+                    api->free_candidate_preview(&pv);
                 }
-                api->free_candidate_preview(&pv);
+                continue;
+            }
+#endif
+            /* Fallback for librime < 1.18 (headers without RimeCandidatePreview):
+             * after highlighting candidate `i` on a freshly set composition,
+             * `ctx.commit_text_preview` equals `candidate.text` followed by the
+             * unconsumed raw pinyin suffix, and `ctx.composition.preedit + sel_end`
+             * likewise points to the unconsumed suffix. */
+            RIME_STRUCT(RimeContext, ctx);
+            if (api->get_context((RimeSessionId)session, &ctx)) {
+                const char* rem = NULL;
+                if (ctx.commit_text_preview && out_buf[i].text) {
+                    size_t text_len = strlen(out_buf[i].text);
+                    if (strncmp(ctx.commit_text_preview, out_buf[i].text, text_len) == 0 &&
+                        ctx.commit_text_preview[text_len] != '\0') {
+                        rem = ctx.commit_text_preview + text_len;
+                    }
+                }
+                if (!rem &&
+                    ctx.composition.preedit &&
+                    ctx.composition.sel_end >= 0 &&
+                    ctx.composition.sel_end < ctx.composition.length) {
+                    size_t preedit_len = strlen(ctx.composition.preedit);
+                    size_t sel_end = (size_t)ctx.composition.sel_end;
+                    if (sel_end < preedit_len && ctx.composition.preedit[sel_end] != '\0') {
+                        rem = ctx.composition.preedit + sel_end;
+                    }
+                }
+                if (rem) {
+                    out_buf[i].remaining = dup_cstr(rem);
+                }
+                api->free_context(&ctx);
             }
         }
     }
+#endif
 
     api->clear_composition((RimeSessionId)session);
     return count;

@@ -387,7 +387,7 @@ mod tests {
     #[test]
     fn rime_decodes_real_pinyin() {
         let shared = PathBuf::from("/usr/share/rime-data");
-        if !shared.exists() {
+        if !shared.join("pinyin_simp.schema.yaml").exists() {
             return;
         }
         let user = std::env::temp_dir().join("zeta-rime-unit-test");
