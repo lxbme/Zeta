@@ -2,7 +2,7 @@
 
 [package]
 name = "zeta-gui"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Zeta LLM Bilingual IME Desktop Control Center (Tauri v2)"
 

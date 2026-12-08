@@ -9,7 +9,7 @@ on:
       tag:
         description: "Release tag label (used for tarball naming in manual runs)"
         required: false
-        default: "v0.1.0-dev"
+        default: "v0.1.1-dev"
 
 permissions:
   contents: write

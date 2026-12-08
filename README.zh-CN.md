@@ -184,17 +184,17 @@ curl -fsSL https://zetatype.com/install.sh | bash -s -- --uninstall
 
 ### 方式二：手动下载 Linux 预编译发布包
 
-从 [GitHub Releases](https://github.com/lxbme/Zeta/releases) 下载最新 `v0.1.0` 压缩包：
+从 [GitHub Releases](https://github.com/lxbme/Zeta/releases) 下载最新 `v0.1.1` 压缩包：
 
 ```bash
 # 1. 安装核心输入法（默认安装到 ~/.local；传入 --prefix /usr/local 可全局安装）
-tar -xzf zeta-v0.1.0-linux-x86_64.tar.gz
-cd zeta-v0.1.0-linux-x86_64
+tar -xzf zeta-v0.1.1-linux-x86_64.tar.gz
+cd zeta-v0.1.1-linux-x86_64
 ./install.sh
 
 # 2. 可选：安装桌面控制中心 GUI
-tar -xzf zeta-gui-v0.1.0-linux-x86_64.tar.gz
-cd zeta-gui-v0.1.0-linux-x86_64
+tar -xzf zeta-gui-v0.1.1-linux-x86_64.tar.gz
+cd zeta-gui-v0.1.1-linux-x86_64
 ./install.sh
 ```
 

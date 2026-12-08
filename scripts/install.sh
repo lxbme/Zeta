@@ -65,7 +65,7 @@ Options:
   --core-only, --no-gui   Install core IME only (zero WebKit dependency)
   --with-gui              Require installing zeta-gui Desktop Control Center
   --prefix <dir>          Install prefix (default: ~/.local; use /usr/local for system-wide)
-  --version <tag>         Install a specific release tag (e.g. v0.1.0; default: latest)
+  --version <tag>         Install a specific release tag (e.g. v0.1.1; default: latest)
   --mirror <url>          GitHub download mirror prefix (e.g. https://ghfast.top)
   --no-dict               Skip downloading rime-ice + wanxiang Chinese dictionaries
   --force-dict            Re-download dictionaries even if already present
@@ -102,7 +102,7 @@ EOF
         shift 2
         ;;
       --version)
-        [[ $# -ge 2 ]] || die "--version requires a tag argument (e.g. v0.1.0)"
+        [[ $# -ge 2 ]] || die "--version requires a tag argument (e.g. v0.1.1)"
         ZETA_VERSION="$2"
         shift 2
         ;;
@@ -575,7 +575,7 @@ EOF
     fi
 
     if [[ -z "${tag}" || ! "${tag}" =~ ^v?[0-9A-Za-z._-]+$ ]]; then
-      die "Failed to resolve the latest Zeta release version. Specify one manually with --version v0.1.0 or configure --mirror."
+      die "Failed to resolve the latest Zeta release version. Specify one manually with --version v0.1.1 or configure --mirror."
     fi
     printf '%s' "${tag}"
   }
@@ -877,9 +877,11 @@ EOF
         printf '  fish_add_path "%s"\n' "${BINDIR}"
         ;;
       */zsh)
+        # shellcheck disable=SC2016
         printf '  echo '\''export PATH="%s:$PATH"'\'' >> ~/.zshrc && source ~/.zshrc\n' "${BINDIR}"
         ;;
       *)
+        # shellcheck disable=SC2016
         printf '  echo '\''export PATH="%s:$PATH"'\'' >> ~/.bashrc && source ~/.bashrc\n' "${BINDIR}"
         ;;
     esac
