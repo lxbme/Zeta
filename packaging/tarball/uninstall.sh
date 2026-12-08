@@ -22,13 +22,18 @@ done
 
 BINDIR="${PREFIX}/bin"
 SHAREDIR="${PREFIX}/share"
+TOUCH_SYSTEMD=0
 if [[ "${PREFIX}" == "${HOME}/.local" ]]; then
   SYSTEMD_USER_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/systemd/user"
+  TOUCH_SYSTEMD=1
+elif [[ "${PREFIX}" == "/usr/local" ]]; then
+  SYSTEMD_USER_DIR="${PREFIX}/lib/systemd/user"
+  TOUCH_SYSTEMD=1
 else
   SYSTEMD_USER_DIR="${PREFIX}/lib/systemd/user"
 fi
 
-if command -v systemctl >/dev/null 2>&1 && [[ "${EUID}" -ne 0 ]]; then
+if [[ "${TOUCH_SYSTEMD}" -eq 1 ]] && command -v systemctl >/dev/null 2>&1 && [[ "${EUID}" -ne 0 ]]; then
   systemctl --user disable --now zeta-wayland.service zeta-daemon.service 2>/dev/null || true
 fi
 
@@ -45,7 +50,7 @@ rm -f \
   "${SHAREDIR}/icons/hicolor/256x256/apps/zeta.png"
 rm -rf "${SHAREDIR}/zeta"
 
-if command -v systemctl >/dev/null 2>&1 && [[ "${EUID}" -ne 0 ]]; then
+if [[ "${TOUCH_SYSTEMD}" -eq 1 ]] && command -v systemctl >/dev/null 2>&1 && [[ "${EUID}" -ne 0 ]]; then
   systemctl --user daemon-reload || true
 fi
 
