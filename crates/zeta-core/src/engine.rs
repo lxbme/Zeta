@@ -47,6 +47,14 @@ struct SessionCorrection {
     timestamp: Instant,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct AdaptedPunctState {
+    raw_ascii: char,
+    adapted: char,
+    timestamp: Instant,
+    deleted_at: Option<Instant>,
+}
+
 /// Stateful per-session IME engine supporting both:
 /// - `InputMode::PreeditPopup`: traditional candidate popup with inline code-expression protection
 /// - `InputMode::StreamReplace`: English-default continuous typing with silent L1+L2 tracking,
@@ -62,7 +70,13 @@ pub struct ZetaEngine {
     undo_flip_combo: KeyCombo,
     toggle_lang_combo: KeyCombo,
     commit_raw_combo: KeyCombo,
+    toggle_ascii_punct_combo: KeyCombo,
     accept_semantic_combo: KeyCombo,
+    /// When toggled on (default `Ctrl+.`), all punctuation passes through as half-width ASCII.
+    force_ascii_punct: bool,
+    /// Tracks the most recently auto-adapted full-width punctuation so `Backspace` + immediate retype
+    /// flips to half-width ASCII instead of trapping the user in a full-width loop.
+    last_adapted_punct: Option<AdaptedPunctState>,
 
     /// Preedit text (used in `PreeditPopup` mode).
     preedit: String,
@@ -121,6 +135,8 @@ impl ZetaEngine {
             .unwrap_or_else(|_| KeyCombo::parse("Tab").unwrap());
         let commit_raw_combo = KeyCombo::parse(&config.shortcuts.commit_raw_english)
             .unwrap_or_else(|_| KeyCombo::parse("Return").unwrap());
+        let toggle_ascii_punct_combo = KeyCombo::parse(&config.shortcuts.toggle_ascii_punct)
+            .unwrap_or_else(|_| KeyCombo::parse("Ctrl+.").unwrap());
         let accept_semantic_combo = KeyCombo::parse(&config.llm.semantic_verifier.accept_shortcut)
             .unwrap_or_else(|_| KeyCombo::parse("Alt+Return").unwrap());
 
@@ -133,7 +149,10 @@ impl ZetaEngine {
             undo_flip_combo,
             toggle_lang_combo,
             commit_raw_combo,
+            toggle_ascii_punct_combo,
             accept_semantic_combo,
+            force_ascii_punct: false,
+            last_adapted_punct: None,
             preedit: String::new(),
             stream_word: String::new(),
             needs_stream_rehydrate: false,
@@ -166,6 +185,9 @@ impl ZetaEngine {
         }
         if let Ok(c) = KeyCombo::parse(&config.shortcuts.commit_raw_english) {
             self.commit_raw_combo = c;
+        }
+        if let Ok(c) = KeyCombo::parse(&config.shortcuts.toggle_ascii_punct) {
+            self.toggle_ascii_punct_combo = c;
         }
         if let Ok(c) = KeyCombo::parse(&config.llm.semantic_verifier.accept_shortcut) {
             self.accept_semantic_combo = c;
@@ -223,6 +245,8 @@ impl ZetaEngine {
     pub fn set_window(&mut self, window: WindowInfo) {
         self.clear_active_composition();
         self.needs_stream_rehydrate = false;
+        self.last_commit_was_chinese = false;
+        self.last_adapted_punct = None;
         self.semantic_window.clear();
         self.pending_suggestion = None;
         self.ctx.set_window(window, &self.config.context);
@@ -256,6 +280,12 @@ impl ZetaEngine {
     pub fn reset(&mut self) {
         self.clear_active_composition();
         self.needs_stream_rehydrate = true;
+        self.last_commit_was_chinese = false;
+        self.last_adapted_punct = None;
+    }
+
+    pub fn is_force_ascii_punct(&self) -> bool {
+        self.force_ascii_punct
     }
 
     fn clear_active_composition(&mut self) {
@@ -297,8 +327,9 @@ impl ZetaEngine {
         }
 
         if let Some(before) = surrounding_before {
-            if !before.is_empty() && self.preedit.is_empty() && self.stream_word.is_empty() {
+            if self.preedit.is_empty() && self.stream_word.is_empty() {
                 self.ctx.reconcile_surrounding(Some(before));
+                self.sync_last_commit_lang_from_surrounding(before);
             }
         }
 
@@ -319,6 +350,43 @@ impl ZetaEngine {
         // Any other key clears stale semantic suggestion
         if self.pending_suggestion.is_some() {
             self.pending_suggestion = None;
+        }
+
+        // 0b. Toggle forced half-width ASCII punctuation mode (default: Ctrl+.)
+        if self.toggle_ascii_punct_combo.matches(event) {
+            self.force_ascii_punct = !self.force_ascii_punct;
+            self.last_adapted_punct = None;
+            let hint = if self.force_ascii_punct {
+                format!(
+                    "半角标点模式 ({})",
+                    self.config.shortcuts.toggle_ascii_punct
+                )
+            } else {
+                format!(
+                    "智能标点模式 ({})",
+                    self.config.shortcuts.toggle_ascii_punct
+                )
+            };
+            if !self.preedit.is_empty() {
+                let mut action = self.make_update_action(None);
+                if let EngineAction::UpdatePreedit {
+                    hint: ref mut h, ..
+                } = action
+                {
+                    *h = Some(hint);
+                }
+                return action;
+            }
+            return EngineAction::Commit {
+                text: String::new(),
+                delete_before_chars: 0,
+                mode_badge: self.mode_badge(),
+                is_undo_flip: false,
+                hint: Some(hint),
+                candidates: Vec::new(),
+                selected_index: 0,
+                semantic_trigger: None,
+            };
         }
 
         // 1. Post-commit Undo & Flip shortcut (default: Alt+Backspace) — works in BOTH modes
@@ -379,9 +447,16 @@ impl ZetaEngine {
                 }
             }
         }
-        // Ignore Ctrl/Alt/Super chords (clear stream word so shortcuts don't confuse buffer)
+        // Ignore Ctrl/Alt/Super chords (clear stream word & stale line/language context for editing shortcuts)
         if event.modifiers.has_non_shift() {
             self.clear_active_composition();
+            self.last_adapted_punct = None;
+            if is_context_mutating_chord(event) {
+                self.ctx.observe_cursor_jump();
+                self.last_commit_was_chinese = false;
+                self.last_commit = None;
+                self.semantic_window.clear();
+            }
             return EngineAction::PassThrough {
                 mode_badge: self.mode_badge(),
                 llm_trigger: None,
@@ -405,6 +480,8 @@ impl ZetaEngine {
             keysym::RETURN => {
                 self.clear_active_composition();
                 self.ctx.observe_passthrough_char('\n');
+                self.last_commit_was_chinese = false;
+                self.last_adapted_punct = None;
                 self.last_commit = None;
                 self.semantic_window.clear();
                 self.manual_backspace_count = 0;
@@ -416,6 +493,7 @@ impl ZetaEngine {
             }
             keysym::ESCAPE => {
                 self.clear_active_composition();
+                self.last_adapted_punct = None;
                 return EngineAction::PassThrough {
                     mode_badge: self.mode_badge(),
                     llm_trigger: None,
@@ -425,6 +503,7 @@ impl ZetaEngine {
             keysym::BACKSPACE => {
                 self.ctx.observe_backspace(1);
                 if !self.stream_word.is_empty() {
+                    self.last_adapted_punct = None;
                     self.stream_word.pop();
                     if self.stream_word.is_empty() {
                         self.candidates.clear();
@@ -432,6 +511,7 @@ impl ZetaEngine {
                         let _ = self.recompute_stream_word();
                     }
                 } else {
+                    self.note_backspace_on_adapted_punct();
                     self.semantic_window.clear();
                     self.track_manual_backspace_retype();
                 }
@@ -445,6 +525,8 @@ impl ZetaEngine {
             | keysym::END | keysym::DELETE => {
                 self.clear_active_composition();
                 self.ctx.observe_cursor_jump();
+                self.last_commit_was_chinese = false;
+                self.last_adapted_punct = None;
                 self.last_commit = None;
                 self.semantic_window.clear();
                 return EngineAction::PassThrough {
@@ -454,6 +536,7 @@ impl ZetaEngine {
                 };
             }
             keysym::SPACE => {
+                self.last_adapted_punct = None;
                 if !self.stream_word.is_empty() {
                     return self.finalize_stream_word_on_boundary(None);
                 }
@@ -479,6 +562,7 @@ impl ZetaEngine {
         // Pass-through sub-modes (Code, Terminal, InlineCodeExpr like inside `print("aaa")`)
         if self.ctx.sub_mode.is_pass_through() {
             self.clear_active_composition();
+            self.last_adapted_punct = None;
             self.ctx.observe_passthrough_char(ch);
             self.last_commit_was_chinese = false;
             return EngineAction::PassThrough {
@@ -493,6 +577,7 @@ impl ZetaEngine {
             || (!self.stream_word.is_empty()
                 && (ch.is_ascii_digit() || matches!(ch, '\'' | '_' | '-')))
         {
+            self.last_adapted_punct = None;
             self.stream_word.push(ch);
             self.ctx.observe_passthrough_char(ch);
             let llm_trigger = self.recompute_stream_word();
@@ -508,6 +593,7 @@ impl ZetaEngine {
         if !self.stream_word.is_empty() && is_code_expr_opener(ch, &self.stream_word, &self.candidates)
         {
             self.clear_active_composition();
+            self.last_adapted_punct = None;
             self.ctx.observe_passthrough_char(ch);
             self.last_commit_was_chinese = false;
             return EngineAction::PassThrough {
@@ -522,32 +608,13 @@ impl ZetaEngine {
             return self.finalize_stream_word_on_boundary(Some(ch));
         }
 
-        // Idle punctuation adaptation (only when preceded by Chinese)
+        // Idle punctuation adaptation (only when preceded by Chinese, with delete-retype & Alt+BS escape hatches)
         self.clear_active_composition();
         if ch.is_ascii_punctuation() {
-            let adapted = self.ctx.adapt_punctuation(ch, self.last_commit_was_chinese);
-            if adapted != ch {
-                let s = adapted.to_string();
-                self.ctx.observe_committed(&s);
-                if let Some(last_tok) = self.semantic_window.back_mut() {
-                    if last_tok.trailing_punct.is_none() {
-                        last_tok.trailing_punct = Some(adapted);
-                    }
-                }
-                let semantic_trigger = self.build_semantic_trigger();
-                return EngineAction::Commit {
-                    text: s,
-                    delete_before_chars: 0,
-                    mode_badge: self.mode_badge(),
-                    is_undo_flip: false,
-                    hint: None,
-                    candidates: Vec::new(),
-                    selected_index: 0,
-                    semantic_trigger,
-                };
-            }
+            return self.handle_idle_punctuation(ch);
         }
 
+        self.last_adapted_punct = None;
         self.ctx.observe_passthrough_char(ch);
         EngineAction::PassThrough {
             mode_badge: self.mode_badge(),
@@ -657,16 +724,22 @@ impl ZetaEngine {
         self.ctx.observe_backspace(delete_chars);
 
         let mut committed = top.text.clone();
-        let is_zh = committed.chars().any(is_cjk);
-        self.last_commit_was_chinese = is_zh;
+        let ends_zh = ends_with_cjk(&committed);
+        self.last_commit_was_chinese = ends_zh;
         self.ctx.observe_committed(&committed);
 
         let trailing = if let Some(p) = punct {
-            let adapted = self.ctx.adapt_punctuation(p, is_zh);
+            let adapted = self.adapt_punct(p, ends_zh);
+            if adapted != p {
+                self.record_adapted_punct(p, adapted);
+            } else {
+                self.last_adapted_punct = None;
+            }
             committed.push(adapted);
             self.ctx.observe_passthrough_char(adapted);
             Some(adapted)
         } else {
+            self.last_adapted_punct = None;
             None
         };
 
@@ -788,7 +861,7 @@ impl ZetaEngine {
         self.ctx.observe_backspace(prev_chars);
         self.ctx.observe_committed(&committed_word);
         self.ctx.observe_committed(&ch.to_string());
-        self.last_commit_was_chinese = committed_word.chars().any(is_cjk);
+        self.last_commit_was_chinese = ends_with_cjk(&committed_word);
 
         last.alt_cursor = target_idx;
         last.committed_text = committed_word.clone();
@@ -844,7 +917,7 @@ impl ZetaEngine {
 
         self.ctx.observe_backspace(prev_chars);
         self.ctx.observe_committed(&next_text);
-        self.last_commit_was_chinese = next_text.chars().any(is_cjk);
+        self.last_commit_was_chinese = ends_with_cjk(&next_text);
 
         let raw_clone = last.raw_input.clone();
         last.alt_cursor = target_idx;
@@ -980,6 +1053,13 @@ impl ZetaEngine {
         }
 
         if event.modifiers.has_non_shift() {
+            self.last_adapted_punct = None;
+            if is_context_mutating_chord(event) {
+                self.ctx.observe_cursor_jump();
+                self.last_commit_was_chinese = false;
+                self.last_commit = None;
+                self.semantic_window.clear();
+            }
             return EngineAction::PassThrough {
                 mode_badge: self.mode_badge(),
                 llm_trigger: None,
@@ -990,6 +1070,8 @@ impl ZetaEngine {
         match event.keyval {
             keysym::RETURN => {
                 self.ctx.observe_passthrough_char('\n');
+                self.last_commit_was_chinese = false;
+                self.last_adapted_punct = None;
                 self.last_commit = None;
                 self.semantic_window.clear();
                 self.manual_backspace_count = 0;
@@ -1001,6 +1083,7 @@ impl ZetaEngine {
             }
             keysym::BACKSPACE => {
                 self.ctx.observe_backspace(1);
+                self.note_backspace_on_adapted_punct();
                 self.semantic_window.clear();
                 self.track_manual_backspace_retype();
                 return EngineAction::PassThrough {
@@ -1010,8 +1093,10 @@ impl ZetaEngine {
                 };
             }
             keysym::LEFT | keysym::RIGHT | keysym::UP | keysym::DOWN | keysym::HOME
-            | keysym::END => {
+            | keysym::END | keysym::DELETE => {
                 self.ctx.observe_cursor_jump();
+                self.last_commit_was_chinese = false;
+                self.last_adapted_punct = None;
                 self.last_commit = None;
                 self.semantic_window.clear();
                 return EngineAction::PassThrough {
@@ -1032,6 +1117,7 @@ impl ZetaEngine {
         };
 
         if self.ctx.sub_mode.is_pass_through() {
+            self.last_adapted_punct = None;
             self.ctx.observe_passthrough_char(ch);
             self.last_commit_was_chinese = false;
             return EngineAction::PassThrough {
@@ -1042,34 +1128,16 @@ impl ZetaEngine {
         }
 
         if ch.is_ascii_alphabetic() {
+            self.last_adapted_punct = None;
             self.preedit.push(ch);
             return self.recompute_preedit();
         }
 
         if ch.is_ascii_punctuation() {
-            let adapted = self.ctx.adapt_punctuation(ch, self.last_commit_was_chinese);
-            if adapted != ch {
-                let s = adapted.to_string();
-                self.ctx.observe_committed(&s);
-                if let Some(last_tok) = self.semantic_window.back_mut() {
-                    if last_tok.trailing_punct.is_none() {
-                        last_tok.trailing_punct = Some(adapted);
-                    }
-                }
-                let semantic_trigger = self.build_semantic_trigger();
-                return EngineAction::Commit {
-                    text: s,
-                    delete_before_chars: 0,
-                    mode_badge: self.mode_badge(),
-                    is_undo_flip: false,
-                    hint: None,
-                    candidates: Vec::new(),
-                    selected_index: 0,
-                    semantic_trigger,
-                };
-            }
+            return self.handle_idle_punctuation(ch);
         }
 
+        self.last_adapted_punct = None;
         self.ctx.observe_passthrough_char(ch);
         EngineAction::PassThrough {
             mode_badge: self.mode_badge(),
@@ -1222,9 +1290,19 @@ impl ZetaEngine {
                     ..
                 } = action
                 {
-                    let adapted = self.ctx.adapt_punctuation(ch, self.last_commit_was_chinese);
+                    let ends_zh = ends_with_cjk(text);
+                    let adapted = self.adapt_punct(ch, ends_zh);
+                    if adapted != ch {
+                        self.record_adapted_punct(ch, adapted);
+                    } else {
+                        self.last_adapted_punct = None;
+                    }
                     text.push(adapted);
                     self.ctx.observe_passthrough_char(adapted);
+                    if let Some(ref mut last) = self.last_commit {
+                        last.committed_text.push(adapted);
+                        last.trailing_punct = Some(adapted);
+                    }
                     if let Some(last_tok) = self.semantic_window.back_mut() {
                         last_tok.trailing_punct = Some(adapted);
                     }
@@ -1359,7 +1437,8 @@ impl ZetaEngine {
             self.record_session_correction(&raw_input, &text, chosen_lang);
         }
 
-        self.last_commit_was_chinese = text.chars().any(is_cjk);
+        self.last_commit_was_chinese = ends_with_cjk(&text);
+        self.last_adapted_punct = None;
         self.ctx.observe_committed(&text);
         self.manual_backspace_count = 0;
         self.recently_deleted = None;
@@ -1485,6 +1564,7 @@ impl ZetaEngine {
     /// preserved raw keystroke sequence, commits replacement, and saves gentle feedback to SQLite.
     fn try_undo_and_flip(&mut self) -> Option<EngineAction> {
         let window = Duration::from_millis(self.config.shortcuts.undo_window_ms);
+        let force_ascii = self.force_ascii_punct;
         let last = self.last_commit.as_mut()?;
         if last.timestamp.elapsed() > window {
             self.last_commit = None;
@@ -1523,9 +1603,9 @@ impl ZetaEngine {
         let mut new_committed = replacement.text.clone();
         if let Some(p) = trailing {
             // Re-adapt punctuation to match the new language (e.g. `你好，` -> `nihao,`)
-            let is_zh = new_committed.chars().any(is_cjk);
+            let is_zh = ends_with_cjk(&new_committed);
             let normalized = fullwidth_to_ascii_punct(p);
-            let adapted = if is_zh {
+            let adapted = if is_zh && !force_ascii {
                 self.ctx.adapt_punctuation(normalized, true)
             } else {
                 normalized
@@ -1536,7 +1616,8 @@ impl ZetaEngine {
 
         self.ctx.observe_backspace(delete_chars);
         self.ctx.observe_committed(&new_committed);
-        self.last_commit_was_chinese = new_committed.chars().any(is_cjk);
+        self.last_commit_was_chinese = ends_with_cjk(&new_committed);
+        self.last_adapted_punct = None;
 
         let raw_clone = last.raw_input.clone();
         let app_cat = last.app_category;
@@ -1547,13 +1628,17 @@ impl ZetaEngine {
         last.alt_cursor += 1;
         last.timestamp = Instant::now();
 
-        self.record_gentle_correction(
-            app_cat,
-            sub_m,
-            &raw_clone,
-            &replacement.text,
-            replacement.lang,
-        );
+        let is_single_punct = raw_clone.len() == 1
+            && raw_clone.chars().all(|c| c.is_ascii_punctuation());
+        if !is_single_punct {
+            self.record_gentle_correction(
+                app_cat,
+                sub_m,
+                &raw_clone,
+                &replacement.text,
+                replacement.lang,
+            );
+        }
 
         Some(EngineAction::Commit {
             text: new_committed,
@@ -1860,7 +1945,7 @@ impl ZetaEngine {
 
         self.ctx.observe_backspace(sugg.delete_before_chars);
         self.ctx.observe_committed(&sugg.full_replacement);
-        self.last_commit_was_chinese = sugg.full_replacement.chars().any(is_cjk);
+        self.last_commit_was_chinese = ends_with_cjk(&sugg.full_replacement);
         self.record_session_correction(&sugg.raw_input, &sugg.replacement_text, new_lang);
 
         // Allow Alt+Backspace to immediately revert this semantic fix if desired
@@ -1977,15 +2062,146 @@ impl ZetaEngine {
         Some(self.make_update_action(None))
     }
 
+    fn adapt_punct(&self, ch: char, last_commit_was_chinese: bool) -> char {
+        if self.force_ascii_punct {
+            ch
+        } else {
+            self.ctx.adapt_punctuation(ch, last_commit_was_chinese)
+        }
+    }
+
+    fn sync_last_commit_lang_from_surrounding(&mut self, before: &str) {
+        if before.is_empty() {
+            self.last_commit_was_chinese = false;
+            return;
+        }
+        let last_line = before.rsplit('\n').next().unwrap_or(before);
+        self.last_commit_was_chinese = ends_with_cjk(last_line);
+    }
+
+    fn record_adapted_punct(&mut self, raw_ascii: char, adapted: char) {
+        self.last_adapted_punct = Some(AdaptedPunctState {
+            raw_ascii,
+            adapted,
+            timestamp: Instant::now(),
+            deleted_at: None,
+        });
+    }
+
+    fn note_backspace_on_adapted_punct(&mut self) {
+        if let Some(ref mut ap) = self.last_adapted_punct {
+            if ap.deleted_at.is_none() && ap.timestamp.elapsed() <= Duration::from_secs(6) {
+                ap.deleted_at = Some(Instant::now());
+            } else {
+                self.last_adapted_punct = None;
+            }
+        }
+    }
+
+    fn consume_retype_ascii_punct(&mut self, ch: char) -> bool {
+        let matched = self.last_adapted_punct.is_some_and(|ap| {
+            ap.raw_ascii == ch
+                && ap.adapted != ch
+                && ap
+                    .deleted_at
+                    .is_some_and(|t| t.elapsed() <= Duration::from_secs(3))
+        });
+        if matched {
+            self.last_adapted_punct = None;
+        }
+        matched
+    }
+
+    fn handle_idle_punctuation(&mut self, ch: char) -> EngineAction {
+        // Escape hatch: deleting an auto-adapted full-width punctuation (`。`) and retyping `.`
+        // within 3s forces half-width ASCII pass-through so the user is never stuck in a loop.
+        if self.consume_retype_ascii_punct(ch) {
+            self.last_commit_was_chinese = false;
+            self.ctx.observe_passthrough_char(ch);
+            return EngineAction::PassThrough {
+                mode_badge: self.mode_badge(),
+                llm_trigger: None,
+                semantic_trigger: None,
+            };
+        }
+        self.last_adapted_punct = None;
+
+        let adapted = self.adapt_punct(ch, self.last_commit_was_chinese);
+        if adapted != ch {
+            let s = adapted.to_string();
+            let raw_s = ch.to_string();
+            self.ctx.observe_committed(&s);
+            self.record_adapted_punct(ch, adapted);
+            if let Some(last_tok) = self.semantic_window.back_mut() {
+                if last_tok.trailing_punct.is_none() {
+                    last_tok.trailing_punct = Some(adapted);
+                }
+            }
+            // Populate `last_commit` so `Alt+Backspace` (Undo & Flip) can flip standalone `。` -> `.`
+            self.last_commit_was_semantic_fix = false;
+            self.last_commit = Some(LastCommit {
+                committed_text: s.clone(),
+                raw_input: raw_s.clone(),
+                chosen_lang: CandidateLang::Chinese,
+                alternatives: vec![
+                    Candidate {
+                        text: s.clone(),
+                        raw_input: raw_s.clone(),
+                        lang: CandidateLang::Chinese,
+                        score: 1.0,
+                        source: CandidateSource::RawFallback,
+                        comment: Some("全角标点".to_string()),
+                    },
+                    Candidate {
+                        text: raw_s.clone(),
+                        raw_input: raw_s,
+                        lang: CandidateLang::English,
+                        score: 0.9,
+                        source: CandidateSource::RawFallback,
+                        comment: Some("半角标点".to_string()),
+                    },
+                ],
+                alt_cursor: 0,
+                app_category: self.ctx.app_category,
+                sub_mode: self.ctx.sub_mode,
+                from_stream_replace: false,
+                trailing_punct: None,
+                timestamp: Instant::now(),
+            });
+            let semantic_trigger = self.build_semantic_trigger();
+            return EngineAction::Commit {
+                text: s,
+                delete_before_chars: 0,
+                mode_badge: self.mode_badge(),
+                is_undo_flip: false,
+                hint: None,
+                candidates: Vec::new(),
+                selected_index: 0,
+                semantic_trigger,
+            };
+        }
+
+        if matches!(ch, '.' | ':' | '/' | '\\' | '_' | '-') {
+            self.last_commit_was_chinese = false;
+        }
+        self.ctx.observe_passthrough_char(ch);
+        EngineAction::PassThrough {
+            mode_badge: self.mode_badge(),
+            llm_trigger: None,
+            semantic_trigger: None,
+        }
+    }
+
     fn bump_revision(&mut self) -> u64 {
         self.revision = self.revision.wrapping_add(1);
         self.revision
     }
 
     fn mode_badge(&self) -> String {
+        let punct_suffix = if self.force_ascii_punct { "·半" } else { "" };
         match self.effective_input_mode() {
-            InputMode::StreamReplace => format!("流·{}", self.ctx.sub_mode.badge()),
-            InputMode::PreeditPopup => self.ctx.sub_mode.badge().to_string(),
+            InputMode::StreamReplace => format!("流·{}{punct_suffix}", self.ctx.sub_mode.badge()),
+            InputMode::PreeditPopup => format!("{}{punct_suffix}", self.ctx.sub_mode.badge()),
         }
     }
 
@@ -2034,7 +2250,10 @@ fn is_code_expr_opener(ch: char, word: &str, candidates: &[Candidate]) -> bool {
             let top_is_english = candidates
                 .first()
                 .is_some_and(|c| c.lang == CandidateLang::English);
-            return top_is_english && word.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+            return top_is_english
+                && word
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
         }
         return false;
     }
@@ -2076,6 +2295,29 @@ fn extract_trailing_ascii_word(before: &str) -> &str {
 
 fn is_emoji_or_symbol_only(s: &str) -> bool {
     !s.is_empty() && !s.chars().any(|c| is_cjk(c) || c.is_ascii_alphanumeric())
+}
+
+fn ends_with_cjk(s: &str) -> bool {
+    s.chars()
+        .rev()
+        .find(|c| !c.is_whitespace())
+        .is_some_and(is_cjk)
+}
+
+fn is_context_mutating_chord(event: &KeyEvent) -> bool {
+    if !event.modifiers.ctrl {
+        return false;
+    }
+    if matches!(
+        event.keyval,
+        keysym::BACKSPACE | keysym::DELETE | keysym::LEFT | keysym::RIGHT | keysym::HOME | keysym::END
+    ) {
+        return true;
+    }
+    event
+        .as_ascii_char()
+        .map(|c| c.to_ascii_lowercase())
+        .is_some_and(|c| matches!(c, 'a' | 'v' | 'x' | 'z' | 'y' | 'w' | 'u' | 'k'))
 }
 
 fn is_sentence_boundary_punct(ch: char) -> bool {
@@ -2785,5 +3027,252 @@ mod tests {
             engine.recent_glossary(5).iter().any(|g| g == "nihao->拟好"),
             "hot reload must preserve 30m session corrections"
         );
+    }
+
+    #[test]
+    fn ascii_period_after_pasted_or_existing_english_in_search_bar_never_turns_fullwidth() {
+        for mode in [InputMode::StreamReplace, InputMode::PreeditPopup] {
+            let mut cfg = ZetaConfig::default();
+            cfg.general.input_mode = mode;
+            let mut engine = ZetaEngine::new(
+                cfg,
+                Arc::new(MockPinyinEngine::default()),
+                Arc::new(MemoryStore::open_in_memory().unwrap()),
+            );
+            engine.set_window(WindowInfo {
+                app_class: "firefox".into(),
+                app_title: "Chat".into(),
+            });
+
+            // 1. User types Chinese first (`last_commit_was_chinese` becomes true)
+            let zh = type_str(&mut engine, "nihao ");
+            assert_eq!(zh, "你好");
+
+            // 2. User switches to a search bar / pastes `ZetaIME` (Ctrl+A, Ctrl+V) or client fires Reset
+            engine.reset();
+            let ctrl_v = KeyEvent::special(
+                'v' as u32,
+                KeyModifiers {
+                    ctrl: true,
+                    ..Default::default()
+                },
+            );
+            let _ = engine.process_key(&ctrl_v, Some(""));
+
+            // 3. Cursor is now right after existing `ZetaIME`; user types `.app`
+            let mut field = String::from("ZetaIME");
+            for ch in ".app".chars() {
+                let action = engine.process_key(&KeyEvent::from_char(ch), Some(&field));
+                match action {
+                    EngineAction::PassThrough { .. } => field.push(ch),
+                    EngineAction::Commit {
+                        text,
+                        delete_before_chars,
+                        ..
+                    } => {
+                        for _ in 0..delete_before_chars {
+                            field.pop();
+                        }
+                        field.push_str(&text);
+                    }
+                    EngineAction::UpdatePreedit { .. } => {
+                        panic!("mode {mode:?} should not start Chinese preedit inside `ZetaIME.app` on '{ch}'")
+                    }
+                }
+            }
+            assert_eq!(field, "ZetaIME.app", "failed in mode {mode:?}");
+
+            // 4. After switching windows with empty field (no surrounding_text), leading `.env` also stays ASCII
+            engine.set_window(WindowInfo {
+                app_class: "chromium".into(),
+                app_title: "Search".into(),
+            });
+            let dotfile = type_str(&mut engine, ".env");
+            assert_eq!(dotfile, ".env", "leading dotfile failed in mode {mode:?}");
+        }
+    }
+
+    #[test]
+    fn mixed_sentence_and_hyphenated_domain_keep_ascii_period() {
+        let mut cfg = ZetaConfig::default();
+        cfg.general.input_mode = InputMode::StreamReplace;
+        let mut engine = ZetaEngine::new(
+            cfg,
+            Arc::new(MockPinyinEngine::default()),
+            Arc::new(MemoryStore::open_in_memory().unwrap()),
+        );
+        engine.set_window(WindowInfo {
+            app_class: "firefox".into(),
+            app_title: "Chat".into(),
+        });
+
+        // Hyphenated filename / domain followed by `.app` must stay untouched half-width ASCII
+        let out_hyphen = type_str(&mut engine, "zeta-ime.app ");
+        assert_eq!(out_hyphen, "zeta-ime.app ");
+
+        // Chinese prose followed by an English filename keeps `.app` half-width and returns to Chinese after space
+        engine.ctx.line_buf.reset_line();
+        let out_mixed = type_str(&mut engine, "nihao ZetaIME.app nihao.");
+        assert_eq!(out_mixed, "你好ZetaIME.app 你好。");
+
+        // Unspaced mixed token ending in capitalized English + `.app` (`dakaiVSCode.app`)
+        engine.ctx.line_buf.reset_line();
+        let out_unspaced = type_str(&mut engine, "dakaiVSCode.app");
+        assert!(
+            out_unspaced.ends_with("VSCode.app"),
+            "expected ASCII `.app` after mixed token ending in English, got `{out_unspaced}`"
+        );
+    }
+
+    #[test]
+    fn backspace_and_retype_period_flips_fullwidth_to_ascii_escape_hatch() {
+        for mode in [InputMode::StreamReplace, InputMode::PreeditPopup] {
+            let mut cfg = ZetaConfig::default();
+            cfg.general.input_mode = mode;
+            let mut engine = ZetaEngine::new(
+                cfg,
+                Arc::new(MockPinyinEngine::default()),
+                Arc::new(MemoryStore::open_in_memory().unwrap()),
+            );
+            engine.set_window(WindowInfo {
+                app_class: "firefox".into(),
+                app_title: "Chat".into(),
+            });
+
+            // `nihao.` -> `你好。`
+            let mut out = type_str(&mut engine, "nihao.");
+            assert_eq!(out, "你好。", "initial Chinese period failed in {mode:?}");
+
+            // User hits Backspace to delete `。` and retypes `.` -> must force half-width `.`!
+            let bs = engine.process_key(
+                &KeyEvent::special(keysym::BACKSPACE, KeyModifiers::none()),
+                Some(&out),
+            );
+            assert!(matches!(bs, EngineAction::PassThrough { .. }));
+            out.pop();
+
+            let retry = engine.process_key(&KeyEvent::from_char('.'), Some(&out));
+            assert!(
+                matches!(retry, EngineAction::PassThrough { .. }),
+                "retyping '.' after deleting '。' must pass through as ASCII in {mode:?}, got {retry:?}"
+            );
+            out.push('.');
+            assert_eq!(out, "你好.", "escape hatch failed in {mode:?}");
+        }
+    }
+
+    #[test]
+    fn alt_backspace_flips_standalone_adapted_period_without_polluting_memory() {
+        let memory = Arc::new(MemoryStore::open_in_memory().unwrap());
+        let mut cfg = ZetaConfig::default();
+        cfg.general.input_mode = InputMode::StreamReplace;
+        let mut engine = ZetaEngine::new(
+            cfg,
+            Arc::new(MockPinyinEngine::default()),
+            memory.clone(),
+        );
+        engine.set_window(WindowInfo {
+            app_class: "firefox".into(),
+            app_title: "Chat".into(),
+        });
+
+        let mut out = type_str(&mut engine, "nihao ");
+        assert_eq!(out, "你好");
+
+        // Standalone idle `.` after Chinese commits `。`
+        match engine.process_key(&KeyEvent::from_char('.'), Some(&out)) {
+            EngineAction::Commit {
+                text,
+                delete_before_chars,
+                ..
+            } => {
+                assert_eq!(delete_before_chars, 0);
+                assert_eq!(text, "。");
+                out.push_str(&text);
+            }
+            other => panic!("expected full-width period commit, got {other:?}"),
+        }
+        assert_eq!(out, "你好。");
+
+        // Alt+Backspace flips `。` -> `.` cleanly
+        let alt_bs = KeyEvent::special(
+            keysym::BACKSPACE,
+            KeyModifiers {
+                alt: true,
+                ..Default::default()
+            },
+        );
+        match engine.process_key(&alt_bs, Some(&out)) {
+            EngineAction::Commit {
+                text,
+                delete_before_chars,
+                is_undo_flip,
+                ..
+            } => {
+                assert!(is_undo_flip);
+                assert_eq!(delete_before_chars, 1);
+                assert_eq!(text, ".");
+                out.pop();
+                out.push_str(&text);
+            }
+            other => panic!("expected Alt+Backspace flip to '.', got {other:?}"),
+        }
+        assert_eq!(out, "你好.");
+
+        // Punctuation flip must NOT pollute SQLite word correction memory
+        assert!(memory
+            .lookup(AppCategory::ChatWriting, SubMode::BilingualAuto, ".")
+            .is_none());
+    }
+
+    #[test]
+    fn ctrl_dot_toggles_forced_ascii_punctuation_mode() {
+        let mut cfg = ZetaConfig::default();
+        cfg.general.input_mode = InputMode::StreamReplace;
+        let mut engine = ZetaEngine::new(
+            cfg,
+            Arc::new(MockPinyinEngine::default()),
+            Arc::new(MemoryStore::open_in_memory().unwrap()),
+        );
+        engine.set_window(WindowInfo {
+            app_class: "firefox".into(),
+            app_title: "Chat".into(),
+        });
+
+        let ctrl_dot = KeyEvent::special(
+            '.' as u32,
+            KeyModifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+        );
+
+        // Toggle ON forced ASCII punctuation
+        match engine.process_key(&ctrl_dot, None) {
+            EngineAction::Commit {
+                text,
+                delete_before_chars,
+                mode_badge,
+                hint,
+                ..
+            } => {
+                assert!(text.is_empty());
+                assert_eq!(delete_before_chars, 0);
+                assert!(mode_badge.contains("·半"));
+                assert!(hint.unwrap_or_default().contains("半角标点"));
+            }
+            other => panic!("expected swallowed toggle commit with toast hint, got {other:?}"),
+        }
+        assert!(engine.is_force_ascii_punct());
+
+        // Chinese word followed by `.` stays half-width `.` while forced ASCII punct is active
+        let out_ascii = type_str(&mut engine, "nihao.");
+        assert_eq!(out_ascii, "你好.");
+
+        // Toggle OFF -> back to smart punctuation (`nihao.` -> `你好。`)
+        let _ = engine.process_key(&ctrl_dot, None);
+        assert!(!engine.is_force_ascii_punct());
+        let out_smart = type_str(&mut engine, "nihao.");
+        assert_eq!(out_smart, "你好。");
     }
 }

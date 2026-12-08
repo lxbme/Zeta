@@ -25,6 +25,8 @@ undo_flip = "Alt+Backspace"
 toggle_candidate_lang = "Tab"
 # Pre-commit commit raw ASCII English
 commit_raw_english = "Return"
+# Toggle forced half-width ASCII punctuation mode
+toggle_ascii_punct = "Ctrl+."
 # Undo window in milliseconds
 undo_window_ms = 10000
 

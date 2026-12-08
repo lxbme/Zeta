@@ -169,12 +169,15 @@ impl LineContextBuffer {
         self.in_block_comment = false;
     }
 
-    /// Reconciles with Wayland/IME surrounding text when available and non-empty.
+    /// Reconciles with Wayland/IME surrounding text when available.
+    /// Explicitly clears the line buffer when the client reports an empty field (`Some("")`).
     pub fn reconcile_surrounding(&mut self, surrounding_before: Option<&str>) {
         let Some(before) = surrounding_before else {
             return;
         };
         if before.is_empty() {
+            self.current_line.clear();
+            self.in_block_comment = false;
             return;
         }
         let last_line = before.rsplit('\n').next().unwrap_or(before);
@@ -278,9 +281,9 @@ impl ContextTracker {
 
     pub fn reconcile_surrounding(&mut self, surrounding_before: Option<&str>) {
         if let Some(before) = surrounding_before {
+            self.line_buf.reconcile_surrounding(Some(before));
+            self.refresh_sub_mode();
             if !before.is_empty() {
-                self.line_buf.reconcile_surrounding(Some(before));
-                self.refresh_sub_mode();
                 let allow_lower = self.is_code_hotword_context();
                 self.session_lexicon.observe_text_scoped(before, allow_lower);
             }
@@ -398,7 +401,13 @@ impl ContextTracker {
         let line = self.line_buf.current_line();
         let prev = line.chars().last();
 
-        // Keep ASCII punctuation immediately after digits, URL schemes, or code tokens
+        // Leading `.` on an empty/whitespace-only line (e.g. `.env`, `.gitignore`, `./run.sh`)
+        // must remain half-width ASCII since Chinese sentences never start with `。`.
+        if ch == '.' && line.trim().is_empty() {
+            return ch;
+        }
+
+        // Keep ASCII punctuation immediately after digits, URL schemes, path/code tokens, or ASCII words
         if let Some(p) = prev {
             if p.is_ascii_digit() && matches!(ch, '.' | ':' | ',') {
                 return ch;
@@ -406,8 +415,16 @@ impl ContextTracker {
             if matches!(p, '/' | ':' | '.' | '_' | '-' | '\\') {
                 return ch;
             }
-            if p.is_ascii_alphabetic() && !last_commit_was_chinese && matches!(ch, '.' | ':' | '/' | '(' | ')') {
-                return ch;
+            if p.is_ascii_alphabetic() {
+                // `.` / `:` / `/` immediately following an ASCII letter almost always belong to
+                // filenames, domains, URLs, or member access (`ZetaIME.app`, `foo.bar`, `http://`),
+                // regardless of stale Chinese state from earlier text or another window.
+                if matches!(ch, '.' | ':' | '/') {
+                    return ch;
+                }
+                if !last_commit_was_chinese && matches!(ch, '(' | ')') {
+                    return ch;
+                }
             }
         }
 
@@ -690,13 +707,15 @@ pub fn line_in_inline_code_expr(line: &str) -> bool {
             {
                 return true;
             }
-            if last_word.ends_with('.')
-                && last_word.len() >= 2
-                && last_word
-                    .bytes()
-                    .take(last_word.len() - 1)
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
-                && last_word.bytes().any(|b| b.is_ascii_alphabetic())
+            // Dot-joined filename / domain / member chain or dotfile (`ZetaIME.app`, `zeta-ime.rs`, `foo.bar`, `.env`, `./`)
+            if last_word == "."
+                || (last_word.contains('.')
+                    && last_word.len() >= 2
+                    && !last_word.starts_with("..")
+                    && last_word
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+                    && last_word.bytes().any(|b| b.is_ascii_alphabetic()))
             {
                 return true;
             }
@@ -929,5 +948,51 @@ mod tests {
             ),
             AppCategory::Terminal
         );
+    }
+
+    #[test]
+    fn adapt_punctuation_keeps_ascii_period_after_english_and_line_start() {
+        let mut tracker = ContextTracker::default();
+        // Leading dot on empty line must stay half-width even with stale last_commit_was_chinese=true
+        assert_eq!(tracker.adapt_punctuation('.', true), '.');
+
+        // ASCII identifier (`ZetaIME`) must keep ASCII `.` even if stale flag or earlier CJK is present
+        tracker.observe_committed("ZetaIME");
+        assert_eq!(tracker.adapt_punctuation('.', true), '.');
+        assert_eq!(tracker.adapt_punctuation(':', true), ':');
+        assert_eq!(tracker.adapt_punctuation('/', true), '/');
+
+        // Mixed line ending with English word (`打开 ZetaIME`) keeps ASCII `.`
+        tracker.line_buf.reset_line();
+        tracker.observe_committed("打开 ZetaIME");
+        assert_eq!(tracker.adapt_punctuation('.', true), '.');
+
+        // Actual Chinese text keeps full-width `。`
+        tracker.line_buf.reset_line();
+        tracker.observe_committed("你好");
+        assert_eq!(tracker.adapt_punctuation('.', true), '。');
+        assert_eq!(tracker.adapt_punctuation(',', true), '，');
+    }
+
+    #[test]
+    fn reconcile_surrounding_clears_line_buf_on_empty_string_and_tracks_dot_chains() {
+        let mut tracker = ContextTracker::default();
+        tracker.observe_committed("你好世界");
+        assert_eq!(tracker.line_buf.current_line(), "你好世界");
+
+        // Explicit empty surrounding text from client clears stale CJK buffer
+        tracker.reconcile_surrounding(Some(""));
+        assert_eq!(tracker.line_buf.current_line(), "");
+
+        // Dot-joined domains/filenames/dotfiles stay in InlineCodePassThrough across the full suffix
+        assert!(line_in_inline_code_expr("ZetaIME."));
+        assert!(line_in_inline_code_expr("ZetaIME.a"));
+        assert!(line_in_inline_code_expr("ZetaIME.app"));
+        assert!(line_in_inline_code_expr("打开 zeta-ime.app"));
+        assert!(line_in_inline_code_expr(".env"));
+        assert!(line_in_inline_code_expr("."));
+        assert!(!line_in_inline_code_expr("ZetaIME.app "));
+        assert!(!line_in_inline_code_expr("你好。"));
+        assert!(!line_in_inline_code_expr("..."));
     }
 }
