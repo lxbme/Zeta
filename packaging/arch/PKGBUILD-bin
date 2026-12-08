@@ -11,7 +11,10 @@ source=(
   "zeta-v${pkgver}-linux-x86_64.tar.gz::${url}/releases/download/v${pkgver}/zeta-v${pkgver}-linux-x86_64.tar.gz"
   "zeta-gui-v${pkgver}-linux-x86_64.tar.gz::${url}/releases/download/v${pkgver}/zeta-gui-v${pkgver}-linux-x86_64.tar.gz"
 )
-sha256sums=('SKIP' 'SKIP')
+sha256sums=(
+  'd0279055533e0ee8a12f1e80ead6f2f4fb2a38877a7919dba65ea6340f4ca785'
+  '96e0390506103cc113121a5d55b95283ba68b911ea293545efb4f2073ad38df0'
+)
 
 package_zeta-ime-bin() {
   pkgdesc="LLM-powered bilingual auto-switching Wayland IME (prebuilt binaries)"
