@@ -122,8 +122,9 @@ impl LlmClient {
                 }
             }
         };
-        let mut req = self.http.get(&url).timeout(Duration::from_secs(4));
-        if let Some(k) = key {
+        let probe_timeout = Duration::from_millis(profile.timeout_ms.clamp(4_000, 12_000));
+        let mut req = self.http.get(&url).timeout(probe_timeout);
+        if let Some(ref k) = key {
             req = req.bearer_auth(k);
         }
         let start = Instant::now();
@@ -131,12 +132,44 @@ impl LlmClient {
         let status = resp.status();
         let ms = start.elapsed().as_millis();
         if status.is_success() {
-            Ok(format!("reachable ({ms}ms, model={})", profile.model))
-        } else {
-            Err(LlmError::BadResponse(format!(
-                "HTTP {status} from {url} ({ms}ms)"
-            )))
+            return Ok(format!("reachable ({ms}ms, model={})", profile.model));
         }
+        // Some OpenAI-compatible gateways disable GET /models (404/405); fall back to a tiny chat probe.
+        if matches!(
+            profile.kind,
+            LlmProviderKind::OpenAiCompat | LlmProviderKind::LocalLlamaCpp
+        ) && matches!(status.as_u16(), 404 | 405)
+        {
+            let chat_url = if base.ends_with("/chat/completions") {
+                base.to_string()
+            } else {
+                format!("{base}/chat/completions")
+            };
+            let body = json!({
+                "model": profile.model,
+                "messages": [{ "role": "user", "content": "ping" }],
+                "max_tokens": 1,
+                "temperature": 0.0,
+                "stream": false
+            });
+            let mut chat_req = self.http.post(&chat_url).timeout(probe_timeout).json(&body);
+            if let Some(ref k) = key {
+                chat_req = chat_req.bearer_auth(k);
+            }
+            let chat_start = Instant::now();
+            let chat_resp = chat_req.send().await?;
+            let chat_status = chat_resp.status();
+            let chat_ms = chat_start.elapsed().as_millis();
+            if chat_status.is_success() {
+                return Ok(format!("reachable ({chat_ms}ms, model={})", profile.model));
+            }
+            return Err(LlmError::BadResponse(format!(
+                "HTTP {chat_status} from {chat_url} ({chat_ms}ms)"
+            )));
+        }
+        Err(LlmError::BadResponse(format!(
+            "HTTP {status} from {url} ({ms}ms)"
+        )))
     }
 
     pub async fn verify_semantic(

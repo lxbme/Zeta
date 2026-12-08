@@ -4,6 +4,7 @@ import type { MemoryEntryDto } from "../types";
 import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
+import { SettingsGroup } from "./ui/settings-list";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "./ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "./ui/tabs";
 
@@ -11,6 +12,7 @@ interface Props {
   entries: MemoryEntryDto[];
   wordsPath: string;
   wordsContent: string;
+  wordsDirty: boolean;
   savingWords: boolean;
   onWordsChange: (content: string) => void;
   onSaveWords: () => void;
@@ -18,10 +20,17 @@ interface Props {
   onClearAll: () => void;
 }
 
+const LANG_LABEL: Record<MemoryEntryDto["preferred_lang"], string> = {
+  chinese: "中文",
+  english: "英文",
+  mixed: "中英混合",
+};
+
 export function MemoryView({
   entries,
   wordsPath,
   wordsContent,
+  wordsDirty,
   savingWords,
   onWordsChange,
   onSaveWords,
@@ -29,6 +38,7 @@ export function MemoryView({
   onClearAll,
 }: Props) {
   const [query, setQuery] = useState("");
+  const [confirmClear, setConfirmClear] = useState(false);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -51,119 +61,145 @@ export function MemoryView({
   );
 
   return (
-    <Tabs defaultValue="memory" className="flex flex-col">
-      <div className="flex items-center justify-between px-5 py-3 border-b border-zinc-800/80">
-        <TabsList>
-          <TabsTrigger value="memory">纠错记忆 ({entries.length})</TabsTrigger>
-          <TabsTrigger value="lexicon">自定义词库 ({wordLines} 词)</TabsTrigger>
-        </TabsList>
-        <span className="text-[11px] text-zinc-500">
-          温和平滑权重 · 仅在 Alt+⌫ / Tab 显式纠错后记录
-        </span>
-      </div>
-
-      <TabsContent value="memory" className="flex flex-col">
-        <div className="flex items-center justify-between gap-3 px-5 py-3 border-b border-zinc-800/80">
-          <div className="relative w-72">
-            <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-zinc-500" />
-            <Input
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder="搜索原拼音、偏好词或场景..."
-              className="pl-8"
-            />
-          </div>
-          <Button
-            size="sm"
-            variant="destructive"
-            disabled={entries.length === 0}
-            onClick={onClearAll}
-          >
-            <Trash2 className="w-3 h-3" />
-            清空记忆
-          </Button>
+    <div className="mx-auto max-w-[720px] px-7 py-6">
+      <Tabs defaultValue="memory" className="space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <TabsList>
+            <TabsTrigger value="memory">纠错记忆 ({entries.length})</TabsTrigger>
+            <TabsTrigger value="lexicon">自定义热词 ({wordLines})</TabsTrigger>
+          </TabsList>
+          <span className="text-[11.5px] text-[#7f7f89]">
+            仅在按 Tab / Alt+⌫ 主动纠错后温和记录
+          </span>
         </div>
 
-        <Table>
-          <TableHeader>
-            <TableRow className="hover:bg-transparent">
-              <TableHead className="pl-5">原输入</TableHead>
-              <TableHead>偏好词</TableHead>
-              <TableHead>语言</TableHead>
-              <TableHead>应用类别</TableHead>
-              <TableHead className="text-right">强化次数</TableHead>
-              <TableHead className="pr-5 text-right w-24">操作</TableHead>
-            </TableRow>
-          </TableHeader>
-          <TableBody>
-            {filtered.length === 0 ? (
-              <TableRow className="hover:bg-transparent">
-                <TableCell colSpan={6} className="py-12 text-center text-zinc-500">
-                  {entries.length === 0 ? "暂无持久化纠错记忆" : "无匹配记录"}
-                </TableCell>
-              </TableRow>
-            ) : (
-              filtered.map((entry) => (
-                <TableRow key={`${entry.app_category}:${entry.raw_input}:${entry.preferred_text}`}>
-                  <TableCell className="pl-5 font-mono text-zinc-300">{entry.raw_input}</TableCell>
-                  <TableCell className="font-medium text-zinc-100">{entry.preferred_text}</TableCell>
-                  <TableCell>
-                    <Badge
-                      variant={
-                        entry.preferred_lang === "chinese"
-                          ? "info"
-                          : entry.preferred_lang === "english"
-                            ? "secondary"
-                            : "warning"
-                      }
-                    >
-                      {entry.preferred_lang}
-                    </Badge>
-                  </TableCell>
-                  <TableCell className="font-mono text-[11px] text-zinc-500">
-                    {entry.app_category}
-                  </TableCell>
-                  <TableCell className="text-right font-mono tabular-nums text-zinc-300">
-                    ×{entry.count}
-                  </TableCell>
-                  <TableCell className="pr-5 text-right">
-                    <Button
-                      size="xs"
-                      variant="ghost"
-                      onClick={() => onForget(entry.raw_input)}
-                      className="text-zinc-400 hover:text-red-400"
-                    >
-                      忘记
-                    </Button>
-                  </TableCell>
+        <TabsContent value="memory">
+          <SettingsGroup className="overflow-hidden divide-y-0">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.07] px-3.5 py-2.5">
+              <div className="relative w-full sm:w-64">
+                <Search className="pointer-events-none absolute left-2.5 top-2.25 h-3.5 w-3.5 text-[#6e6e78]" />
+                <Input
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                  placeholder="搜索原拼音、偏好词或场景..."
+                  className="pl-8"
+                />
+              </div>
+
+              {confirmClear ? (
+                <div className="flex items-center gap-2">
+                  <span className="text-[12px] text-red-400">确认清空全部 {entries.length} 条？</span>
+                  <Button
+                    size="xs"
+                    variant="destructive"
+                    onClick={() => {
+                      setConfirmClear(false);
+                      onClearAll();
+                    }}
+                  >
+                    确认
+                  </Button>
+                  <Button size="xs" variant="ghost" onClick={() => setConfirmClear(false)}>
+                    取消
+                  </Button>
+                </div>
+              ) : (
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  disabled={entries.length === 0}
+                  onClick={() => setConfirmClear(true)}
+                  className="text-[#9a9aa4] hover:text-red-400"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  清空记忆
+                </Button>
+              )}
+            </div>
+
+            <Table>
+              <TableHeader>
+                <TableRow className="hover:bg-transparent">
+                  <TableHead className="pl-4">原输入</TableHead>
+                  <TableHead>偏好词</TableHead>
+                  <TableHead>语言</TableHead>
+                  <TableHead>场景</TableHead>
+                  <TableHead className="text-right">次数</TableHead>
+                  <TableHead className="w-20 pr-4 text-right">操作</TableHead>
                 </TableRow>
-              ))
-            )}
-          </TableBody>
-        </Table>
-      </TabsContent>
+              </TableHeader>
+              <TableBody>
+                {filtered.length === 0 ? (
+                  <TableRow className="hover:bg-transparent">
+                    <TableCell colSpan={6} className="py-12 text-center text-[12px] text-[#7f7f89]">
+                      {entries.length === 0 ? "暂无持久化纠错记忆" : "无匹配记录"}
+                    </TableCell>
+                  </TableRow>
+                ) : (
+                  filtered.map((entry) => (
+                    <TableRow key={`${entry.app_category}:${entry.raw_input}:${entry.preferred_text}`}>
+                      <TableCell className="pl-4 font-mono text-[#d4d4d8]">
+                        {entry.raw_input}
+                      </TableCell>
+                      <TableCell className="font-medium text-white">
+                        {entry.preferred_text}
+                      </TableCell>
+                      <TableCell>
+                        <Badge variant="secondary">
+                          {LANG_LABEL[entry.preferred_lang] ?? entry.preferred_lang}
+                        </Badge>
+                      </TableCell>
+                      <TableCell className="font-mono text-[11.5px] text-[#7f7f89]">
+                        {entry.app_category}
+                      </TableCell>
+                      <TableCell className="text-right font-mono tabular-nums text-[#a1a1aa]">
+                        ×{entry.count}
+                      </TableCell>
+                      <TableCell className="pr-4 text-right">
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          onClick={() => onForget(entry.raw_input)}
+                          className="text-[#8f8f99] hover:text-red-400"
+                        >
+                          忘记
+                        </Button>
+                      </TableCell>
+                    </TableRow>
+                  ))
+                )}
+              </TableBody>
+            </Table>
+          </SettingsGroup>
+        </TabsContent>
 
-      <TabsContent value="lexicon" className="flex flex-col">
-        <div className="flex items-center justify-between gap-3 px-5 py-3 border-b border-zinc-800/80">
-          <div className="font-mono text-[11px] text-zinc-400 truncate">
-            {wordsPath || "~/.config/zeta/user_words.txt"}
-          </div>
-          <Button size="sm" onClick={onSaveWords} disabled={savingWords}>
-            <Save className="w-3 h-3" />
-            {savingWords ? "保存中..." : "保存并热重载"}
-          </Button>
-        </div>
-        <div className="p-5">
-          <textarea
-            value={wordsContent}
-            onChange={(e) => onWordsChange(e.target.value)}
-            spellCheck={false}
-            rows={18}
-            placeholder="# 每行一个自定义英文/项目专有词，# 开头为注释"
-            className="w-full rounded-md border border-zinc-800 bg-zinc-950 p-3.5 font-mono text-xs leading-relaxed text-zinc-200 focus:border-zinc-600 focus:outline-none resize-y"
-          />
-        </div>
-      </TabsContent>
-    </Tabs>
+        <TabsContent value="lexicon">
+          <SettingsGroup className="overflow-hidden divide-y-0">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.07] px-4 py-2.5">
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="font-mono text-[11.5px] text-[#8f8f99] truncate">
+                  {wordsPath || "~/.config/zeta/user_words.txt"}
+                </span>
+                {wordsDirty && <Badge variant="warning">未保存</Badge>}
+              </div>
+              <Button size="xs" onClick={onSaveWords} disabled={savingWords}>
+                <Save className="h-3 w-3" />
+                {savingWords ? "保存中..." : "保存并热重载"}
+              </Button>
+            </div>
+            <div className="p-3.5">
+              <textarea
+                value={wordsContent}
+                onChange={(e) => onWordsChange(e.target.value)}
+                spellCheck={false}
+                rows={16}
+                placeholder="# 每行一个自定义英文/项目专有词，# 开头为注释"
+                className="w-full rounded-[7px] border border-white/[0.08] bg-[#121214] p-3.5 font-mono text-[12px] leading-relaxed text-[#ececee] placeholder:text-[#63636e] focus:border-[#3b82f6]/70 focus:outline-none resize-y"
+              />
+            </div>
+          </SettingsGroup>
+        </TabsContent>
+      </Tabs>
+    </div>
   );
 }

@@ -2,6 +2,7 @@ export type InputMode = "stream_replace" | "preedit_popup";
 export type SemanticApplyMode = "suggest" | "auto_apply";
 export type DownloadMirror = "auto" | "hugging_face" | "hf_mirror";
 export type LocalBackendMode = "managed_local" | "external_ollama" | "disabled";
+export type LlmProviderKind = "openai_compat" | "ollama" | "local_llamacpp";
 export type SidecarState =
   | "stopped"
   | "starting"
@@ -107,6 +108,37 @@ export interface DownloadProgressDto {
   error?: string;
 }
 
+export interface LlmProfileDto {
+  name: string;
+  kind: LlmProviderKind;
+  base_url: string;
+  model: string;
+  has_api_key: boolean;
+  api_key_masked?: string;
+  api_key_env?: string;
+  api_key_env_present: boolean;
+  is_local: boolean;
+  timeout_ms: number;
+}
+
+export interface LlmProfileUpsert {
+  name: string;
+  kind: LlmProviderKind;
+  base_url: string;
+  model: string;
+  api_key?: string;
+  api_key_env?: string;
+  is_local: boolean;
+  timeout_ms: number;
+}
+
+export interface ProfileProbeResult {
+  name: string;
+  ok: boolean;
+  detail: string;
+  latency_ms: number;
+}
+
 export interface ModelsOverviewDto {
   active_profile: string;
   system_ram_gb: number;
@@ -120,6 +152,13 @@ export interface ModelsOverviewDto {
   models: ModelStatusDto[];
   active_download?: DownloadProgressDto;
   available_profiles: string[];
+  profiles: LlmProfileDto[];
+  semantic_enabled: boolean;
+  semantic_profile: string;
+  semantic_apply_mode: SemanticApplyMode;
+  semantic_idle_ms: number;
+  daily_max_requests: number;
+  daily_max_cost_usd: number;
 }
 
 export interface ThemeConfig {
@@ -156,10 +195,28 @@ export interface MemoryEntryDto {
   updated_at: number;
 }
 
+export interface ConfigSummary {
+  config_path?: string;
+  input_mode: InputMode;
+  rime_schema: string;
+  llm_active_profile: string;
+  semantic_enabled: boolean;
+  semantic_profile: string;
+  semantic_apply_mode: SemanticApplyMode;
+  semantic_idle_ms: number;
+  daily_max_requests: number;
+  daily_max_cost_usd: number;
+  last_reload_error?: string;
+  reload_count: number;
+}
+
 export interface RuntimeConfigPatch {
   input_mode?: InputMode;
   llm_active_profile?: string;
   semantic_enabled?: boolean;
   semantic_apply_mode?: SemanticApplyMode;
   semantic_profile?: string;
+  semantic_idle_ms?: number;
+  daily_max_requests?: number;
+  daily_max_cost_usd?: number;
 }

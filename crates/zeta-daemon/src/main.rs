@@ -14,16 +14,16 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex, RwLock, mpsc};
 use tokio::task::AbortHandle;
 use zeta_core::{
-    EngineAction, EnglishLexicon, KeyEvent, LlmStrategy, MemoryStore, MockPinyinEngine,
-    PinyinEngine, SemanticApplyMode, TelemetryStore, ThemeConfig, WindowInfo, ZetaConfig,
-    ZetaEngine, builtin_model_catalog, default_models_dir, detect_system_ram_gb,
+    EngineAction, EnglishLexicon, KeyEvent, LlmProfile, LlmStrategy, MemoryStore,
+    MockPinyinEngine, PinyinEngine, SemanticApplyMode, TelemetryStore, ThemeConfig, WindowInfo,
+    ZetaConfig, ZetaEngine, builtin_model_catalog, default_models_dir, detect_system_ram_gb,
     find_llama_server_bin, keysym,
 };
 use zeta_llm::{LlmClient, LlmError};
 use zeta_protocol::{
     CheckSeverity, ConfigSummary, DaemonRequest, DaemonResponse, DoctorCheck, DoctorReport,
-    LocalBackendMode, MemoryEntryDto, ModelStatusDto, ModelsOverviewDto, PROTOCOL_VERSION,
-    RuntimeConfigPatch,
+    LlmProfileDto, LlmProfileUpsert, LocalBackendMode, MemoryEntryDto, ModelStatusDto,
+    ModelsOverviewDto, PROTOCOL_VERSION, ProfileProbeResult, RuntimeConfigPatch,
 };
 use zeta_rime::RimePinyinEngine;
 
@@ -118,6 +118,7 @@ impl DaemonState {
             semantic_enabled: rt.config.llm.semantic_verifier.enabled,
             semantic_profile: rt.config.llm.semantic_verifier.profile.clone(),
             semantic_apply_mode: rt.config.llm.semantic_verifier.apply_mode,
+            semantic_idle_ms: rt.config.llm.semantic_verifier.idle_ms,
             daily_max_requests: rt.config.llm.semantic_verifier.daily_max_requests,
             daily_max_cost_usd: rt.config.llm.semantic_verifier.daily_max_cost_usd,
             last_reload_error: rt.last_reload_error.clone(),
@@ -191,6 +192,41 @@ impl DaemonState {
         let mut available_profiles: Vec<String> = cfg.llm.profiles.keys().cloned().collect();
         available_profiles.sort();
 
+        let profiles: Vec<LlmProfileDto> = available_profiles
+            .iter()
+            .filter_map(|name| {
+                let p = cfg.llm.profiles.get(name)?;
+                let has_api_key = p.api_key.as_deref().is_some_and(|k| !k.trim().is_empty());
+                let api_key_masked = p
+                    .api_key
+                    .as_deref()
+                    .filter(|k| !k.trim().is_empty())
+                    .map(mask_api_key);
+                let api_key_env = p
+                    .api_key_env
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+                let api_key_env_present = api_key_env
+                    .as_deref()
+                    .is_some_and(|env_name| std::env::var(env_name).is_ok_and(|v| !v.is_empty()));
+                Some(LlmProfileDto {
+                    name: name.clone(),
+                    kind: p.kind,
+                    base_url: p.base_url.clone(),
+                    model: p.model.clone(),
+                    has_api_key,
+                    api_key_masked,
+                    api_key_env,
+                    api_key_env_present,
+                    is_local: p.is_local,
+                    timeout_ms: p.timeout_ms,
+                })
+            })
+            .collect();
+
+        let sv = &cfg.llm.semantic_verifier;
         ModelsOverviewDto {
             active_profile: cfg.llm.active_profile.clone(),
             system_ram_gb: detect_system_ram_gb(),
@@ -204,6 +240,159 @@ impl DaemonState {
             models,
             active_download,
             available_profiles,
+            profiles,
+            semantic_enabled: sv.enabled,
+            semantic_profile: sv.profile.clone(),
+            semantic_apply_mode: sv.apply_mode,
+            semantic_idle_ms: sv.idle_ms,
+            daily_max_requests: sv.daily_max_requests,
+            daily_max_cost_usd: sv.daily_max_cost_usd,
+        }
+    }
+
+    async fn upsert_llm_profile(
+        &self,
+        upsert: LlmProfileUpsert,
+        persist: bool,
+    ) -> Result<ModelsOverviewDto> {
+        let name = upsert.name.trim().to_string();
+        if name.is_empty() {
+            anyhow::bail!("节点名称不能为空");
+        }
+        if name == "disabled" || name == "managed_local" {
+            anyhow::bail!("'{name}' 为系统保留名称，请使用其他节点名称");
+        }
+        if !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        {
+            anyhow::bail!("节点名称仅支持英文字母、数字、下划线(_)、连字符(-)与点(.)");
+        }
+        let base_url = upsert.base_url.trim().trim_end_matches('/').to_string();
+        if !(base_url.starts_with("http://") || base_url.starts_with("https://")) {
+            anyhow::bail!("Endpoint 必须以 http:// 或 https:// 开头");
+        }
+        let model = upsert.model.trim().to_string();
+        if model.is_empty() {
+            anyhow::bail!("模型名称 (model) 不能为空");
+        }
+
+        let mut next_cfg = self.runtime.read().await.config.clone();
+        let existing_key = next_cfg
+            .llm
+            .profiles
+            .get(&name)
+            .and_then(|p| p.api_key.clone());
+
+        let api_key = match upsert.api_key {
+            None => existing_key,
+            Some(ref k) if k.trim().is_empty() => None,
+            Some(k) => Some(k.trim().to_string()),
+        };
+        let api_key_env = upsert
+            .api_key_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+
+        let timeout_ms = upsert.timeout_ms.clamp(100, 30_000);
+        next_cfg.llm.profiles.insert(
+            name,
+            LlmProfile {
+                kind: upsert.kind,
+                base_url,
+                model,
+                api_key,
+                api_key_env,
+                is_local: upsert.is_local,
+                timeout_ms,
+            },
+        );
+
+        next_cfg.validate()?;
+        if persist {
+            let target = self
+                .config_path
+                .clone()
+                .or_else(ZetaConfig::default_config_path)
+                .ok_or_else(|| anyhow::anyhow!("cannot determine config.toml path"))?;
+            next_cfg.save_to(&target)?;
+        }
+        let new_lex = Arc::new(EnglishLexicon::from_config(&next_cfg));
+        let new_llm = self.build_llm_client(&next_cfg).await;
+        {
+            let mut rt = self.runtime.write().await;
+            rt.config = next_cfg.clone();
+            rt.lexicon = new_lex.clone();
+            rt.llm = new_llm;
+            rt.reload_count += 1;
+            rt.last_reload_error = None;
+        }
+        self.propagate_hot_reload(&next_cfg, &new_lex).await;
+        Ok(self.models_overview().await)
+    }
+
+    async fn delete_llm_profile(&self, name: &str, persist: bool) -> Result<ModelsOverviewDto> {
+        let mut next_cfg = self.runtime.read().await.config.clone();
+        if next_cfg.llm.active_profile == name {
+            anyhow::bail!("节点 '{name}' 正在作为 L2 快路径引擎使用，请先切换后再删除");
+        }
+        if next_cfg.llm.semantic_verifier.enabled && next_cfg.llm.semantic_verifier.profile == name
+        {
+            anyhow::bail!("节点 '{name}' 正在作为 L3 语境纠错引擎使用，请先切换或关闭后再删除");
+        }
+        if next_cfg.llm.profiles.remove(name).is_none() {
+            anyhow::bail!("未找到节点 '{name}'");
+        }
+        if next_cfg.llm.semantic_verifier.profile == name {
+            next_cfg.llm.semantic_verifier.profile = next_cfg
+                .llm
+                .profiles
+                .keys()
+                .next()
+                .cloned()
+                .unwrap_or_else(|| "disabled".to_string());
+        }
+        next_cfg.validate()?;
+        if persist {
+            let target = self
+                .config_path
+                .clone()
+                .or_else(ZetaConfig::default_config_path)
+                .ok_or_else(|| anyhow::anyhow!("cannot determine config.toml path"))?;
+            next_cfg.save_to(&target)?;
+        }
+        let new_lex = Arc::new(EnglishLexicon::from_config(&next_cfg));
+        let new_llm = self.build_llm_client(&next_cfg).await;
+        {
+            let mut rt = self.runtime.write().await;
+            rt.config = next_cfg.clone();
+            rt.lexicon = new_lex.clone();
+            rt.llm = new_llm;
+            rt.reload_count += 1;
+            rt.last_reload_error = None;
+        }
+        self.propagate_hot_reload(&next_cfg, &new_lex).await;
+        Ok(self.models_overview().await)
+    }
+
+    async fn probe_llm_profile(&self, name: &str) -> ProfileProbeResult {
+        let llm = self.runtime.read().await.llm.clone();
+        let start = Instant::now();
+        match llm.probe_profile(name).await {
+            Ok(detail) => ProfileProbeResult {
+                name: name.to_string(),
+                ok: true,
+                detail,
+                latency_ms: start.elapsed().as_millis() as u64,
+            },
+            Err(e) => ProfileProbeResult {
+                name: name.to_string(),
+                ok: false,
+                detail: e.to_string(),
+                latency_ms: start.elapsed().as_millis() as u64,
+            },
         }
     }
 
@@ -322,6 +511,15 @@ impl DaemonState {
         }
         if let Some(sp) = patch.semantic_profile {
             next_cfg.llm.semantic_verifier.profile = sp;
+        }
+        if let Some(idle) = patch.semantic_idle_ms {
+            next_cfg.llm.semantic_verifier.idle_ms = idle.clamp(200, 5_000);
+        }
+        if let Some(max_req) = patch.daily_max_requests {
+            next_cfg.llm.semantic_verifier.daily_max_requests = max_req;
+        }
+        if let Some(max_cost) = patch.daily_max_cost_usd {
+            next_cfg.llm.semantic_verifier.daily_max_cost_usd = max_cost.max(0.0);
         }
         next_cfg.validate()?;
 
@@ -589,6 +787,17 @@ impl DaemonState {
             checks,
         }
     }
+}
+
+fn mask_api_key(key: &str) -> String {
+    let trimmed = key.trim();
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() <= 8 {
+        return "••••••••".to_string();
+    }
+    let prefix: String = chars.iter().take(6).collect();
+    let suffix: String = chars[chars.len() - 4..].iter().collect();
+    format!("{prefix}••••{suffix}")
 }
 
 fn file_mtime(path: &Path) -> Option<SystemTime> {
@@ -1026,6 +1235,25 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
             Err(e) => DaemonResponse::Error {
                 message: format!("switching local backend failed: {e:#}"),
             },
+        },
+        DaemonRequest::UpsertLlmProfile { profile, persist } => {
+            match state.upsert_llm_profile(profile, persist).await {
+                Ok(overview) => DaemonResponse::Models { overview },
+                Err(e) => DaemonResponse::Error {
+                    message: format!("saving LLM profile failed: {e:#}"),
+                },
+            }
+        }
+        DaemonRequest::DeleteLlmProfile { name, persist } => {
+            match state.delete_llm_profile(&name, persist).await {
+                Ok(overview) => DaemonResponse::Models { overview },
+                Err(e) => DaemonResponse::Error {
+                    message: format!("deleting LLM profile failed: {e:#}"),
+                },
+            }
+        }
+        DaemonRequest::ProbeLlmProfile { name } => DaemonResponse::ProfileProbe {
+            result: state.probe_llm_profile(&name).await,
         },
         DaemonRequest::CloseSession { session_id } => {
             let mut sessions = state.sessions.lock().await;

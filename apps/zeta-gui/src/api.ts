@@ -1,11 +1,15 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
+  ConfigSummary,
   DaemonStatus,
   DoctorReport,
   DownloadMirror,
+  LlmProfileDto,
+  LlmProfileUpsert,
   LocalBackendMode,
   MemoryEntryDto,
   ModelsOverviewDto,
+  ProfileProbeResult,
   RuntimeConfigPatch,
   StatsSnapshot,
   ThemeConfig,
@@ -174,6 +178,34 @@ let mockStatus: DaemonStatus = {
   cloud_budget_tripped: false,
 };
 
+let mockSemanticProfile = "openrouter_qwen3_235b";
+let mockSemanticIdleMs = 700;
+let mockDailyMaxRequests = 1500;
+let mockDailyMaxCostUsd = 0.5;
+let mockProfiles: LlmProfileDto[] = [
+  {
+    name: "local_qwen3_1_7b",
+    kind: "ollama",
+    base_url: "http://127.0.0.1:11434",
+    model: "qwen3:1.7b",
+    has_api_key: false,
+    api_key_env_present: false,
+    is_local: true,
+    timeout_ms: 800,
+  },
+  {
+    name: "openrouter_qwen3_235b",
+    kind: "openai_compat",
+    base_url: "https://openrouter.ai/api/v1",
+    model: "qwen/qwen3-235b-a22b-2507",
+    has_api_key: false,
+    api_key_env: "OPENROUTER_API_KEY",
+    api_key_env_present: true,
+    is_local: false,
+    timeout_ms: 3500,
+  },
+];
+
 export const api = {
   async getStatus(): Promise<DaemonStatus> {
     if (isTauriRuntime()) return invoke<DaemonStatus>("get_status");
@@ -243,6 +275,23 @@ export const api = {
     if (isTauriRuntime()) await invoke("reload_config");
   },
 
+  async getConfig(): Promise<ConfigSummary> {
+    if (isTauriRuntime()) return invoke<ConfigSummary>("get_config");
+    return {
+      config_path: "~/.config/zeta/config.toml",
+      input_mode: mockStatus.input_mode,
+      rime_schema: "rime_ice",
+      llm_active_profile: mockStatus.llm_profile,
+      semantic_enabled: mockStatus.semantic_enabled,
+      semantic_profile: mockSemanticProfile,
+      semantic_apply_mode: mockStatus.semantic_apply_mode,
+      semantic_idle_ms: mockSemanticIdleMs,
+      daily_max_requests: mockDailyMaxRequests,
+      daily_max_cost_usd: mockDailyMaxCostUsd,
+      reload_count: 1,
+    };
+  },
+
   async updateRuntimeConfig(patch: RuntimeConfigPatch, persist = true): Promise<void> {
     if (isTauriRuntime()) {
       await invoke("update_runtime_config", { patch, persist });
@@ -251,6 +300,10 @@ export const api = {
     if (patch.input_mode) mockStatus = { ...mockStatus, input_mode: patch.input_mode };
     if (patch.semantic_enabled !== undefined) mockStatus = { ...mockStatus, semantic_enabled: patch.semantic_enabled };
     if (patch.semantic_apply_mode) mockStatus = { ...mockStatus, semantic_apply_mode: patch.semantic_apply_mode };
+    if (patch.semantic_profile) mockSemanticProfile = patch.semantic_profile;
+    if (patch.semantic_idle_ms !== undefined) mockSemanticIdleMs = patch.semantic_idle_ms;
+    if (patch.daily_max_requests !== undefined) mockDailyMaxRequests = patch.daily_max_requests;
+    if (patch.daily_max_cost_usd !== undefined) mockDailyMaxCostUsd = patch.daily_max_cost_usd;
   },
 
   async getModels(): Promise<ModelsOverviewDto> {
@@ -262,7 +315,14 @@ export const api = {
       server_bin_found: false,
       sidecar_state: "stopped",
       idle_sleep_secs: 900,
-      available_profiles: ["local_qwen3_1_7b", "remote_ollama", "openrouter_qwen3_235b"],
+      available_profiles: mockProfiles.map((p) => p.name),
+      profiles: mockProfiles,
+      semantic_enabled: mockStatus.semantic_enabled,
+      semantic_profile: mockSemanticProfile,
+      semantic_apply_mode: mockStatus.semantic_apply_mode,
+      semantic_idle_ms: mockSemanticIdleMs,
+      daily_max_requests: mockDailyMaxRequests,
+      daily_max_cost_usd: mockDailyMaxCostUsd,
       models: [
         {
           entry: {
@@ -346,6 +406,51 @@ export const api = {
       llm_profile: mode === "managed_local" ? "managed_local" : mode === "disabled" ? "disabled" : ollamaProfile || "local_qwen3_1_7b",
     };
     return this.getModels();
+  },
+
+  async upsertLlmProfile(
+    profile: LlmProfileUpsert,
+    persist = true
+  ): Promise<ModelsOverviewDto> {
+    if (isTauriRuntime()) {
+      return invoke<ModelsOverviewDto>("upsert_llm_profile", { profile, persist });
+    }
+    const existing = mockProfiles.find((p) => p.name === profile.name);
+    const hasKey =
+      profile.api_key === undefined
+        ? Boolean(existing?.has_api_key)
+        : profile.api_key.trim().length > 0;
+    const next: LlmProfileDto = {
+      name: profile.name,
+      kind: profile.kind,
+      base_url: profile.base_url,
+      model: profile.model,
+      has_api_key: hasKey,
+      api_key_masked: hasKey ? "sk-mock••••1234" : undefined,
+      api_key_env: profile.api_key_env || undefined,
+      api_key_env_present: Boolean(profile.api_key_env),
+      is_local: profile.is_local,
+      timeout_ms: profile.timeout_ms,
+    };
+    mockProfiles = [...mockProfiles.filter((p) => p.name !== profile.name), next].sort((a, b) =>
+      a.name.localeCompare(b.name)
+    );
+    return this.getModels();
+  },
+
+  async deleteLlmProfile(name: string, persist = true): Promise<ModelsOverviewDto> {
+    if (isTauriRuntime()) {
+      return invoke<ModelsOverviewDto>("delete_llm_profile", { name, persist });
+    }
+    mockProfiles = mockProfiles.filter((p) => p.name !== name);
+    return this.getModels();
+  },
+
+  async probeLlmProfile(name: string): Promise<ProfileProbeResult> {
+    if (isTauriRuntime()) {
+      return invoke<ProfileProbeResult>("probe_llm_profile", { name });
+    }
+    return { name, ok: true, detail: "reachable (120ms, mock)", latency_ms: 120 };
   },
 
   async getTheme(): Promise<ThemeConfig> {

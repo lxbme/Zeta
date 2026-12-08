@@ -27,32 +27,28 @@
 
 :root {
   color-scheme: dark;
-  --background: #09090b;
-  --foreground: #fafafa;
-  --card: #0c0c0e;
-  --card-foreground: #fafafa;
-  --popover: #09090b;
-  --popover-foreground: #fafafa;
-  --primary: #fafafa;
-  --primary-foreground: #09090b;
-  --secondary: #18181b;
-  --secondary-foreground: #fafafa;
-  --muted: #18181b;
-  --muted-foreground: #a1a1aa;
-  --accent: #18181b;
-  --accent-foreground: #fafafa;
+  --background: #111113;
+  --foreground: #ececee;
+  --card: #19191c;
+  --card-foreground: #ececee;
+  --popover: #1f1f23;
+  --popover-foreground: #ececee;
+  --primary: #3b82f6;
+  --primary-foreground: #ffffff;
+  --secondary: #242428;
+  --secondary-foreground: #e4e4e7;
+  --muted: #1e1e22;
+  --muted-foreground: #8f8f99;
+  --accent: #252529;
+  --accent-foreground: #f4f4f5;
   --destructive: #ef4444;
-  --destructive-foreground: #fafafa;
-  --border: #27272a;
-  --input: #27272a;
-  --ring: #d4d4d8;
-  --chart-1: #3b82f6;
-  --chart-2: #10b981;
-  --chart-3: #a855f7;
-  --chart-4: #f59e0b;
-  --chart-5: #71717a;
-  font-family: "Inter", "Noto Sans CJK SC", -apple-system, BlinkMacSystemFont, sans-serif;
+  --destructive-foreground: #ffffff;
+  --border: rgba(255, 255, 255, 0.08);
+  --input: rgba(255, 255, 255, 0.1);
+  --ring: rgba(59, 130, 246, 0.45);
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "PingFang SC", "Noto Sans CJK SC", sans-serif;
   text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
 }
 
 * {
@@ -63,11 +59,31 @@ body {
   margin: 0;
   background: var(--background);
   color: var(--foreground);
+  font-size: 13px;
+  line-height: 1.5;
   font-feature-settings: "cv02", "cv03", "cv04", "cv11";
 }
 
 .tabular-nums {
   font-variant-numeric: tabular-nums;
+}
+
+.kbd-cap {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 1.4rem;
+  height: 1.375rem;
+  padding: 0 0.4rem;
+  border-radius: 5px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: #232327;
+  box-shadow: inset 0 -1px 0 rgba(0, 0, 0, 0.35);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11px;
+  font-weight: 500;
+  color: #d4d4d8;
+  line-height: 1;
 }
 
 ::-webkit-scrollbar {
@@ -78,9 +94,9 @@ body {
   background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: #27272a;
+  background: rgba(255, 255, 255, 0.12);
   border-radius: 9999px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: #3f3f46;
+  background: rgba(255, 255, 255, 0.22);
 }

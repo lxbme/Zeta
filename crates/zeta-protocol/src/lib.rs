@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use zeta_core::{
     Candidate, CandidateLang, DownloadMirror, EngineAction, InputMode, KeyModifiers,
-    ModelCatalogEntry, SemanticApplyMode, StatsSnapshot, ThemeConfig,
+    LlmProviderKind, ModelCatalogEntry, SemanticApplyMode, StatsSnapshot, ThemeConfig,
 };
 
 /// Wire protocol version between `zeta-daemon` and all frontends / CLI / Phase 3 GUI.
@@ -23,6 +23,12 @@ pub struct RuntimeConfigPatch {
     pub semantic_apply_mode: Option<SemanticApplyMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub semantic_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub semantic_idle_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_max_requests: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_max_cost_usd: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -34,11 +40,17 @@ pub struct ConfigSummary {
     pub semantic_enabled: bool,
     pub semantic_profile: String,
     pub semantic_apply_mode: SemanticApplyMode,
+    #[serde(default = "default_semantic_idle_ms")]
+    pub semantic_idle_ms: u64,
     pub daily_max_requests: u32,
     pub daily_max_cost_usd: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_reload_error: Option<String>,
     pub reload_count: u64,
+}
+
+fn default_semantic_idle_ms() -> u64 {
+    700
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,6 +121,56 @@ pub struct ModelStatusDto {
     pub active: bool,
 }
 
+/// Safe, non-secret projection of an `[llm.profiles.<name>]` entry for GUI / CLI display.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LlmProfileDto {
+    pub name: String,
+    pub kind: LlmProviderKind,
+    pub base_url: String,
+    pub model: String,
+    pub has_api_key: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_masked: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_env: Option<String>,
+    #[serde(default)]
+    pub api_key_env_present: bool,
+    pub is_local: bool,
+    pub timeout_ms: u64,
+}
+
+/// Payload for creating or updating an `[llm.profiles.<name>]` entry.
+/// - `api_key == None`: preserve existing stored `api_key`
+/// - `api_key == Some("")`: clear stored `api_key`
+/// - `api_key == Some(val)`: overwrite stored `api_key`
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LlmProfileUpsert {
+    pub name: String,
+    pub kind: LlmProviderKind,
+    pub base_url: String,
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_env: Option<String>,
+    #[serde(default)]
+    pub is_local: bool,
+    #[serde(default = "default_upsert_timeout_ms")]
+    pub timeout_ms: u64,
+}
+
+fn default_upsert_timeout_ms() -> u64 {
+    2500
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProfileProbeResult {
+    pub name: String,
+    pub ok: bool,
+    pub detail: String,
+    pub latency_ms: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelsOverviewDto {
     pub active_profile: String,
@@ -127,6 +189,20 @@ pub struct ModelsOverviewDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_download: Option<DownloadProgressDto>,
     pub available_profiles: Vec<String>,
+    #[serde(default)]
+    pub profiles: Vec<LlmProfileDto>,
+    #[serde(default)]
+    pub semantic_enabled: bool,
+    #[serde(default)]
+    pub semantic_profile: String,
+    #[serde(default)]
+    pub semantic_apply_mode: SemanticApplyMode,
+    #[serde(default = "default_semantic_idle_ms")]
+    pub semantic_idle_ms: u64,
+    #[serde(default)]
+    pub daily_max_requests: u32,
+    #[serde(default)]
+    pub daily_max_cost_usd: f64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -230,6 +306,19 @@ pub enum DaemonRequest {
         #[serde(default = "default_true")]
         persist: bool,
     },
+    UpsertLlmProfile {
+        profile: LlmProfileUpsert,
+        #[serde(default = "default_true")]
+        persist: bool,
+    },
+    DeleteLlmProfile {
+        name: String,
+        #[serde(default = "default_true")]
+        persist: bool,
+    },
+    ProbeLlmProfile {
+        name: String,
+    },
 }
 
 fn default_true() -> bool {
@@ -322,6 +411,9 @@ pub enum DaemonResponse {
         model_id: String,
         url: String,
     },
+    ProfileProbe {
+        result: ProfileProbeResult,
+    },
     NoUpdate,
     Ok,
     Error {
@@ -366,5 +458,34 @@ mod tests {
         let encoded = serde_json::to_string(&req).unwrap();
         let decoded: DaemonRequest = serde_json::from_str(&encoded).unwrap();
         assert!(matches!(decoded, DaemonRequest::UpdateRuntimeConfig { persist: true, .. }));
+    }
+
+    #[test]
+    fn llm_profile_upsert_and_probe_roundtrip() {
+        let req = DaemonRequest::UpsertLlmProfile {
+            profile: LlmProfileUpsert {
+                name: "deepseek_cloud".into(),
+                kind: LlmProviderKind::OpenAiCompat,
+                base_url: "https://api.deepseek.com/v1".into(),
+                model: "deepseek-chat".into(),
+                api_key: None,
+                api_key_env: Some("DEEPSEEK_API_KEY".into()),
+                is_local: false,
+                timeout_ms: 3500,
+            },
+            persist: true,
+        };
+        let encoded = serde_json::to_string(&req).unwrap();
+        let decoded: DaemonRequest = serde_json::from_str(&encoded).unwrap();
+        match decoded {
+            DaemonRequest::UpsertLlmProfile { profile, persist } => {
+                assert!(persist);
+                assert_eq!(profile.name, "deepseek_cloud");
+                assert_eq!(profile.kind, LlmProviderKind::OpenAiCompat);
+                assert_eq!(profile.api_key, None);
+                assert_eq!(profile.api_key_env.as_deref(), Some("DEEPSEEK_API_KEY"));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
     }
 }

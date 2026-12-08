@@ -12,8 +12,8 @@ use tauri::Manager;
 use zeta_core::{InputMode, SemanticApplyMode};
 use zeta_core::{DownloadMirror, ThemeConfig};
 use zeta_protocol::{
-    ConfigSummary, DaemonRequest, DaemonResponse, DoctorReport, LocalBackendMode, MemoryEntryDto,
-    ModelsOverviewDto, RuntimeConfigPatch,
+    ConfigSummary, DaemonRequest, DaemonResponse, DoctorReport, LlmProfileUpsert, LocalBackendMode,
+    MemoryEntryDto, ModelsOverviewDto, ProfileProbeResult, RuntimeConfigPatch,
 };
 
 #[tauri::command]
@@ -48,6 +48,15 @@ fn get_doctor() -> Result<DoctorReport, String> {
 #[tauri::command]
 fn reload_config() -> Result<DaemonResponse, String> {
     ipc::call_daemon(&DaemonRequest::ReloadConfig)
+}
+
+#[tauri::command]
+fn get_config() -> Result<ConfigSummary, String> {
+    match ipc::call_daemon(&DaemonRequest::GetConfig)? {
+        DaemonResponse::Config { config } => Ok(config),
+        DaemonResponse::Error { message } => Err(message),
+        other => Err(format!("unexpected response: {other:?}")),
+    }
 }
 
 #[tauri::command]
@@ -94,6 +103,36 @@ fn select_local_backend(
         persist,
     })? {
         DaemonResponse::Models { overview } => Ok(overview),
+        DaemonResponse::Error { message } => Err(message),
+        other => Err(format!("unexpected response: {other:?}")),
+    }
+}
+
+#[tauri::command]
+fn upsert_llm_profile(
+    profile: LlmProfileUpsert,
+    persist: bool,
+) -> Result<ModelsOverviewDto, String> {
+    match ipc::call_daemon(&DaemonRequest::UpsertLlmProfile { profile, persist })? {
+        DaemonResponse::Models { overview } => Ok(overview),
+        DaemonResponse::Error { message } => Err(message),
+        other => Err(format!("unexpected response: {other:?}")),
+    }
+}
+
+#[tauri::command]
+fn delete_llm_profile(name: String, persist: bool) -> Result<ModelsOverviewDto, String> {
+    match ipc::call_daemon(&DaemonRequest::DeleteLlmProfile { name, persist })? {
+        DaemonResponse::Models { overview } => Ok(overview),
+        DaemonResponse::Error { message } => Err(message),
+        other => Err(format!("unexpected response: {other:?}")),
+    }
+}
+
+#[tauri::command]
+fn probe_llm_profile(name: String) -> Result<ProfileProbeResult, String> {
+    match ipc::call_daemon(&DaemonRequest::ProbeLlmProfile { name })? {
+        DaemonResponse::ProfileProbe { result } => Ok(result),
         DaemonResponse::Error { message } => Err(message),
         other => Err(format!("unexpected response: {other:?}")),
     }
@@ -257,10 +296,14 @@ fn main() {
             reset_stats,
             get_doctor,
             reload_config,
+            get_config,
             update_runtime_config,
             get_models,
             download_model,
             select_local_backend,
+            upsert_llm_profile,
+            delete_llm_profile,
+            probe_llm_profile,
             get_theme,
             update_theme,
             apply_theme_preset,

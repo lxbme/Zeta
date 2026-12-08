@@ -72,29 +72,30 @@ Confirmed architecture:
 - **Themeable Bubble**: Font, colors, radius, padding, and timeouts are externalized into `ThemeConfig` (`~/.config/zeta/theme.toml` + built-in presets), hot-reloaded live and editable from the Phase 3.2 GUI.
 - **Linux Focus**: Pure native Wayland (`zwp_input_method_v2`) without XWayland legacy baggage (`fcitx5-zeta` remains in repo as optional fallback).
 
-### Phase 3.1: Standalone Linux Wayland Frontend (`frontends/zeta-wayland`) (Completed — `9679658`..`476f8d5`)
+### Phase 3.1: Standalone Linux Wayland Frontend (`frontends/zeta-wayland`) (Completed — `9679658`..`c4ffca1`)
 1. **Theme System (`zeta-core::theme`)**:
-   - `ThemeConfig` with RGBA hex palette, font family/size, capsule border radius/padding, `keycap_bg`/`keycap_border`, semantic/privacy accent colors, and built-in presets (`catppuccin-mocha`, `catppuccin-latte`, `tokyo-night`, `minimal-light`), hot-reloaded from `~/.config/zeta/theme.toml`.
+   - `ThemeConfig` with RGBA hex palette, font family/size, capsule border radius/padding, `keycap_bg`/`keycap_border`, semantic/privacy accent colors, and built-in presets (`macos-light`, `macos-dark`, `catppuccin-mocha`, `catppuccin-latte`, `tokyo-night`, `minimal-light`), hot-reloaded from `~/.config/zeta/theme.toml`.
 2. **Zero-Polling Async Event Push (`zeta-protocol` + `zeta-daemon`)**:
    - Added `DaemonRequest::Subscribe { session_id }` so `zeta-wayland` (and future GUI) receives `AsyncUpdate` / `SemanticHint` / `AsyncCommit` instantaneously instead of 300ms polling.
 3. **Pure Rust Wayland IME (`frontends/zeta-wayland`)**:
-   - `zwp_input_method_v2` + `zwp_input_method_keyboard_grab_v2` + `zwp_virtual_keyboard_v1` + `xkbcommon` with exact key press/release pairing, key repeat, native `Password`/`Pin` purpose bypass, and UTF-8 byte-accurate `delete_surrounding_text` (with `Backspace * N` fallback).
-   - Minimal borderless 1-line floating capsule (`zwp_input_popup_surface_v2` + 2x HiDPI Cairo/Pango SHM) with Cairo vector icon badges, label-free layout, tactile `Kbd` shortcut keycaps, and custom vector arrows — live-verified 5/5 on Hyprland via `/dev/uinput`.
+   - `zwp_input_method_v2` + `zwp_input_method_keyboard_grab_v2` + `zwp_virtual_keyboard_v1` + `xkbcommon` with exact key press/release pairing, key repeat, native `Password`/`Pin` purpose bypass, modifier-safe `Backspace * N` + `commit_string` replacement (eliminating Chromium/Electron `delete_surrounding_text` drops), and zero-jitter `Tab` preview candidate picking.
+   - 1:1 macOS-style floating candidate & hint panel rendered at exact fractional Wayland scale (`wp_fractional_scale_v1` + `wp_viewporter`, unified Pango baseline alignment, matched measure/render Cairo context, live multi-page `‹ 1/3 ›` indicator, and clean unmap/rebuild to prevent Hyprland shadow ghosting).
+   - Persistent FreeDesktop `StatusNotifierItem` (Waybar tray icon with quick mode/semantic menu & one-click Control Center launch).
 
 ### Phase 3.2: Managed Self-Hosted Local Model & Tauri v2 Control Center GUI (Completed)
 1. **Managed `llama-server` Sidecar (`zeta-core::models` + `zeta-daemon::sidecar`)**:
    - Zero-dependency self-hosted local small LLM option (`active_profile = "managed_local"`) alongside existing Ollama & cloud endpoints: crash-isolated `llama-server` child process, Metal/Vulkan/CPU support, `cache_prompt: true`, idle sleep (`idle_sleep_secs = 900`), and automatic port/health supervision.
    - Hardware-tiered GGUF model catalog (`qwen3-1.7b-q4` Recommended, `qwen3-0.6b-q4` CPU/iGPU, `qwen2.5-0.5b-q4` ultra-light) with HuggingFace + domestic mirror (`hf-mirror.com`) async HTTP `Range` resumable downloads and live progress RPCs.
-   - Extended `zeta-protocol` (`GetModels`, `DownloadModel`, `SelectLocalBackend`, `GetTheme`, `UpdateTheme`, `GetUserWords`, `SaveUserWords`) and `zeta-cli` (`models list|download|use`, `theme show|preset`).
+   - Extended `zeta-protocol` (`GetModels`, `DownloadModel`, `SelectLocalBackend`, `UpsertLlmProfile`, `DeleteLlmProfile`, `ProbeLlmProfile`, `GetTheme`, `UpdateTheme`, `GetUserWords`, `SaveUserWords`) and `zeta-cli` (`models list|download|use`, `theme show|preset`).
 2. **Tauri v2 Desktop Control Center & System Tray (`apps/zeta-gui`)**:
-   - On-demand cross-platform Tauri v2 + React 19 + Tailwind CSS v4 app + native system tray (`TrayIconBuilder`), 100% driven by `zeta-protocol`:
-     - Telemetry Dashboard (`GetStats` + cloud budget bar + quick toggles)
-     - Models & Engines (self-hosted `llama-server` one-click download & mirror selector / external Ollama / offline / semantic verifier)
+   - On-demand cross-platform Tauri v2 + React 19 + Tailwind CSS v4 + Radix/shadcn UI + Recharts app (Linear/macOS Settings aesthetic), 100% driven by `zeta-protocol`:
+     - Quick Setup & Input Preferences (presets, stream/popup toggle, semantic mode & shortcut cheat sheet)
+     - AI Models & Providers: full **L3 cloud semantic verifier** configuration (mode, bound profile, idle delay, daily request/USD budget caps), unified **LLM Profile manager** (create/edit/delete `OpenAI-compat` / `Ollama` / `llama.cpp` endpoints, provider quick presets for OpenRouter/DeepSeek/DashScope/SiliconFlow/OpenAI/Ollama, masked API key preservation or env var auth, live connectivity & latency probe), and **L2 fast-path** self-hosted GGUF sidecar / external node / offline switching
      - Floating Capsule Theme Studio (live 1:1 visual preview + presets + sliders/color pickers writing `~/.config/zeta/theme.toml`)
      - Memory & Custom Lexicon Manager (`ListMemory`/`ForgetMemory`/`ClearMemory` + live `user_words.txt` editor)
-     - Health Diagnostics (`Doctor` live checklist & hot reload)
+     - Telemetry Dashboard (`GetStats` Recharts charts + cloud budget bar) & Health Diagnostics (`Doctor` live checklist & hot reload)
 3. **Verification Baseline**:
-   - `cargo test --workspace`: **42/42 passed**; `pnpm tauri build --no-bundle` (`webkit2gtk-4.1 2.54.4`): native 16MB Tauri v2 release binary (`~/.local/bin/zeta-gui`) built cleanly and live-verified on Hyprland against running `zeta-daemon` (real-time telemetry, mode/semantic toggles, daemon status, and all 7 Phase 3.2 RPCs verified; `doctor` 7/7 HEALTHY).
+   - `cargo test --workspace`: **45/45 passed**; `cd apps/zeta-gui && pnpm build` (`tsc && vite build`): 0 errors; `pnpm tauri build --no-bundle`: native 16MB Tauri v2 release binary (`~/.local/bin/zeta-gui`) built cleanly and live-verified on Hyprland against running `zeta-daemon` + `zeta-wayland` (`zeta-cli doctor` **7/7 HEALTHY**).
 
 ### Phase 3.3: Packaging & Cross-Platform Native Shells (Next)
 - Single-package Linux distribution (Arch `PKGBUILD` / AUR + systemd user units).

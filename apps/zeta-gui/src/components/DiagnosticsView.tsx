@@ -1,70 +1,97 @@
 import { AlertTriangle, CheckCircle2, RefreshCw, XCircle } from "lucide-react";
-import type { DoctorReport } from "../types";
-import { Badge } from "./ui/badge";
+import type { ConfigSummary, DoctorReport } from "../types";
 import { Button } from "./ui/button";
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "./ui/table";
+import { SettingsGroup, SettingsRow, SettingsSection } from "./ui/settings-list";
 
 interface Props {
   report: DoctorReport | null;
+  config: ConfigSummary | null;
   loading: boolean;
   onRunDoctor: () => void;
 }
 
-export function DiagnosticsView({ report, loading, onRunDoctor }: Props) {
+export function DiagnosticsView({ report, config, loading, onRunDoctor }: Props) {
   const checks = report?.checks ?? [];
   const okCount = checks.filter((c) => c.status === "ok").length;
 
   return (
-    <div className="flex flex-col">
-      <div className="flex items-center justify-between px-5 py-3.5 border-b border-zinc-800/80">
-        <div className="flex items-center gap-2.5">
-          <Badge variant={report?.ok ? "success" : "warning"}>
-            {report?.ok ? "HEALTHY" : "CHECK REQUIRED"}
-          </Badge>
-          <span className="text-xs text-zinc-300 tabular-nums">
-            {okCount} / {checks.length} 项自检通过
-          </span>
-          {report && (
-            <span className="font-mono text-[11px] text-zinc-500">
-              daemon {report.daemon_version} · protocol v{report.protocol_version}
-            </span>
-          )}
-        </div>
-        <Button size="sm" variant="outline" onClick={onRunDoctor} disabled={loading}>
-          <RefreshCw className={`w-3 h-3 ${loading ? "animate-spin" : ""}`} />
-          重新检测
-        </Button>
-      </div>
+    <div className="mx-auto max-w-[720px] space-y-6 px-7 py-6">
+      <SettingsSection title="诊断概览">
+        <SettingsGroup>
+          <SettingsRow
+            title={
+              <span className="flex items-center gap-2">
+                <span
+                  className={`h-2 w-2 rounded-full ${
+                    report?.ok ? "bg-emerald-400" : "bg-amber-400"
+                  }`}
+                />
+                <span>{report?.ok ? "所有核心组件正常" : "存在待检查项"}</span>
+                <span className="font-mono text-[12px] font-normal text-[#8f8f99] tabular-nums">
+                  {okCount}/{checks.length}
+                </span>
+              </span>
+            }
+            description={
+              <span className="font-mono text-[11.5px]">
+                {report ? `daemon v${report.daemon_version} · protocol v${report.protocol_version}` : "未连接"}
+                {config?.config_path ? ` · ${config.config_path}` : ""}
+              </span>
+            }
+          >
+            <Button size="xs" variant="outline" onClick={onRunDoctor} disabled={loading}>
+              <RefreshCw className={`h-3 w-3 ${loading ? "animate-spin" : ""}`} />
+              重新检测
+            </Button>
+          </SettingsRow>
+        </SettingsGroup>
+      </SettingsSection>
 
-      <Table>
-        <TableHeader>
-          <TableRow className="hover:bg-transparent">
-            <TableHead className="pl-5 w-10">状态</TableHead>
-            <TableHead className="w-56">检查项</TableHead>
-            <TableHead className="pr-5">实时详情</TableHead>
-          </TableRow>
-        </TableHeader>
-        <TableBody>
-          {checks.map((check) => (
-            <TableRow key={check.id}>
-              <TableCell className="pl-5">
-                {check.status === "ok" ? (
-                  <CheckCircle2 className="w-4 h-4 text-emerald-400" />
-                ) : check.status === "warn" ? (
-                  <AlertTriangle className="w-4 h-4 text-amber-400" />
-                ) : (
-                  <XCircle className="w-4 h-4 text-red-400" />
-                )}
-              </TableCell>
-              <TableCell className="font-medium text-zinc-100">{check.title}</TableCell>
-              <TableCell className="pr-5">
-                <div className="font-mono text-[11px] text-zinc-300">{check.detail}</div>
-                {check.hint && <div className="text-[11px] text-amber-400/90 mt-1">{check.hint}</div>}
-              </TableCell>
-            </TableRow>
-          ))}
-        </TableBody>
-      </Table>
+      <SettingsSection title="详细检查项">
+        <SettingsGroup>
+          {checks.length === 0 ? (
+            <div className="px-4 py-10 text-center text-[12px] text-[#8b8b96]">
+              暂无自检数据，请点击「重新检测」。
+            </div>
+          ) : (
+            checks.map((check) => (
+              <div key={check.id} className="flex items-start gap-3 px-4 py-3">
+                <div className="mt-0.5 shrink-0">
+                  {check.status === "ok" ? (
+                    <CheckCircle2 className="h-4 w-4 text-emerald-400" />
+                  ) : check.status === "warn" ? (
+                    <AlertTriangle className="h-4 w-4 text-amber-400" />
+                  ) : (
+                    <XCircle className="h-4 w-4 text-red-400" />
+                  )}
+                </div>
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[13px] font-medium text-[#ececee]">{check.title}</span>
+                    <span
+                      className={`text-[11px] font-medium ${
+                        check.status === "ok"
+                          ? "text-emerald-400"
+                          : check.status === "warn"
+                            ? "text-amber-400"
+                            : "text-red-400"
+                      }`}
+                    >
+                      {check.status === "ok" ? "通过" : check.status === "warn" ? "警告" : "失败"}
+                    </span>
+                  </div>
+                  <div className="mt-0.5 font-mono text-[11.5px] text-[#9a9aa4] break-all">
+                    {check.detail}
+                  </div>
+                  {check.hint && (
+                    <div className="mt-1.5 text-[12px] text-amber-300/90">建议：{check.hint}</div>
+                  )}
+                </div>
+              </div>
+            ))
+          )}
+        </SettingsGroup>
+      </SettingsSection>
     </div>
   );
 }
