@@ -154,6 +154,8 @@ pub struct ShortcutConfig {
     pub undo_flip: String,
     pub toggle_candidate_lang: String,
     pub commit_raw_english: String,
+    /// Toggles forced half-width ASCII punctuation mode (default: `"Ctrl+."`).
+    pub toggle_ascii_punct: String,
     pub undo_window_ms: u64,
 }
 
@@ -163,6 +165,7 @@ impl Default for ShortcutConfig {
             undo_flip: "Alt+Backspace".to_string(),
             toggle_candidate_lang: "Tab".to_string(),
             commit_raw_english: "Return".to_string(),
+            toggle_ascii_punct: "Ctrl+.".to_string(),
             undo_window_ms: 10_000,
         }
     }
@@ -198,6 +201,8 @@ impl KeyCombo {
             "escape" | "esc" => keysym::ESCAPE,
             "space" => keysym::SPACE,
             "delete" | "del" => keysym::DELETE,
+            "period" | "dot" => '.' as u32,
+            "comma" => ',' as u32,
             s if s.len() == 1 => s.chars().next().unwrap() as u32,
             other => anyhow::bail!("unsupported key name in shortcut: {other}"),
         };
@@ -502,6 +507,12 @@ impl ZetaConfig {
                 self.shortcuts.commit_raw_english
             )
         })?;
+        KeyCombo::parse(&self.shortcuts.toggle_ascii_punct).with_context(|| {
+            format!(
+                "invalid shortcuts.toggle_ascii_punct '{}'",
+                self.shortcuts.toggle_ascii_punct
+            )
+        })?;
         KeyCombo::parse(&self.llm.semantic_verifier.accept_shortcut).with_context(|| {
             format!(
                 "invalid llm.semantic_verifier.accept_shortcut '{}'",
@@ -671,5 +682,21 @@ mod tests {
             },
         );
         assert!(combo.matches(&ev));
+    }
+
+    #[test]
+    fn parse_toggle_ascii_punct_shortcut() {
+        let dot_combo = KeyCombo::parse("Ctrl+.").unwrap();
+        let period_combo = KeyCombo::parse("Ctrl+period").unwrap();
+        let ev = KeyEvent::special(
+            '.' as u32,
+            KeyModifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+        );
+        assert!(dot_combo.matches(&ev));
+        assert!(period_combo.matches(&ev));
+        assert!(!dot_combo.matches(&KeyEvent::from_char('.')));
     }
 }

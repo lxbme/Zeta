@@ -664,6 +664,8 @@ fn short_badge(badge: &str) -> String {
         "语义".to_string()
     } else if badge.contains("隐私") {
         "隐私".to_string()
+    } else if badge.contains("·半") {
+        "半".to_string()
     } else if badge.starts_with("流") {
         "流".to_string()
     } else if badge.is_empty() {
