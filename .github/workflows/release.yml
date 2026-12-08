@@ -1,0 +1,120 @@
+name: Zeta Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag label (used for tarball naming in manual runs)"
+        required: false
+        default: "v0.1.0-dev"
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux-x86_64:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Determine release tag
+        id: meta
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=${{ github.event.inputs.tag }}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install system build dependencies (librime, Wayland, Cairo/Pango, Tauri WebKitGTK)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            librime-dev pkg-config cmake g++ \
+            libxkbcommon-dev libwayland-dev libcairo2-dev libpango1.0-dev \
+            libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev \
+            librsvg2-dev patchelf
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup pnpm & Node.js
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: apps/zeta-gui/pnpm-lock.yaml
+
+      - name: Build core release binaries (zeta-daemon, zeta-wayland, zeta-cli)
+        run: cargo build --release --bin zeta-daemon --bin zeta-wayland --bin zeta-cli
+
+      - name: Build Tauri v2 Control Center binary (zeta-gui)
+        working-directory: apps/zeta-gui
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm tauri build --no-bundle
+
+      - name: Assemble split Linux x86_64 release tarballs & SHA256SUMS
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          mkdir -p dist-release
+          CORE_DIR="dist-release/zeta-${TAG}-linux-x86_64"
+          GUI_DIR="dist-release/zeta-gui-${TAG}-linux-x86_64"
+
+          # 1. Core tarball (`zeta-ime`)
+          mkdir -p "${CORE_DIR}/bin" "${CORE_DIR}/systemd" "${CORE_DIR}/share/zeta"
+          install -m755 target/release/zeta-daemon  "${CORE_DIR}/bin/zeta-daemon"
+          install -m755 target/release/zeta-wayland "${CORE_DIR}/bin/zeta-wayland"
+          install -m755 target/release/zeta-cli     "${CORE_DIR}/bin/zeta-cli"
+          install -m644 packaging/systemd/zeta-daemon.service  "${CORE_DIR}/systemd/zeta-daemon.service"
+          install -m644 packaging/systemd/zeta-wayland.service "${CORE_DIR}/systemd/zeta-wayland.service"
+          install -m644 config/zeta.example.toml  "${CORE_DIR}/share/zeta/config.example.toml"
+          install -m644 config/theme.example.toml "${CORE_DIR}/share/zeta/theme.example.toml"
+          install -m755 packaging/tarball/install.sh   "${CORE_DIR}/install.sh"
+          install -m755 packaging/tarball/uninstall.sh "${CORE_DIR}/uninstall.sh"
+
+          # 2. GUI tarball (`zeta-ime-gui`)
+          mkdir -p "${GUI_DIR}/bin" "${GUI_DIR}/share/applications" \
+            "${GUI_DIR}/share/icons/hicolor/32x32/apps" \
+            "${GUI_DIR}/share/icons/hicolor/128x128/apps" \
+            "${GUI_DIR}/share/icons/hicolor/256x256/apps"
+          install -m755 apps/zeta-gui/src-tauri/target/release/zeta-gui "${GUI_DIR}/bin/zeta-gui"
+          install -m644 packaging/desktop/dev.zeta.ime.desktop \
+            "${GUI_DIR}/share/applications/dev.zeta.ime.desktop"
+          install -m644 apps/zeta-gui/src-tauri/icons/32x32.png \
+            "${GUI_DIR}/share/icons/hicolor/32x32/apps/zeta.png"
+          install -m644 apps/zeta-gui/src-tauri/icons/128x128.png \
+            "${GUI_DIR}/share/icons/hicolor/128x128/apps/zeta.png"
+          install -m644 apps/zeta-gui/src-tauri/icons/icon.png \
+            "${GUI_DIR}/share/icons/hicolor/256x256/apps/zeta.png"
+          install -m755 packaging/tarball/install.sh   "${GUI_DIR}/install.sh"
+          install -m755 packaging/tarball/uninstall.sh "${GUI_DIR}/uninstall.sh"
+
+          (
+            cd dist-release
+            tar -czf "zeta-${TAG}-linux-x86_64.tar.gz" "zeta-${TAG}-linux-x86_64"
+            tar -czf "zeta-gui-${TAG}-linux-x86_64.tar.gz" "zeta-gui-${TAG}-linux-x86_64"
+            sha256sum "zeta-${TAG}-linux-x86_64.tar.gz" "zeta-gui-${TAG}-linux-x86_64.tar.gz" > SHA256SUMS
+            cat SHA256SUMS
+          )
+
+      - name: Publish GitHub Release
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist-release/zeta-${{ steps.meta.outputs.tag }}-linux-x86_64.tar.gz
+            dist-release/zeta-gui-${{ steps.meta.outputs.tag }}-linux-x86_64.tar.gz
+            dist-release/SHA256SUMS

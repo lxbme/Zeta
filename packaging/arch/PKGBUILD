@@ -1,0 +1,112 @@
+# Maintainer: Zeta Contributors
+pkgbase=zeta-ime
+pkgname=('zeta-ime' 'zeta-ime-gui')
+pkgver=0.1.0
+pkgrel=1
+arch=('x86_64' 'aarch64')
+url="https://github.com/lxbme/Zeta"
+license=('MIT')
+makedepends=(
+  'cargo'
+  'pkgconf'
+  'nodejs'
+  'pnpm'
+  'librime'
+  'libxkbcommon'
+  'wayland'
+  'cairo'
+  'pango'
+  'webkit2gtk-4.1'
+  'gtk3'
+)
+source=("${pkgbase}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
+sha256sums=('SKIP')
+
+prepare() {
+  cd "Zeta-${pkgver}"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+  (
+    cd apps/zeta-gui
+    pnpm install --frozen-lockfile
+  )
+}
+
+build() {
+  cd "Zeta-${pkgver}"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release --bin zeta-daemon --bin zeta-wayland --bin zeta-cli
+
+  (
+    cd apps/zeta-gui
+    pnpm tauri build --no-bundle
+  )
+}
+
+check() {
+  cd "Zeta-${pkgver}"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo test --frozen -p zeta-core -p zeta-protocol -p zeta-llm
+}
+
+package_zeta-ime() {
+  pkgdesc="LLM-powered bilingual auto-switching Wayland IME (daemon, native frontend, CLI)"
+  depends=(
+    'librime'
+    'libxkbcommon'
+    'wayland'
+    'cairo'
+    'pango'
+    'glibc'
+    'gcc-libs'
+  )
+  optdepends=(
+    'zeta-ime-gui: Tauri v2 desktop Control Center and first-run onboarding wizard'
+    'librime-octagram: Wanxiang N-gram grammar model support'
+    'rime-ice-git: Modern Chinese pinyin dictionary (or pull via zeta-cli init --fetch-dict)'
+    'rime-pinyin-simp: Lightweight fallback Chinese pinyin dictionary'
+    'llama.cpp: System llama-server (or install built-in runtime via GUI / zeta-cli)'
+    'ollama: External local LLM backend'
+    'libnotify: Desktop notification hint when zeta-ime-gui is not installed'
+  )
+  install=zeta-ime.install
+
+  cd "Zeta-${pkgver}"
+  install -Dm755 target/release/zeta-daemon  "${pkgdir}/usr/bin/zeta-daemon"
+  install -Dm755 target/release/zeta-wayland "${pkgdir}/usr/bin/zeta-wayland"
+  install -Dm755 target/release/zeta-cli     "${pkgdir}/usr/bin/zeta-cli"
+
+  install -dm755 "${pkgdir}/usr/lib/systemd/user"
+  sed 's|@BINDIR@|/usr/bin|g' packaging/systemd/zeta-daemon.service \
+    > "${pkgdir}/usr/lib/systemd/user/zeta-daemon.service"
+  sed 's|@BINDIR@|/usr/bin|g' packaging/systemd/zeta-wayland.service \
+    > "${pkgdir}/usr/lib/systemd/user/zeta-wayland.service"
+  chmod 644 "${pkgdir}/usr/lib/systemd/user/"*.service
+
+  install -Dm644 config/zeta.example.toml  "${pkgdir}/usr/share/zeta/config.example.toml"
+  install -Dm644 config/theme.example.toml "${pkgdir}/usr/share/zeta/theme.example.toml"
+}
+
+package_zeta-ime-gui() {
+  pkgdesc="Desktop Control Center and onboarding wizard for Zeta IME (Tauri v2)"
+  depends=(
+    "zeta-ime=${pkgver}-${pkgrel}"
+    'webkit2gtk-4.1'
+    'gtk3'
+    'glib2'
+    'glibc'
+    'gcc-libs'
+  )
+
+  cd "Zeta-${pkgver}"
+  install -Dm755 apps/zeta-gui/src-tauri/target/release/zeta-gui "${pkgdir}/usr/bin/zeta-gui"
+  install -Dm644 packaging/desktop/dev.zeta.ime.desktop \
+    "${pkgdir}/usr/share/applications/dev.zeta.ime.desktop"
+  install -Dm644 apps/zeta-gui/src-tauri/icons/32x32.png \
+    "${pkgdir}/usr/share/icons/hicolor/32x32/apps/zeta.png"
+  install -Dm644 apps/zeta-gui/src-tauri/icons/128x128.png \
+    "${pkgdir}/usr/share/icons/hicolor/128x128/apps/zeta.png"
+  install -Dm644 apps/zeta-gui/src-tauri/icons/icon.png \
+    "${pkgdir}/usr/share/icons/hicolor/256x256/apps/zeta.png"
+}

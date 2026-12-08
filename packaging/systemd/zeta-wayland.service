@@ -1,0 +1,15 @@
+[Unit]
+Description=Zeta Standalone Native Wayland IME Frontend (zwp_input_method_v2)
+After=graphical-session.target zeta-daemon.service
+Wants=zeta-daemon.service
+PartOf=graphical-session.target
+Conflicts=fcitx5-session.service
+
+[Service]
+Type=simple
+ExecStart=@BINDIR@/zeta-wayland
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

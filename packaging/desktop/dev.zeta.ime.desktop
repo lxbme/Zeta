@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Zeta Control Center
+Name[zh_CN]=Zeta 控制中心
+Comment=Configure Zeta LLM Bilingual IME, models, themes, and lexicon
+Comment[zh_CN]=配置 Zeta LLM 智能中英文输入法的模型、外观主题与词库
+Exec=zeta-gui
+Icon=zeta
+Terminal=false
+Categories=Settings;Utility;
+Keywords=IME;Input Method;Pinyin;LLM;Zeta;输入法;
+StartupWMClass=zeta-gui

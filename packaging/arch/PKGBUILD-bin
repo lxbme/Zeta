@@ -1,0 +1,78 @@
+# Maintainer: Zeta Contributors
+pkgbase=zeta-ime-bin
+pkgname=('zeta-ime-bin' 'zeta-ime-gui-bin')
+pkgver=0.1.0
+pkgrel=1
+arch=('x86_64')
+url="https://github.com/lxbme/Zeta"
+license=('MIT')
+source=(
+  "zeta-v${pkgver}-linux-x86_64.tar.gz::${url}/releases/download/v${pkgver}/zeta-v${pkgver}-linux-x86_64.tar.gz"
+  "zeta-gui-v${pkgver}-linux-x86_64.tar.gz::${url}/releases/download/v${pkgver}/zeta-gui-v${pkgver}-linux-x86_64.tar.gz"
+)
+sha256sums=('SKIP' 'SKIP')
+
+package_zeta-ime-bin() {
+  pkgdesc="LLM-powered bilingual auto-switching Wayland IME (prebuilt binaries)"
+  depends=(
+    'librime'
+    'libxkbcommon'
+    'wayland'
+    'cairo'
+    'pango'
+    'glibc'
+    'gcc-libs'
+  )
+  optdepends=(
+    'zeta-ime-gui-bin: Tauri v2 desktop Control Center and first-run onboarding wizard'
+    'librime-octagram: Wanxiang N-gram grammar model support'
+    'rime-ice-git: Modern Chinese pinyin dictionary (or pull via zeta-cli init --fetch-dict)'
+    'rime-pinyin-simp: Lightweight fallback Chinese pinyin dictionary'
+    'llama.cpp: System llama-server (or install built-in runtime via GUI / zeta-cli)'
+    'ollama: External local LLM backend'
+    'libnotify: Desktop notification hint when zeta-ime-gui is not installed'
+  )
+  provides=('zeta-ime')
+  conflicts=('zeta-ime')
+  install=zeta-ime.install
+
+  cd "${srcdir}/zeta-v${pkgver}-linux-x86_64"
+  install -Dm755 bin/zeta-daemon  "${pkgdir}/usr/bin/zeta-daemon"
+  install -Dm755 bin/zeta-wayland "${pkgdir}/usr/bin/zeta-wayland"
+  install -Dm755 bin/zeta-cli     "${pkgdir}/usr/bin/zeta-cli"
+
+  install -dm755 "${pkgdir}/usr/lib/systemd/user"
+  sed 's|@BINDIR@|/usr/bin|g' systemd/zeta-daemon.service \
+    > "${pkgdir}/usr/lib/systemd/user/zeta-daemon.service"
+  sed 's|@BINDIR@|/usr/bin|g' systemd/zeta-wayland.service \
+    > "${pkgdir}/usr/lib/systemd/user/zeta-wayland.service"
+  chmod 644 "${pkgdir}/usr/lib/systemd/user/"*.service
+
+  install -Dm644 share/zeta/config.example.toml  "${pkgdir}/usr/share/zeta/config.example.toml"
+  install -Dm644 share/zeta/theme.example.toml   "${pkgdir}/usr/share/zeta/theme.example.toml"
+}
+
+package_zeta-ime-gui-bin() {
+  pkgdesc="Desktop Control Center and onboarding wizard for Zeta IME (prebuilt binary)"
+  depends=(
+    "zeta-ime-bin=${pkgver}-${pkgrel}"
+    'webkit2gtk-4.1'
+    'gtk3'
+    'glib2'
+    'glibc'
+    'gcc-libs'
+  )
+  provides=('zeta-ime-gui')
+  conflicts=('zeta-ime-gui')
+
+  cd "${srcdir}/zeta-gui-v${pkgver}-linux-x86_64"
+  install -Dm755 bin/zeta-gui "${pkgdir}/usr/bin/zeta-gui"
+  install -Dm644 share/applications/dev.zeta.ime.desktop \
+    "${pkgdir}/usr/share/applications/dev.zeta.ime.desktop"
+  install -Dm644 share/icons/hicolor/32x32/apps/zeta.png \
+    "${pkgdir}/usr/share/icons/hicolor/32x32/apps/zeta.png"
+  install -Dm644 share/icons/hicolor/128x128/apps/zeta.png \
+    "${pkgdir}/usr/share/icons/hicolor/128x128/apps/zeta.png"
+  install -Dm644 share/icons/hicolor/256x256/apps/zeta.png \
+    "${pkgdir}/usr/share/icons/hicolor/256x256/apps/zeta.png"
+}

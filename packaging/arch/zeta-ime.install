@@ -1,0 +1,22 @@
+post_install() {
+  cat <<'EOF'
+==> Zeta IME installed!
+    1. Stop any competing Wayland IME (e.g. fcitx5 / ibus) before enabling Zeta.
+    2. Initialize user config & verify environment:
+         zeta-cli init
+    3. Start and enable the user services:
+         systemctl --user daemon-reload
+         systemctl --user enable --now zeta-daemon.service zeta-wayland.service
+    4. Install Chinese dictionary (rime-ice + wanxiang) & configure AI models:
+         - With GUI (install optional `zeta-ime-gui`): launch `zeta-gui` for the 3-step wizard
+         - CLI only: `zeta-cli init --fetch-dict` and `zeta-cli models install-runtime`
+EOF
+}
+
+post_upgrade() {
+  cat <<'EOF'
+==> Zeta IME upgraded. Restart user services to pick up the new binaries:
+      systemctl --user daemon-reload
+      systemctl --user restart zeta-daemon.service zeta-wayland.service
+EOF
+}
