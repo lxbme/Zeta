@@ -1,4 +1,4 @@
-# Maintainer: Zeta Contributors
+# Maintainer: lxbme <18108274905@163.com>
 pkgbase=zeta-ime-bin
 pkgname=('zeta-ime-bin' 'zeta-ime-gui-bin')
 pkgver=0.1.0
@@ -6,11 +6,15 @@ pkgrel=1
 arch=('x86_64')
 url="https://github.com/lxbme/Zeta"
 license=('MIT')
+options=('!strip' '!debug')
 source=(
   "zeta-v${pkgver}-linux-x86_64.tar.gz::${url}/releases/download/v${pkgver}/zeta-v${pkgver}-linux-x86_64.tar.gz"
   "zeta-gui-v${pkgver}-linux-x86_64.tar.gz::${url}/releases/download/v${pkgver}/zeta-gui-v${pkgver}-linux-x86_64.tar.gz"
 )
-sha256sums=('SKIP' 'SKIP')
+sha256sums=(
+  'f901627cf8b0313b9d442b238c4d13e57ed8b923b0934ee1a1adf4382c9d5995'
+  'b4b010e7da3aac197658f8ccdd55043fd362ae1dd5600c659480001717b0b0ac'
+)
 
 package_zeta-ime-bin() {
   pkgdesc="LLM-powered bilingual auto-switching Wayland IME (prebuilt binaries)"

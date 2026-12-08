@@ -1,4 +1,4 @@
-# Maintainer: Zeta Contributors
+# Maintainer: lxbme <18108274905@163.com>
 pkgbase=zeta-ime
 pkgname=('zeta-ime' 'zeta-ime-gui')
 pkgver=0.1.0
@@ -6,6 +6,7 @@ pkgrel=1
 arch=('x86_64' 'aarch64')
 url="https://github.com/lxbme/Zeta"
 license=('MIT')
+options=('!lto')
 makedepends=(
   'cargo'
   'pkgconf'
@@ -20,7 +21,7 @@ makedepends=(
   'gtk3'
 )
 source=("${pkgbase}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
-sha256sums=('SKIP')
+sha256sums=('5a8ec505fbf1673843abdb9edc9bc8c60144d3408c2300823335d8eb9a8133cb')
 
 prepare() {
   cd "Zeta-${pkgver}"
