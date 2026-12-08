@@ -3,16 +3,27 @@ name = "zeta-daemon"
 version.workspace = true
 edition.workspace = true
 
+[features]
+default = ["rime"]
+rime = ["dep:zeta-rime"]
+
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+flate2 = "1"
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tar = "0.4"
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+zip = { version = "2", default-features = false, features = ["deflate"] }
 zeta-core = { path = "../zeta-core" }
-zeta-protocol = { path = "../zeta-protocol" }
-zeta-rime = { path = "../zeta-rime" }
+zeta-protocol = { path = "../zeta-protocol", features = ["tokio-ipc"] }
+zeta-rime = { path = "../zeta-rime", optional = true }
 zeta-llm = { path = "../zeta-llm" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+wayland-client = "0.31"
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }

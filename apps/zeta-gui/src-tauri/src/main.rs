@@ -12,8 +12,9 @@ use tauri::Manager;
 use zeta_core::{InputMode, SemanticApplyMode};
 use zeta_core::{DownloadMirror, ThemeConfig};
 use zeta_protocol::{
-    ConfigSummary, DaemonRequest, DaemonResponse, DoctorReport, LlmProfileUpsert, LocalBackendMode,
-    MemoryEntryDto, ModelsOverviewDto, ProfileProbeResult, RuntimeConfigPatch,
+    AssetStatusDto, ConfigSummary, DaemonRequest, DaemonResponse, DoctorReport, LlmProfileUpsert,
+    LocalBackendMode, MemoryEntryDto, ModelsOverviewDto, ProfileProbeResult, RuntimeBackend,
+    RuntimeConfigPatch,
 };
 
 #[tauri::command]
@@ -206,6 +207,39 @@ fn save_user_words(content: String) -> Result<(String, String), String> {
     }
 }
 
+#[tauri::command]
+fn get_assets() -> Result<AssetStatusDto, String> {
+    match ipc::call_daemon(&DaemonRequest::GetAssets)? {
+        DaemonResponse::Assets { status } => Ok(status),
+        DaemonResponse::Error { message } => Err(message),
+        other => Err(format!("unexpected response: {other:?}")),
+    }
+}
+
+#[tauri::command]
+fn install_rime_dict(
+    include_wanxiang: bool,
+    mirror: Option<DownloadMirror>,
+) -> Result<String, String> {
+    match ipc::call_daemon(&DaemonRequest::InstallRimeDict {
+        include_wanxiang,
+        mirror,
+    })? {
+        DaemonResponse::AssetTaskStarted { detail, .. } => Ok(detail),
+        DaemonResponse::Error { message } => Err(message),
+        other => Err(format!("unexpected response: {other:?}")),
+    }
+}
+
+#[tauri::command]
+fn install_llama_runtime(backend: Option<RuntimeBackend>) -> Result<String, String> {
+    match ipc::call_daemon(&DaemonRequest::InstallLlamaRuntime { backend })? {
+        DaemonResponse::AssetTaskStarted { detail, .. } => Ok(detail),
+        DaemonResponse::Error { message } => Err(message),
+        other => Err(format!("unexpected response: {other:?}")),
+    }
+}
+
 fn main() {
     tauri::Builder::default()
         .setup(|app| {
@@ -312,6 +346,9 @@ fn main() {
             clear_memory,
             get_user_words,
             save_user_words,
+            get_assets,
+            install_rime_dict,
+            install_llama_runtime,
         ])
         .run(tauri::generate_context!())
         .expect("error running Zeta Control Center");

@@ -8,18 +8,18 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use serde::Deserialize;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
 use zeta_core::{
     DownloadMirror, EngineAction, InputMode, KeyEvent, KeyModifiers, LlmStrategy, LlmTrigger,
     MemoryStore, MockPinyinEngine, PinyinEngine, SemanticApplyMode, ThemeConfig, WindowInfo,
     ZetaConfig, ZetaEngine, keysym,
 };
 use zeta_llm::LlmClient;
+use zeta_protocol::ipc::async_roundtrip;
 use zeta_protocol::{
     CheckSeverity, DaemonRequest, DaemonResponse, DoctorCheck, DoctorReport, LocalBackendMode,
-    PROTOCOL_VERSION, RuntimeConfigPatch,
+    PROTOCOL_VERSION, RuntimeBackend, RuntimeConfigPatch,
 };
+#[cfg(feature = "rime")]
 use zeta_rime::RimePinyinEngine;
 
 #[derive(Parser, Debug)]
@@ -122,11 +122,19 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Bootstrap or verify local Zeta configuration and Rime/Fcitx5 assets
+    /// Bootstrap or verify local Zeta configuration and Rime/Wayland assets
     Init {
         /// Check only without creating missing files
         #[arg(long)]
         check: bool,
+        /// Ask running zeta-daemon to fetch rime-ice + wanxiang dictionary bundle
+        #[arg(long)]
+        fetch_dict: bool,
+        /// Skip wanxiang N-gram when using --fetch-dict
+        #[arg(long)]
+        no_wanxiang: bool,
+        #[arg(short, long)]
+        socket: Option<PathBuf>,
         #[arg(long)]
         json: bool,
     },
@@ -173,6 +181,20 @@ enum ModelsCmd {
         #[arg(short, long)]
         socket: Option<PathBuf>,
     },
+    /// Download and install prebuilt llama.cpp (`llama-server` + shared libs) via zeta-daemon
+    InstallRuntime {
+        #[arg(value_enum, long, default_value = "auto")]
+        backend: RuntimeBackendArg,
+        #[arg(short, long)]
+        socket: Option<PathBuf>,
+    },
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug)]
+enum RuntimeBackendArg {
+    Auto,
+    Vulkan,
+    Cpu,
 }
 
 #[derive(ValueEnum, Clone, Copy, Debug)]
@@ -239,18 +261,27 @@ fn build_pinyin(config: &ZetaConfig, force_mock: bool) -> Arc<dyn PinyinEngine> 
     if force_mock {
         return Arc::new(MockPinyinEngine::default());
     }
-    // Use a separate user dir for CLI benchmarks/sandbox so it never contends with a live zeta-daemon's Rime LevelDB lock.
-    let user_dir = std::env::temp_dir().join("zeta-cli-rime-user");
-    match RimePinyinEngine::new(
-        &config.general.rime_shared_data_dir,
-        &user_dir,
-        &config.general.rime_schema,
-    ) {
-        Ok(r) => Arc::new(r),
-        Err(e) => {
-            eprintln!("[warn] librime init failed ({e}); using mock pinyin engine");
-            Arc::new(MockPinyinEngine::default())
+    #[cfg(feature = "rime")]
+    {
+        // Use a separate user dir for CLI benchmarks/sandbox so it never contends with a live zeta-daemon's Rime LevelDB lock.
+        let user_dir = std::env::temp_dir().join("zeta-cli-rime-user");
+        match RimePinyinEngine::new(
+            &config.general.rime_shared_data_dir,
+            &user_dir,
+            &config.general.rime_schema,
+        ) {
+            Ok(r) => Arc::new(r),
+            Err(e) => {
+                eprintln!("[warn] librime init failed ({e}); using mock pinyin engine");
+                Arc::new(MockPinyinEngine::default())
+            }
         }
+    }
+    #[cfg(not(feature = "rime"))]
+    {
+        let _ = config;
+        eprintln!("[warn] built without `rime` feature; using mock pinyin engine");
+        Arc::new(MockPinyinEngine::default())
     }
 }
 
@@ -314,7 +345,13 @@ async fn main() -> Result<()> {
             };
             cmd_update_runtime(&config, socket, patch, persist, json).await
         }
-        Commands::Init { check, json } => cmd_init(&config, cli.config, check, json),
+        Commands::Init {
+            check,
+            fetch_dict,
+            no_wanxiang,
+            socket,
+            json,
+        } => cmd_init(&config, cli.config, check, fetch_dict, !no_wanxiang, socket, json).await,
         Commands::Models { action } => cmd_models(&config, action).await,
         Commands::Theme { action } => cmd_theme(&config, action).await,
         Commands::Memory { action } => cmd_memory(&config, action).await,
@@ -350,20 +387,9 @@ async fn send_daemon_request(
     req: &DaemonRequest,
 ) -> Result<DaemonResponse> {
     let path = socket.unwrap_or_else(|| config.resolved_socket_path());
-    let stream = UnixStream::connect(&path)
+    async_roundtrip(&path, req)
         .await
-        .with_context(|| format!("connecting to zeta-daemon at {}", path.display()))?;
-    let (reader, mut writer) = stream.into_split();
-    let mut encoded = serde_json::to_string(req)?;
-    encoded.push('\n');
-    writer.write_all(encoded.as_bytes()).await?;
-    writer.flush().await?;
-    let mut line = String::new();
-    let mut br = BufReader::new(reader);
-    br.read_line(&mut line).await?;
-    let resp: DaemonResponse =
-        serde_json::from_str(line.trim()).context("parsing zeta-daemon response")?;
-    Ok(resp)
+        .with_context(|| format!("communicating with zeta-daemon at {}", path.display()))
 }
 
 async fn cmd_memory(config: &ZetaConfig, action: MemoryCmd) -> Result<()> {
@@ -677,30 +703,97 @@ async fn cmd_update_runtime(
     Ok(())
 }
 
-fn cmd_init(
+async fn cmd_init(
     config: &ZetaConfig,
     config_path: Option<PathBuf>,
     check_only: bool,
+    fetch_dict: bool,
+    include_wanxiang: bool,
+    socket: Option<PathBuf>,
     json: bool,
 ) -> Result<()> {
     let report = init::run_init(config, config_path, check_only)?;
-    if json {
+    if json && !fetch_dict {
         println!("{}", serde_json::to_string_pretty(&report)?);
         return Ok(());
     }
-    println!(
-        "=== Zeta Environment Init (ready={}, check_only={}) ===",
-        report.ready, report.check_only
-    );
-    for s in &report.steps {
-        let tag = match s.status {
-            init::InitStepStatus::Present => "[ OK ]",
-            init::InitStepStatus::Created => "[NEW ]",
-            init::InitStepStatus::Missing => "[MISS]",
+    if !json {
+        println!(
+            "=== Zeta Environment Init (ready={}, check_only={}) ===",
+            report.ready, report.check_only
+        );
+        for s in &report.steps {
+            let tag = match s.status {
+                init::InitStepStatus::Present => "[ OK ]",
+                init::InitStepStatus::Created => "[NEW ]",
+                init::InitStepStatus::Missing => "[MISS]",
+            };
+            println!("  {tag} {:16} {} — {}", s.id, s.path, s.detail);
+            if let Some(ref hint) = s.hint {
+                println!("         -> {hint}");
+            }
+        }
+    }
+    if fetch_dict {
+        let resp = send_daemon_request(
+            config,
+            socket.clone(),
+            &DaemonRequest::InstallRimeDict {
+                include_wanxiang,
+                mirror: None,
+            },
+        )
+        .await?;
+        match resp {
+            DaemonResponse::AssetTaskStarted { detail, .. } => {
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&serde_json::json!({
+                        "started": true,
+                        "dest": detail,
+                        "include_wanxiang": include_wanxiang
+                    }))?);
+                } else {
+                    println!("\nStarted Rime dictionary download into {detail}");
+                    println!("Monitoring progress...");
+                    poll_asset_task(config, socket).await?;
+                }
+            }
+            DaemonResponse::Error { message } => bail!("{message}"),
+            other => bail!("unexpected response: {other:?}"),
+        }
+    }
+    Ok(())
+}
+
+async fn poll_asset_task(config: &ZetaConfig, socket: Option<PathBuf>) -> Result<()> {
+    loop {
+        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+        let resp = send_daemon_request(config, socket.clone(), &DaemonRequest::GetAssets).await?;
+        let DaemonResponse::Assets { status } = resp else {
+            break;
         };
-        println!("  {tag} {:16} {} — {}", s.id, s.path, s.detail);
-        if let Some(ref hint) = s.hint {
-            println!("         -> {hint}");
+        let Some(task) = status.active_task else {
+            break;
+        };
+        if task.total_bytes > 0 {
+            let mb = task.downloaded_bytes as f64 / (1024.0 * 1024.0);
+            let total_mb = task.total_bytes as f64 / (1024.0 * 1024.0);
+            eprint!("\r  [{}] {} ({:.1}/{:.1} MB)   ", task.stage, task.message, mb, total_mb);
+        } else {
+            eprint!("\r  [{}] {}   ", task.stage, task.message);
+        }
+        let _ = io::stderr().flush();
+        if task.stage == "completed" {
+            eprintln!();
+            println!("Done: {}", task.message);
+            return Ok(());
+        }
+        if task.stage == "failed" {
+            eprintln!();
+            bail!(
+                "Asset install failed: {}",
+                task.error.unwrap_or(task.message)
+            );
         }
     }
     Ok(())
@@ -1275,6 +1368,27 @@ async fn cmd_models(config: &ZetaConfig, action: ModelsCmd) -> Result<()> {
                 }
                 DaemonResponse::Error { message } => bail!("{message}"),
                 other => println!("{}", serde_json::to_string_pretty(&other)?),
+            }
+        }
+        ModelsCmd::InstallRuntime { backend, socket } => {
+            let rb = match backend {
+                RuntimeBackendArg::Auto => RuntimeBackend::Auto,
+                RuntimeBackendArg::Vulkan => RuntimeBackend::Vulkan,
+                RuntimeBackendArg::Cpu => RuntimeBackend::Cpu,
+            };
+            let resp = send_daemon_request(
+                config,
+                socket.clone(),
+                &DaemonRequest::InstallLlamaRuntime { backend: Some(rb) },
+            )
+            .await?;
+            match resp {
+                DaemonResponse::AssetTaskStarted { detail, .. } => {
+                    println!("Installing prebuilt llama-server runtime into {detail}...");
+                    poll_asset_task(config, socket).await?;
+                }
+                DaemonResponse::Error { message } => bail!("{message}"),
+                other => bail!("unexpected response: {other:?}"),
             }
         }
     }

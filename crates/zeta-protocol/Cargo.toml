@@ -3,9 +3,12 @@ name = "zeta-protocol"
 version.workspace = true
 edition.workspace = true
 
+[features]
+default = []
+tokio-ipc = ["dep:tokio"]
+
 [dependencies]
 serde.workspace = true
-zeta-core = { path = "../zeta-core" }
-
-[dev-dependencies]
 serde_json.workspace = true
+tokio = { workspace = true, optional = true }
+zeta-core = { path = "../zeta-core" }

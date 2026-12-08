@@ -1,15 +1,16 @@
-# Zeta — LLM-Powered Bilingual Auto-Switching IME (MVP Architecture)
+# Zeta — LLM-Powered Bilingual Auto-Switching IME (Architecture)
 
 ## 1. Design Principles
 
-1. **Standalone Accuracy First**: Zeta must work accurately across terminals, code editors, browsers, and chat apps **without requiring any editor/IDE plugins**. It combines window/app classification, an internal line keystroke buffer, optional OS surrounding-text calibration, and session entity extraction.
-2. **Zero-Latency Coding Pass-Through**: Code logic and shell commands bypass pinyin decoding and LLM inference synchronously (`< 2ms`), preserving native English typing feel and half-width punctuation.
-3. **Cross-Platform Core, Thin OS Frontends**: All intelligence lives in a platform-agnostic Rust daemon (`zeta-daemon`) using `librime` (pure C ABI) for Chinese pinyin decoding. Platform frontends (starting with `fcitx5-zeta` on Linux/Hyprland) are thin IPC shells.
-4. **Hybrid L0 / L1 / L2 Pipeline**:
-   - **L0 (Sync, <1ms)**: Context routing, code/comment lexical state machine, punctuation adaptation, pass-through rules.
-   - **L1 (Sync, <15ms)**: `librime` Chinese candidates + English lexicon + dynamic session hotwords + mixed-segment candidate synthesis + SQLite user correction memory.
-   - **L2 (Async, Non-blocking)**: Contextual LLM reranking (`rerank`) and optional direct mixed conversion (`rewrite`), supporting local `llama.cpp`, remote Ollama, and OpenRouter with strict cancellation and privacy guardrails.
-5. **Effortless Error Recovery**: Every commit retains its raw keystroke sequence so the user can trigger **Undo & Flip** (default `Alt+Backspace`, configurable) to replace a misclassified commit in-place and teach the local SQLite bias store.
+1. **Standalone Accuracy First**: Zeta must work accurately across terminals, code editors, browsers, and chat apps **without requiring any editor/IDE plugins**. It combines compositor window classification (`Hyprland`, `Sway`, `Niri`, wlroots `zwlr_foreign_toplevel_manager_v1`), an internal line keystroke buffer, optional OS surrounding-text calibration, and session entity extraction.
+2. **Zero-Latency Coding Pass-Through**: Code logic, inline code expressions (`print("aaa")`, `std::vec::Vec`), and shell commands bypass pinyin decoding and LLM inference synchronously (`< 1ms`), preserving native English typing feel and half-width punctuation.
+3. **One Control Plane, Cross-Platform Core, Thin OS Frontends**: All intelligence, telemetry, hot reload, model/asset management, and session state live in a cross-platform Rust daemon (`zeta-daemon`) behind a versioned IPC protocol (`zeta-protocol`: Unix Domain Socket on Unix, Named Pipe on Windows). Native frontends (`zeta-wayland` on Linux, TSF on Windows, InputMethodKit on macOS) and the optional Tauri v2 Control Center (`apps/zeta-gui`) are thin IPC clients.
+4. **Hybrid L0 / L1 / L2 / L3 Pipeline**:
+   - **L0 (Sync, `<1ms`)**: Context routing, code/comment/inline-expr lexical state machine, native Password/PIN bypass, pass-through rules.
+   - **L1 (Sync, `<15ms`)**: `librime` (`rime-ice` + `wanxiang` N-gram) + tiered English/tech/phrase lexicon + dynamic session hotwords + mixed-segment candidate synthesis + gentle SQLite memory.
+   - **L2 (Async, Fast Local)**: Contextual LLM reranking via managed `llama-server` sidecar (built-in prebuilt runtime + GGUF catalog) or local/remote Ollama with instant keystroke cancellation.
+   - **L3 (Async, Sliding-Window Semantic Verifier)**: Decoupled cloud verifier operating in `suggest` (`Alt+Return` accept) or `auto_apply` mode with candidate-pool guards, privacy filtering, and daily request/USD budget caps.
+5. **Effortless Error Recovery**: Every commit retains its raw keystroke sequence so the user can trigger **Undo & Flip** (`Alt+Backspace`) or cycle homophones (`Tab`) and update session/persistent preference cleanly.
 
 ---
 
@@ -19,19 +20,28 @@
 Zeta/
 ├── Cargo.toml
 ├── config/
-│   └── zeta.example.toml       # Sample configuration (shortcuts, backends, privacy)
+│   ├── zeta.example.toml            # Sample configuration (shortcuts, backends, privacy)
+│   └── theme.example.toml           # Floating capsule theme configuration
 ├── docs/
-│   └── architecture.md         # This specification
-├── benchmarks/
-│   └── cases.json              # Real-world benchmark dataset (coding, terminal, chat)
+│   ├── architecture.md              # This specification
+│   └── roadmap.md                   # Phased delivery roadmap
+├── benchmarks/                      # 56-case real-world regression suite
 ├── crates/
-│   ├── zeta-core/              # L0 router, LineContextBuffer, SessionLexicon, L1 fusion, SQLite memory
-│   ├── zeta-rime/              # librime C-ABI FFI wrapper implementing PinyinEngine
-│   ├── zeta-llm/               # Multi-provider L2 client (llama.cpp, Ollama, OpenRouter) + privacy guard
-│   ├── zeta-daemon/            # Unix Domain Socket IPC server + Hyprland activewindow watcher
-│   └── zeta-cli/               # Interactive typing sandbox + latency/accuracy benchmark runner
-└── frontends/
-    └── fcitx5-zeta/            # Thin C++ Fcitx5 addon talking to zeta-daemon over Unix socket
+│   ├── zeta-core/                   # L0 router, LineContextBuffer, L1 fusion, theme, telemetry, models, SQLite memory
+│   ├── zeta-protocol/               # Versioned NDJSON RPC + cross-platform IPC (UDS / Windows Named Pipe)
+│   ├── zeta-rime/                   # librime C-ABI FFI wrapper (supports pkg-config & RIME_DIR)
+│   ├── zeta-llm/                    # Multi-provider L2/L3 client + privacy guardrails
+│   ├── zeta-daemon/                 # Cross-platform IPC daemon, multi-WM WindowTracker, llama-server sidecar & asset installer
+│   └── zeta-cli/                    # Ops CLI (init, doctor, stats, models, theme, sandbox, bench)
+├── frontends/
+│   └── zeta-wayland/                # Pure Rust standalone Wayland IME (zwp_input_method_v2, Cairo/Pango capsule, SNI tray)
+├── apps/
+│   └── zeta-gui/                    # Optional Tauri v2 + React 19 Desktop Control Center & Onboarding Wizard
+└── packaging/
+    ├── arch/                        # Split AUR PKGBUILD & PKGBUILD-bin (`zeta-ime` + `zeta-ime-gui`)
+    ├── systemd/                     # systemd user service templates (`zeta-daemon`, `zeta-wayland`)
+    ├── desktop/                     # FreeDesktop `.desktop` entry for `zeta-gui`
+    └── tarball/                     # Generic Linux `install.sh` / `uninstall.sh`
 ```
 
 ---
@@ -112,9 +122,11 @@ Supported providers in `config/zeta.toml`:
 
 ---
 
-## 6. Daemon IPC Protocol (Unix Domain Socket)
+## 6. Daemon IPC Protocol (Cross-Platform Transport)
 
-Transport: `$XDG_RUNTIME_DIR/zeta.sock` (newline-delimited JSON, easy to wrap for macOS/Windows later).
+Transport (`zeta-protocol::ipc`):
+- **Linux / macOS**: Unix Domain Socket at `$XDG_RUNTIME_DIR/zeta.sock` (newline-delimited JSON).
+- **Windows**: Named Pipe at `\\.\pipe\zeta-daemon-<user>` (same newline-delimited JSON wire format).
 
 Core requests:
 - `focus_in { session_id, app_class, app_title }`

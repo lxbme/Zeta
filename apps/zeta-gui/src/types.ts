@@ -206,6 +206,7 @@ export interface ConfigSummary {
   semantic_idle_ms: number;
   daily_max_requests: number;
   daily_max_cost_usd: number;
+  onboarding_completed?: boolean;
   last_reload_error?: string;
   reload_count: number;
 }
@@ -219,4 +220,32 @@ export interface RuntimeConfigPatch {
   semantic_idle_ms?: number;
   daily_max_requests?: number;
   daily_max_cost_usd?: number;
+  onboarding_completed?: boolean;
+}
+
+export type AssetInstallKind = "rime_dict" | "llama_runtime";
+export type RuntimeBackend = "auto" | "vulkan" | "cpu";
+
+export interface AssetTaskProgressDto {
+  kind: AssetInstallKind;
+  stage: string;
+  message: string;
+  downloaded_bytes: number;
+  total_bytes: number;
+  error?: string;
+}
+
+export interface AssetStatusDto {
+  rime_shared_dir: string;
+  rime_schema: string;
+  rime_schema_ready: boolean;
+  rime_ice_installed: boolean;
+  rime_ice_dir: string;
+  wanxiang_gram_installed: boolean;
+  wanxiang_gram_path: string;
+  llama_runtime_installed: boolean;
+  llama_runtime_path?: string;
+  llama_runtime_dir: string;
+  active_pinyin_engine: string;
+  active_task?: AssetTaskProgressDto;
 }

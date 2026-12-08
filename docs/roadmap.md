@@ -66,7 +66,7 @@ Architectural principle: **One Control Plane, Many Frontends** — all observabi
 
 ---
 
-## Phase 3 — Standalone Cross-Platform Productization (In Progress)
+## Phase 3 — Standalone Cross-Platform Productization (Completed for Linux)
 Confirmed architecture:
 - **Decoupled UI**: High-frequency cursor-following floating capsule lives inside each native IME frontend (zero WebView overhead, <1ms repaint); low-frequency desktop tray & settings/telemetry center lives in on-demand **Tauri v2** (`apps/zeta-gui`) consuming `zeta-protocol`.
 - **Themeable Bubble**: Font, colors, radius, padding, and timeouts are externalized into `ThemeConfig` (`~/.config/zeta/theme.toml` + built-in presets), hot-reloaded live and editable from the Phase 3.2 GUI.
@@ -97,7 +97,25 @@ Confirmed architecture:
 3. **Verification Baseline**:
    - `cargo test --workspace`: **45/45 passed**; `cd apps/zeta-gui && pnpm build` (`tsc && vite build`): 0 errors; `pnpm tauri build --no-bundle`: native 16MB Tauri v2 release binary (`~/.local/bin/zeta-gui`) built cleanly and live-verified on Hyprland against running `zeta-daemon` + `zeta-wayland` (`zeta-cli doctor` **7/7 HEALTHY**).
 
-### Phase 3.3: Packaging & Cross-Platform Native Shells (Next)
-- Single-package Linux distribution (Arch `PKGBUILD` / AUR + systemd user units).
-- macOS: Swift `InputMethodKit` shell + native `NSPanel` capsule + `zeta-core`/daemon.
-- Windows: `TSF` thin shell + Direct2D capsule + Named Pipe IPC to `zeta-daemon`.
+### Phase 3.3: Linux Productization & Cross-Platform Foundation (Completed)
+Confirmed strategy: Ship Linux distribution first (AUR split packages + generic release tarball) while decoupling cross-platform core/IPC/build layers for upcoming Windows native development (CI-verified first, real-device TSF next; macOS deferred).
+
+1. **Wave 1 — Cross-Platform Core Foundation, Legacy Cleanup & Windows CI (Completed)**:
+   - Unified IPC transport abstraction in `zeta-protocol::ipc` (`Unix Domain Socket` on Unix, `Named Pipe` `\\.\pipe\zeta-daemon-<user>` on Windows) shared by `zeta-daemon`, `zeta-cli`, `zeta-wayland`, and `zeta-gui`.
+   - Isolated Unix-only signals (`SIGHUP`) and normalized companion binary lookup (`find_companion_binary`: sibling dir → `PATH` → `~/.local/bin`); added `RIME_DIR` support in `zeta-rime/build.rs` and optional `default = ["rime"]` feature on `zeta-daemon`/`zeta-cli`.
+   - Removed deprecated `frontends/fcitx5-zeta` and updated `zeta-cli init` to target `zeta-wayland`, optional `zeta-gui`, and `/usr/lib/systemd/user` + `~/.config/systemd/user`.
+   - Added `windows-latest` CI verification job in `.github/workflows/ci.yml` covering `zeta-core`, `zeta-llm`, `zeta-protocol` Named Pipe roundtrip tests, `zeta-daemon`, `zeta-cli`, and `zeta-gui` Rust backend.
+2. **Wave 2 — Multi-Compositor Wayland `WindowTracker` (Completed)**:
+   - Extended `zeta-daemon::window` with auto-detected `Sway` (`SWAYSOCK` i3-ipc), `Niri` (`NIRI_SOCKET` JSON `EventStream`), and wlroots `zwlr_foreign_toplevel_manager_v1` fallback alongside `Hyprland` (KDE/GNOME deferred); reserved `#[cfg(windows)]` hook slot.
+3. **Wave 3 — Guided Dict/Runtime Bootstrap & GUI Onboarding Wizard (Completed)**:
+   - Smart Rime dictionary auto-detection (`~/.local/share/zeta/rime-ice` → `/usr/share/rime-data`) plus daemon-managed async installer (`GetAssets`, `InstallRimeDict`, `InstallLlamaRuntime`) shared by `zeta-cli init --fetch-dict`, `zeta-cli models install-runtime`, and `zeta-gui`.
+   - Built-in `llama.cpp` prebuilt runtime downloader extracting `llama-server` + companion shared libraries into `~/.local/share/zeta/runtime/llama.cpp/` with automatic library-path injection (reusing system `PATH` when present).
+   - 3-step first-run GUI Onboarding Wizard (`OnboardingWizard.tsx` + `onboarding_completed` flag) and one-click `llama-server` install in `ModelsView.tsx`.
+4. **Wave 4 — AUR Split Packages, Release Tarball & Docs Refresh (Completed)**:
+   - Split AUR `packaging/arch/PKGBUILD` & `PKGBUILD-bin` + `zeta-ime.install`: `zeta-ime` (core daemon + `zeta-wayland` + `zeta-cli` + systemd units, zero WebKit deps) and `zeta-ime-gui` (Tauri Control Center + `.desktop` + `hicolor` icons).
+   - Generic Linux release tarball installer (`packaging/tarball/{install.sh,uninstall.sh}`) and `.github/workflows/release.yml` automated `v*` tag builds producing split tarballs + `SHA256SUMS`.
+   - Refreshed `README.md` and `docs/architecture.md` to reflect the standalone Wayland + Control Center architecture.
+
+### Phase 3.4: Windows & macOS Native Shells (Planned)
+- **Windows (Next after Phase 3.3)**: `TSF` thin COM shell + Direct2D floating capsule + `SetWinEventHook` `WindowTracker` + Named Pipe IPC to `zeta-daemon`.
+- **macOS (Deferred)**: Swift `InputMethodKit` shell + native `NSPanel` capsule + `zeta-core`/daemon.
