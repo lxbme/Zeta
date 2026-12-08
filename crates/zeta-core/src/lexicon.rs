@@ -368,38 +368,176 @@ impl EnglishLexicon {
 
         // Phonotactic check: only treat as English-shaped if NOT a valid full pinyin sequence
         if !valid_full_py && !looks_like_valid_pinyin_chars(&lower) {
-            return 0.80;
+            return if self.has_pinyin_case_boundary(raw) {
+                0.65
+            } else {
+                0.80
+            };
         }
 
         0.18
     }
 
-    /// Detects inputs like `shangchuandaoGithub`, `dakaiVSCode`, `woxielegePythonjiaoben`
-    /// where a lowercase Chinese pinyin prefix transitions into a capitalized English/brand token,
-    /// distinguishing them from true camelCase code identifiers like `useState`, `getElementById`, `myVar`.
+    /// Detects if an ALL-CAPS acronym starting at `start` (len >= 2) immediately transitions
+    /// into a lowercase Mandarin pinyin run (len >= 2), while rejecting PascalCase code
+    /// identifiers such as `HTTPCode`, `JSONData`, `DNSCache`, `DNSZeta`, `HTTPSomeWord`, `APIs`.
+    /// Returns `Some(upper_end)` (the exclusive end index of the ALL-CAPS acronym).
+    pub fn acronym_pinyin_split_end(&self, raw: &str, start: usize) -> Option<usize> {
+        let bytes = raw.as_bytes();
+        let n = bytes.len();
+        if start >= n || !bytes[start].is_ascii_uppercase() {
+            return None;
+        }
+        let mut upper_end = start;
+        while upper_end < n && bytes[upper_end].is_ascii_uppercase() {
+            upper_end += 1;
+        }
+        let upper_len = upper_end - start;
+        if upper_len < 2 || upper_end >= n || !bytes[upper_end].is_ascii_lowercase() {
+            return None;
+        }
+        let mut tail_end = upper_end;
+        while tail_end < n && bytes[tail_end].is_ascii_lowercase() {
+            tail_end += 1;
+        }
+        let tail = &raw[upper_end..tail_end];
+        if tail.len() < 2 || has_doubled_vowel(tail) || !is_valid_full_pinyin_sequence(tail) {
+            return None;
+        }
+        // Reject known English/tech suffixes like `DNSdata`, `DNSnode`, `DNSenv`, `myJSONdata`
+        if self.is_strong_tech(tail) || (tail.len() >= 4 && self.contains(tail)) {
+            return None;
+        }
+
+        // Guard against PascalCase identifiers combining an acronym with a capitalized English word:
+        // e.g. `HTTPCode` (`HTTPC` + `ode` -> `Code`), `JSONData` (`Data`), `DNSCache` (`Cache`),
+        // `HTTPSomeWord` (`HTTP` + `Some`), `DNSZeta` (`DNS` + unknown consonant+vowel word `Zeta`).
+        let last_plus_tail = raw[upper_end - 1..tail_end].to_ascii_lowercase();
+        let prefix_lower = raw[start..upper_end].to_ascii_lowercase();
+        let shorter_lower = raw[start..upper_end - 1].to_ascii_lowercase();
+        let prefix_known = self.contains(&prefix_lower)
+            || self.is_strong_tech(&prefix_lower)
+            || self.is_user_word(&prefix_lower);
+        let shorter_known = upper_len >= 3
+            && (self.contains(&shorter_lower)
+                || self.is_strong_tech(&shorter_lower)
+                || self.is_user_word(&shorter_lower));
+        let looks_like_pascal_word = if self.contains(&last_plus_tail)
+            || self.is_strong_tech(&last_plus_tail)
+            || self.is_user_word(&last_plus_tail)
+        {
+            !prefix_known || shorter_known
+        } else {
+            !prefix_known
+                && shorter_known
+                && matches!(tail.as_bytes()[0], b'a' | b'e' | b'o')
+        };
+        if looks_like_pascal_word {
+            return None;
+        }
+
+        Some(upper_end)
+    }
+
+    /// Detects mixed-language case boundaries in both directions:
+    /// 1. Lowercase Mandarin pinyin prefix -> Capitalized English/brand (`shangchuandaoGithub`, `dakaiVSCode`, `woxielegePythonjiaoben`)
+    /// 2. Uppercase/mixed-case English acronym or brand -> lowercase Mandarin pinyin (`DNSfuwu`, `APIjiekou`,
+    ///    `MCPfuwu`, `VSCodechajian`, `GitHubxiangmu`, `macOSxitong`, `iOSkaifa`, `ChatGPTduihua`)
+    ///
+    /// Strictly preserves true camelCase / PascalCase code identifiers like `useState`,
+    /// `getElementById`, `myVar`, `KeyEvent`, `HTTPCode`, `JSONData`, `DNSCache`, `HTTPServer`, `APIs`.
     pub fn has_pinyin_case_boundary(&self, raw: &str) -> bool {
         let bytes = raw.as_bytes();
-        if bytes.len() < 4 || !bytes[0].is_ascii_lowercase() {
+        let n = bytes.len();
+        if n < 4 || !bytes.iter().all(|b| b.is_ascii_alphabetic()) {
             return false;
         }
-        let Some(first_upper) = bytes.iter().position(|b| b.is_ascii_uppercase()) else {
-            return false;
-        };
-        if first_upper < 2 {
-            return false;
-        }
-        let prefix = &raw[..first_upper];
-        // Prefix must be pure lowercase full Mandarin pinyin and NOT a common English identifier prefix (`get`, `set`, `use`, `is`, `my`, `on`, `to`, `do`, `go`)
-        if !prefix.bytes().all(|b| b.is_ascii_lowercase()) {
+        let has_upper = bytes.iter().any(|b| b.is_ascii_uppercase());
+        let has_lower = bytes.iter().any(|b| b.is_ascii_lowercase());
+        if !has_upper || !has_lower {
             return false;
         }
-        if !is_valid_full_pinyin_sequence(prefix) {
+        // Never split a token that is itself a known single English/brand word (e.g. `VSCode`, `GitHub`, `TypeScript`)
+        let whole_lower = raw.to_ascii_lowercase();
+        if self.contains(&whole_lower)
+            || self.is_strong_tech(&whole_lower)
+            || self.is_user_word(&whole_lower)
+        {
             return false;
         }
-        if self.contains(prefix) && prefix.len() <= 4 {
-            return false;
+
+        // 1. Lowercase Chinese pinyin prefix -> Capitalized English/brand (`shangchuandaoGithub`, `dakaiVSCode`)
+        if bytes[0].is_ascii_lowercase()
+            && let Some(first_upper) = bytes.iter().position(|b| b.is_ascii_uppercase())
+            && first_upper >= 2
+        {
+            let prefix = &raw[..first_upper];
+            // Prefix must be pure lowercase full Mandarin pinyin and NOT a common English identifier prefix
+            // (`get`, `set`, `use`, `is`, `my`, `on`, `to`, `do`, `go`).
+            if is_valid_full_pinyin_sequence(prefix)
+                && !(self.contains(prefix) && prefix.len() <= 4)
+            {
+                return true;
+            }
         }
-        true
+
+        // 2a. Known mixed-case brand / compact phrase prefix (with internal uppercase, not ALL-CAPS)
+        //     -> lowercase Mandarin pinyin (`VSCodechajian`, `GitHubxiangmu`, `OpenAIjiekou`, `macOSxitong`, `iOSkaifa`).
+        let max_prefix = (n - 2).min(24);
+        for end in (3..=max_prefix).rev() {
+            if !bytes[end].is_ascii_lowercase() {
+                continue;
+            }
+            let prefix = &raw[..end];
+            // Skip pure ALL-CAPS prefixes so they go through the PascalCase guard in 2b (`HTTPSomeWord`, `USData`).
+            if prefix.bytes().all(|b| b.is_ascii_uppercase()) {
+                continue;
+            }
+            // Require an uppercase letter after index 0 so ordinary single-capitalized English words never trigger.
+            if !prefix.bytes().skip(1).any(|b| b.is_ascii_uppercase()) {
+                continue;
+            }
+            let prefix_lower = prefix.to_ascii_lowercase();
+            let prefix_known = self.contains(&prefix_lower)
+                || self.is_strong_tech(&prefix_lower)
+                || self.is_user_word(&prefix_lower)
+                || self.compact_phrases.contains_key(&prefix_lower);
+            if !prefix_known {
+                continue;
+            }
+            let next_upper = bytes[end..]
+                .iter()
+                .position(|b| b.is_ascii_uppercase())
+                .map(|rel| end + rel)
+                .unwrap_or(n);
+            let tail = &raw[end..next_upper];
+            if tail.len() >= 2
+                && !has_doubled_vowel(tail)
+                && is_valid_full_pinyin_sequence(tail)
+                && !self.is_strong_tech(tail)
+                && !(tail.len() >= 4 && self.contains(tail))
+            {
+                return true;
+            }
+        }
+
+        // 2b. ALL-CAPS acronym run (len >= 2) -> lowercase Mandarin pinyin
+        //     (`DNSfuwu`, `APIjiekou`, `AIgongju`, `MCPfuwu`, `XYZfuwu`, `ChatGPTduihua`).
+        let mut i = 0;
+        while i < n {
+            if !bytes[i].is_ascii_uppercase() {
+                i += 1;
+                continue;
+            }
+            if self.acronym_pinyin_split_end(raw, i).is_some() {
+                return true;
+            }
+            while i < n && bytes[i].is_ascii_uppercase() {
+                i += 1;
+            }
+        }
+
+        false
     }
 }
 
@@ -534,10 +672,78 @@ mod tests {
         assert!(lex.has_pinyin_case_boundary("dakaiVSCode"));
         assert!(lex.has_pinyin_case_boundary("woxielegePythonjiaoben"));
 
-        assert!(!lex.has_pinyin_case_boundary("useState"));
-        assert!(!lex.has_pinyin_case_boundary("getElementById"));
-        assert!(!lex.has_pinyin_case_boundary("myVar"));
-        assert!(!lex.has_pinyin_case_boundary("KeyEvent"));
-        assert!(!lex.has_pinyin_case_boundary("isValid"));
+        // Uppercase/mixed-case acronym or brand prefix -> lowercase Mandarin pinyin
+        for mixed in [
+            "DNSfuwu",
+            "APIjiekou",
+            "AIgongju",
+            "PRtijiao",
+            "HTTPqingqiu",
+            "MCPfuwu",
+            "XYZfuwu",
+            "QPSxianzhi",
+            "DNSfuwuAPI",
+            "DNShe",
+            "DNSde",
+            "VSCodechajian",
+            "GitHubxiangmu",
+            "OpenAIjiekou",
+            "macOSxitong",
+            "iOSkaifa",
+            "TypeScriptdaima",
+            "CodeReviewwenti",
+            "ChatGPTduihua",
+        ] {
+            assert!(
+                lex.has_pinyin_case_boundary(mixed),
+                "expected `{mixed}` to detect pinyin case boundary"
+            );
+        }
+
+        // True camelCase / PascalCase code identifiers, plurals, brands, and ordinary words must NOT trigger
+        for english in [
+            "useState",
+            "getElementById",
+            "myVar",
+            "KeyEvent",
+            "isValid",
+            "HTTPCode",
+            "JSONData",
+            "DNSCache",
+            "DNSNode",
+            "DNSMode",
+            "DNSName",
+            "URLBase",
+            "CPUFan",
+            "HTTPServer",
+            "JSONParser",
+            "UIView",
+            "HTTPSomeWord",
+            "USData",
+            "DNSZeta",
+            "DNS",
+            "API",
+            "APIs",
+            "URLs",
+            "DNSes",
+            "VSCode",
+            "GitHub",
+            "OpenAI",
+            "TypeScript",
+            "macOS",
+            "iOS",
+            "DNSdata",
+            "DNSnode",
+            "DNSenv",
+            "myJSONdata",
+            "Sonata",
+            "Hello",
+            "Nihao",
+        ] {
+            assert!(
+                !lex.has_pinyin_case_boundary(english),
+                "expected `{english}` NOT to trigger pinyin case boundary"
+            );
+        }
     }
 }

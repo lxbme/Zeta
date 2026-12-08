@@ -512,10 +512,14 @@ fn synthesize_mixed_candidates(
 }
 
 /// Finds capitalized English / brand spans inside mixed case inputs like:
-///   - `shangchuandaoGithub` -> `(13, 19, "Github")`
-///   - `dakaiVSCode`         -> `(5, 11, "VSCode")`
+///   - `shangchuandaoGithub`    -> `(13, 19, "Github")`
+///   - `dakaiVSCode`            -> `(5, 11, "VSCode")`
 ///   - `woxielegePythonjiaoben` -> `(9, 15, "Python")`
 ///   - `yongCodeReviewjiancha`  -> `(4, 14, "Code Review")`
+///   - `DNSfuwu`                -> `(0, 3, "DNS")`
+///   - `XYZfuwu`                -> `(0, 3, "XYZ")`
+///   - `DNSfuwuAPI`             -> `(0, 3, "DNS")`, `(7, 10, "API")`
+///   - `ChatGPTduihua`          -> `(0, 7, "ChatGPT")`
 fn collect_case_boundary_spans(
     raw: &str,
     lexicon: &EnglishLexicon,
@@ -541,17 +545,32 @@ fn collect_case_boundary_spans(
             continue;
         }
 
-        // 1. Check longest lexicon word or compact phrase starting at `i` (handles `woxielegePythonjiaoben`)
+        // 1. Check longest lexicon word or compact phrase starting at `i` (handles `woxielegePythonjiaoben`, `DNSfuwu`, `VSCodechajian`)
         let mut matched_lexicon = false;
         let max_len = (n - i).min(24);
         for len in (2..=max_len).rev() {
             let end = i + len;
             let slice = &raw[i..end];
             let lower = slice.to_ascii_lowercase();
-            // If there is a trailing suffix, require either next char is uppercase or suffix is valid pinyin
-            let boundary_ok = end == n
-                || bytes[end].is_ascii_uppercase()
-                || is_valid_full_pinyin_sequence(&raw[end..].to_ascii_lowercase());
+            // If there is a trailing lowercase suffix, check up to the next uppercase letter (so multi-segment
+            // inputs like `DNSfuwuAPI` split cleanly) and apply the acronym PascalCase guard for ALL-CAPS runs.
+            let boundary_ok = if end == n || bytes[end].is_ascii_uppercase() {
+                true
+            } else if slice.bytes().all(|b| b.is_ascii_uppercase()) {
+                lexicon.acronym_pinyin_split_end(raw, i) == Some(end)
+            } else {
+                let next_upper = bytes[end..]
+                    .iter()
+                    .position(|b| b.is_ascii_uppercase())
+                    .map(|rel| end + rel)
+                    .unwrap_or(n);
+                let tail = &raw[end..next_upper];
+                tail.len() >= 2
+                    && !has_doubled_vowel(tail)
+                    && is_valid_full_pinyin_sequence(tail)
+                    && !lexicon.is_strong_tech(tail)
+                    && !(tail.len() >= 4 && lexicon.contains(tail))
+            };
             if !boundary_ok {
                 continue;
             }
@@ -573,13 +592,38 @@ fn collect_case_boundary_spans(
             }
         }
 
-        // 2. Fallback for unknown proper nouns / CamelCase brands like `shangchuandaoMyRepo` or `dakaiVSCode`:
+        // 2a. Fallback for unknown ALL-CAPS acronyms followed by valid lowercase pinyin
+        //     (e.g. `XYZfuwu`, `QPSxianzhi`, `zhegeXYZfuwu`).
+        if !matched_lexicon && let Some(upper_end) = lexicon.acronym_pinyin_split_end(raw, i) {
+            let slice = &raw[i..upper_end];
+            let disp = if lex_cfg.preserve_case {
+                slice.to_string()
+            } else {
+                slice.to_ascii_lowercase()
+            };
+            out.push((i, upper_end, disp, 0.98, false));
+            matched_lexicon = true;
+        }
+
+        // 2b. Compound CamelCase+ALLCAPS brand starting at 0 before lowercase pinyin (e.g. `ChatGPTduihua` -> `ChatGPT 对话`).
+        if i > 0
+            && bytes[0].is_ascii_uppercase()
+            && bytes[1..i].iter().all(|b| b.is_ascii_lowercase())
+            && let Some(upper_end) = lexicon.acronym_pinyin_split_end(raw, i)
+        {
+            let slice = &raw[0..upper_end];
+            let disp = if lex_cfg.preserve_case {
+                slice.to_string()
+            } else {
+                slice.to_ascii_lowercase()
+            };
+            out.push((0, upper_end, disp, 1.00, false));
+        }
+
+        // 3. Fallback for unknown trailing proper nouns / CamelCase brands like `shangchuandaoMyRepo` or `dakaiVSCode`:
         //    consume contiguous PascalCase / ALL-CAPS token up to end of string (when preceded by valid lowercase pinyin).
         if !matched_lexicon && preceded_by_lower {
-            let mut end = i + 1;
-            while end < n {
-                end += 1;
-            }
+            let end = n;
             if end - i >= 2 {
                 let slice = &raw[i..end];
                 let disp = if lex_cfg.preserve_case {
@@ -804,5 +848,113 @@ mod tests {
         assert_eq!(res.candidates[0].text, "in");
         assert_eq!(res.candidates[0].lang, CandidateLang::English);
         assert!(!res.needs_llm);
+    }
+
+    #[test]
+    fn uppercase_prefix_and_brand_mixed_splitting() {
+        let cfg = ContextConfig::default();
+        let pinyin = MockPinyinEngine::default();
+        let lexicon = EnglishLexicon::default();
+        let memory = MemoryStore::open_in_memory().unwrap();
+        let mut ctx = ContextTracker::default();
+        ctx.set_window(
+            WindowInfo {
+                app_class: "com.t3tools.T3Code".into(),
+                app_title: "Chat".into(),
+            },
+            &cfg,
+        );
+
+        let with_space = LexiconConfig {
+            auto_space_cjk_latin: true,
+            preserve_case: true,
+            ..Default::default()
+        };
+        let cases = [
+            ("DNSfuwu", "DNS 服务"),
+            ("APIjiekou", "API 接口"),
+            ("HTTPqingqiu", "HTTP 请求"),
+            ("PRtijiao", "PR 提交"),
+            ("AIpeizhi", "AI 配置"),
+            ("XYZfuwu", "XYZ 服务"),
+            ("zhegeDNSfuwu", "这个 DNS 服务"),
+            ("zhegeXYZfuwu", "这个 XYZ 服务"),
+            ("DNSfuwuAPI", "DNS 服务 API"),
+            ("XYZfuwuABC", "XYZ 服务 ABC"),
+            ("VSCodepeizhi", "VSCode 配置"),
+            ("GitHubtijiao", "GitHub 提交"),
+            ("OpenAIjiekou", "OpenAI 接口"),
+            ("macOSpeizhi", "macOS 配置"),
+            ("iOSkaifa", "iOS 开发"),
+            ("ChatGPTceshi", "ChatGPT 测试"),
+            ("CodeReviewwenti", "Code Review 问题"),
+            ("Pythonjiaoben", "Python 脚本"),
+        ];
+        for (raw, expected) in cases {
+            let res = fuse_candidates(raw, &ctx, &pinyin, &lexicon, &memory, &with_space, None);
+            assert_eq!(
+                res.candidates[0].text, expected,
+                "unexpected top candidate for `{raw}`: {:?}",
+                res.candidates
+            );
+            assert_eq!(res.candidates[0].lang, CandidateLang::Mixed);
+            assert_eq!(res.candidates[0].source, CandidateSource::HybridSplit);
+        }
+
+        // Unambiguous uppercase case-boundary inputs should resolve deterministically at L1
+        for fast_l1 in ["DNSfuwu", "HTTPqingqiu", "PRtijiao", "VSCodepeizhi", "XYZfuwu"] {
+            let res = fuse_candidates(fast_l1, &ctx, &pinyin, &lexicon, &memory, &with_space, None);
+            assert!(
+                !res.needs_llm,
+                "expected `{fast_l1}` to resolve at L1 without redundant LLM call"
+            );
+        }
+
+        // Configurable spacing (`auto_space_cjk_latin = false`)
+        let no_space = LexiconConfig {
+            auto_space_cjk_latin: false,
+            preserve_case: true,
+            ..Default::default()
+        };
+        let r_nospace = fuse_candidates("DNSfuwu", &ctx, &pinyin, &lexicon, &memory, &no_space, None);
+        assert_eq!(r_nospace.candidates[0].text, "DNS服务");
+    }
+
+    #[test]
+    fn pascal_acronym_code_identifiers_stay_english() {
+        let cfg = ContextConfig::default();
+        let lex_cfg = LexiconConfig::default();
+        let pinyin = MockPinyinEngine::default();
+        let lexicon = EnglishLexicon::default();
+        let memory = MemoryStore::open_in_memory().unwrap();
+        let mut ctx = ContextTracker::default();
+        ctx.set_window(
+            WindowInfo {
+                app_class: "firefox".into(),
+                app_title: "Chat".into(),
+            },
+            &cfg,
+        );
+
+        for ident in [
+            "HTTPCode",
+            "JSONData",
+            "DNSCache",
+            "DNSNode",
+            "HTTPSomeWord",
+            "HTTPServer",
+            "APIs",
+            "VSCode",
+            "DNS",
+            "DNSdata",
+        ] {
+            let res = fuse_candidates(ident, &ctx, &pinyin, &lexicon, &memory, &lex_cfg, None);
+            assert_eq!(
+                res.candidates[0].text, ident,
+                "code identifier `{ident}` must stay untouched English, got {:?}",
+                res.candidates
+            );
+            assert_eq!(res.candidates[0].lang, CandidateLang::English);
+        }
     }
 }
