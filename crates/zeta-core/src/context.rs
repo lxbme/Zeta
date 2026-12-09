@@ -345,10 +345,16 @@ impl ContextTracker {
     /// Returns the immediately preceding ASCII word before trailing whitespace on the current line
     /// (e.g. `"帮我 check "` -> `Some("check")`) for English phrase Bigram boosting.
     pub fn prev_ascii_word(&self) -> Option<&str> {
-        let line = self.line_buf.current_line();
-        let trimmed = line.trim_end_matches(|c: char| c == ' ' || c == '\t');
-        if trimmed.len() == line.len() {
-            // Require at least one space between previous word and current preedit
+        self.prev_ascii_word_before("")
+    }
+
+    /// Like `prev_ascii_word`, but strips an active in-progress `active_raw` suffix from `line_buf`
+    /// (needed in `stream_replace` mode where keystrokes are already appended to `line_buf`).
+    pub fn prev_ascii_word_before(&self, active_raw: &str) -> Option<&str> {
+        let before = self.line_before_active(active_raw);
+        let trimmed = before.trim_end_matches(|c: char| c == ' ' || c == '\t');
+        if trimmed.len() == before.len() {
+            // Require at least one space between previous word and current token
             return None;
         }
         let word = trimmed
@@ -358,6 +364,83 @@ impl ContextTracker {
             Some(word)
         } else {
             None
+        }
+    }
+
+    /// Returns true when the text on the current line before `active_raw` clearly forms an
+    /// English sentence context (e.g. `"we should "`, `"how to "`, `"please "`), with no CJK.
+    pub fn is_english_sentence_context_before(&self, active_raw: &str) -> bool {
+        let before = self.line_before_active(active_raw);
+        if before.is_empty() || before.chars().any(is_cjk) {
+            return false;
+        }
+        if !before.ends_with(|c: char| c == ' ' || c == '\t') {
+            return false;
+        }
+        let words: Vec<&str> = before
+            .split_whitespace()
+            .map(|w| w.trim_matches(|c: char| !c.is_ascii_alphabetic() && c != '\''))
+            .filter(|w| !w.is_empty() && w.bytes().all(|b| b.is_ascii_alphabetic() || b == b'\''))
+            .collect();
+        if words.len() >= 2 {
+            return true;
+        }
+        if let Some(w) = words.first() {
+            let lower = w.to_ascii_lowercase();
+            return matches!(
+                lower.as_str(),
+                "please"
+                    | "should"
+                    | "would"
+                    | "could"
+                    | "must"
+                    | "will"
+                    | "let's"
+                    | "don't"
+                    | "can't"
+                    | "won't"
+                    | "doesn't"
+                    | "didn't"
+                    | "need"
+                    | "want"
+                    | "try"
+                    | "ask"
+                    | "run"
+                    | "use"
+                    | "sudo"
+            );
+        }
+        false
+    }
+
+    /// Returns true when the text on the current line before `active_raw` is Chinese prose
+    /// (contains CJK, and is not currently inside a multi-word English tail like `"中文：we should "`).
+    pub fn is_chinese_prose_context_before(&self, active_raw: &str) -> bool {
+        let before = self.line_before_active(active_raw);
+        let Some((last_cjk_byte, last_cjk_ch)) = before
+            .char_indices()
+            .rev()
+            .find(|(_, ch)| is_cjk(*ch))
+        else {
+            return false;
+        };
+        let tail = &before[last_cjk_byte + last_cjk_ch.len_utf8()..];
+        let trailing_en_words = tail
+            .split_whitespace()
+            .filter(|w| {
+                let clean = w.trim_matches(|c: char| !c.is_ascii_alphabetic() && c != '\'');
+                !clean.is_empty() && clean.bytes().all(|b| b.is_ascii_alphabetic() || b == b'\'')
+            })
+            .count();
+        trailing_en_words < 2
+    }
+
+    fn line_before_active<'a>(&'a self, active_raw: &str) -> &'a str {
+        let line = self.line_buf.current_line();
+        if !active_raw.is_empty() {
+            line.strip_suffix(active_raw).unwrap_or(line)
+        } else {
+            line
         }
     }
 
@@ -378,6 +461,9 @@ impl ContextTracker {
             .bytes()
             .any(|b| matches!(b, b'_' | b'/' | b'\\' | b':' | b'.' | b'-'))
         {
+            if lexicon.has_numeric_pinyin_boundary(preedit) {
+                return false;
+            }
             return true;
         }
         // camelCase / PascalCase with internal uppercase, UNLESS it is Chinese pinyin + Capitalized English
@@ -708,15 +794,8 @@ pub fn line_in_inline_code_expr(line: &str) -> bool {
                 return true;
             }
             // Dot-joined filename / domain / member chain or dotfile (`ZetaIME.app`, `zeta-ime.rs`, `foo.bar`, `.env`, `./`)
-            if last_word == "."
-                || (last_word.contains('.')
-                    && last_word.len() >= 2
-                    && !last_word.starts_with("..")
-                    && last_word
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
-                    && last_word.bytes().any(|b| b.is_ascii_alphabetic()))
-            {
+            // Explicitly exclude semver / decimal numbers followed by pinyin or prose (`0.1.1banben`, `v0.1.1banben`, `2.0banben`).
+            if is_dot_code_or_filename(last_word) {
                 return true;
             }
         }
@@ -796,6 +875,49 @@ pub fn line_in_inline_code_expr(line: &str) -> bool {
         return true;
     }
     false
+}
+
+/// Returns true for dot-joined filenames, domains, member accesses, or dotfiles
+/// (`ZetaIME.app`, `zeta-ime.rs`, `foo.bar`, `.env`, `v0.1.1.tar.gz`, `.`),
+/// while returning false for semver/decimal prefixes followed by letters (`0.1.1banben`, `v0.1.1banben`, `2.0banben`).
+fn is_dot_code_or_filename(word: &str) -> bool {
+    if word == "." {
+        return true;
+    }
+    if !word.contains('.')
+        || word.len() < 2
+        || word.starts_with("..")
+        || !word
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+        || !word.bytes().any(|b| b.is_ascii_alphabetic())
+    {
+        return false;
+    }
+    // Check if everything up to the last dot is pure `[vV]?digits(.digits)*`
+    // and the segment after the last dot starts with a digit (e.g. `0.1.1banben`, `v0.1.1b`, `3.14yuan`)
+    // or is empty right after a version (`v0.1.`).
+    if let Some(last_dot) = word.rfind('.') {
+        let head = &word[..last_dot];
+        let tail = &word[last_dot + 1..];
+        let head_is_semver_prefix = !head.is_empty() && {
+            let trimmed = head
+                .strip_prefix('v')
+                .or_else(|| head.strip_prefix('V'))
+                .unwrap_or(head);
+            !trimmed.is_empty()
+                && trimmed.as_bytes()[0].is_ascii_digit()
+                && trimmed
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || b == b'.')
+        };
+        if head_is_semver_prefix
+            && (tail.is_empty() || tail.as_bytes()[0].is_ascii_digit())
+        {
+            return false;
+        }
+    }
+    true
 }
 
 #[cfg(test)]
@@ -994,5 +1116,13 @@ mod tests {
         assert!(!line_in_inline_code_expr("ZetaIME.app "));
         assert!(!line_in_inline_code_expr("你好。"));
         assert!(!line_in_inline_code_expr("..."));
+
+        // Semver / decimal numbers followed by pinyin must NOT trigger InlineCodePassThrough
+        assert!(!line_in_inline_code_expr("我用的是 0.1.1b"));
+        assert!(!line_in_inline_code_expr("0.1.1banben"));
+        assert!(!line_in_inline_code_expr("v0.1.1banben"));
+        assert!(!line_in_inline_code_expr("我用的是 2.0banben"));
+        // Real versioned archive filenames still stay in InlineCodePassThrough
+        assert!(line_in_inline_code_expr("v0.1.1.tar.gz"));
     }
 }

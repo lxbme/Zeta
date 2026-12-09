@@ -44,6 +44,7 @@ struct DeletedCommit {
 struct SessionCorrection {
     preferred_text: String,
     preferred_lang: CandidateLang,
+    in_chinese_prose: bool,
     timestamp: Instant,
 }
 
@@ -541,6 +542,27 @@ impl ZetaEngine {
                     return self.finalize_stream_word_on_boundary(None);
                 }
                 self.ctx.observe_passthrough_char(' ');
+                // Keep `last_commit` in sync if the user pressed a single Space right after a commit
+                // (e.g. `make<Space>` -> `马克` -> `Alt+BS` -> `make` -> `<Space>` -> `Alt+BS`),
+                // otherwise clear stale `last_commit` so delete_before_chars can never be off by 1!
+                if let Some(ref mut last) = self.last_commit {
+                    if last.trailing_punct.is_none()
+                        && last.timestamp.elapsed()
+                            <= Duration::from_millis(self.config.shortcuts.undo_window_ms)
+                    {
+                        last.committed_text.push(' ');
+                        last.trailing_punct = Some(' ');
+                        if let Some(tok) = self.semantic_window.back_mut() {
+                            if tok.raw_input.eq_ignore_ascii_case(&last.raw_input)
+                                && tok.trailing_punct.is_none()
+                            {
+                                tok.trailing_punct = Some(' ');
+                            }
+                        }
+                    } else {
+                        self.last_commit = None;
+                    }
+                }
                 return EngineAction::PassThrough {
                     mode_badge: self.mode_badge(),
                     llm_trigger: None,
@@ -615,6 +637,7 @@ impl ZetaEngine {
         }
 
         self.last_adapted_punct = None;
+        self.last_commit = None;
         self.ctx.observe_passthrough_char(ch);
         EngineAction::PassThrough {
             mode_badge: self.mode_badge(),
@@ -698,8 +721,10 @@ impl ZetaEngine {
             self.ctx.observe_passthrough_char(boundary_ch);
             self.last_commit_was_chinese = false;
             self.record_semantic_token(&raw, &raw, Some(boundary_ch), &alts, CandidateLang::English);
+            let mut committed_on_screen = raw.clone();
+            committed_on_screen.push(boundary_ch);
             self.last_commit = Some(LastCommit {
-                committed_text: raw.clone(),
+                committed_text: committed_on_screen,
                 raw_input: raw,
                 chosen_lang: CandidateLang::English,
                 alternatives: alts,
@@ -850,12 +875,25 @@ impl ZetaEngine {
 
         let prev_committed = last.committed_text.clone();
         let trailing = last.trailing_punct;
+        let force_ascii = self.force_ascii_punct;
         let prev_chars = prev_committed.chars().count();
         let next_cand = last.alternatives[target_idx].clone();
         let mut committed_word = next_cand.text.clone();
-        if let Some(p) = trailing {
-            committed_word.push(p);
-        }
+        let is_zh = ends_with_cjk(&committed_word);
+        let new_trailing = match trailing {
+            Some(' ') if is_zh => None,
+            Some(p) => {
+                let normalized = fullwidth_to_ascii_punct(p);
+                let adapted = if is_zh && !force_ascii && normalized != ' ' {
+                    self.ctx.adapt_punctuation(normalized, true)
+                } else {
+                    normalized
+                };
+                committed_word.push(adapted);
+                Some(adapted)
+            }
+            None => None,
+        };
         let raw_clone = last.raw_input.clone();
 
         self.ctx.observe_backspace(prev_chars);
@@ -866,12 +904,14 @@ impl ZetaEngine {
         last.alt_cursor = target_idx;
         last.committed_text = committed_word.clone();
         last.chosen_lang = next_cand.lang;
+        last.trailing_punct = new_trailing;
         last.timestamp = Instant::now();
 
         if let Some(tok) = self.semantic_window.back_mut() {
             if tok.raw_input.eq_ignore_ascii_case(&raw_clone) {
                 tok.committed_text = next_cand.text.clone();
                 tok.lang = next_cand.lang;
+                tok.trailing_punct = new_trailing;
             }
         }
         self.record_session_correction(&raw_clone, &next_cand.text, next_cand.lang);
@@ -907,13 +947,26 @@ impl ZetaEngine {
 
         let prev_committed = last.committed_text.clone();
         let trailing = last.trailing_punct;
+        let force_ascii = self.force_ascii_punct;
         let prev_chars = prev_committed.chars().count();
 
         let next_cand = last.alternatives[target_idx].clone();
         let mut next_text = next_cand.text.clone();
-        if let Some(p) = trailing {
-            next_text.push(p);
-        }
+        let is_zh = ends_with_cjk(&next_text);
+        let new_trailing = match trailing {
+            Some(' ') if is_zh => None,
+            Some(p) => {
+                let normalized = fullwidth_to_ascii_punct(p);
+                let adapted = if is_zh && !force_ascii && normalized != ' ' {
+                    self.ctx.adapt_punctuation(normalized, true)
+                } else {
+                    normalized
+                };
+                next_text.push(adapted);
+                Some(adapted)
+            }
+            None => None,
+        };
 
         self.ctx.observe_backspace(prev_chars);
         self.ctx.observe_committed(&next_text);
@@ -923,6 +976,7 @@ impl ZetaEngine {
         last.alt_cursor = target_idx;
         last.committed_text = next_text.clone();
         last.chosen_lang = next_cand.lang;
+        last.trailing_punct = new_trailing;
         last.timestamp = Instant::now();
 
         let (page_cands, page_rel_idx, page_num, total_pages) =
@@ -934,6 +988,7 @@ impl ZetaEngine {
             if tok.raw_input.eq_ignore_ascii_case(&raw_clone) {
                 tok.committed_text = next_cand.text.clone();
                 tok.lang = next_cand.lang;
+                tok.trailing_punct = new_trailing;
             }
         }
         self.record_session_correction(&raw_clone, &next_cand.text, next_cand.lang);
@@ -1138,6 +1193,7 @@ impl ZetaEngine {
         }
 
         self.last_adapted_punct = None;
+        self.last_commit = None;
         self.ctx.observe_passthrough_char(ch);
         EngineAction::PassThrough {
             mode_badge: self.mode_badge(),
@@ -1505,11 +1561,13 @@ impl ZetaEngine {
             return;
         }
         let key = raw_input.to_ascii_lowercase();
+        let in_chinese_prose = self.ctx.is_chinese_prose_context_before(preferred_text);
         self.recent_corrections.insert(
             key,
             SessionCorrection {
                 preferred_text: preferred_text.to_string(),
                 preferred_lang,
+                in_chinese_prose,
                 timestamp: Instant::now(),
             },
         );
@@ -1533,6 +1591,24 @@ impl ZetaEngine {
         if sc.timestamp.elapsed() > Duration::from_secs(SESSION_CORRECTION_TTL_SECS) {
             return;
         }
+        // Context-aware isolation for bilingual-ambiguous words (`make`/`马克`, `mini`/`迷你`, `he`/`和`):
+        // An English correction learned on an English/blank line must NOT hijack Chinese prose later.
+        let is_bilingual_ambiguous = self.lexicon.is_ambiguous_with_pinyin(&key)
+            && crate::lexicon::is_valid_full_pinyin_sequence(&key);
+        let ctx_conflict = is_bilingual_ambiguous
+            && ((sc.preferred_lang == CandidateLang::English
+                && self.ctx.is_chinese_prose_context_before(raw)
+                && !sc.in_chinese_prose)
+                || (sc.preferred_lang == CandidateLang::Chinese
+                    && self.ctx.is_english_sentence_context_before(raw)));
+        if ctx_conflict {
+            if let Some(c) = candidates.iter_mut().find(|c| c.text == sc.preferred_text) {
+                c.score += 0.04;
+            }
+            candidates.sort_by(|a, b| b.score.total_cmp(&a.score));
+            return;
+        }
+
         let top_score = candidates.first().map(|c| c.score).unwrap_or(0.95);
         if let Some(c) = candidates.iter_mut().find(|c| c.text == sc.preferred_text) {
             c.score = (c.score + 0.16).max(top_score + 0.08).max(1.06);
@@ -1601,18 +1677,23 @@ impl ZetaEngine {
             })?;
 
         let mut new_committed = replacement.text.clone();
-        if let Some(p) = trailing {
-            // Re-adapt punctuation to match the new language (e.g. `你好，` -> `nihao,`)
-            let is_zh = ends_with_cjk(&new_committed);
-            let normalized = fullwidth_to_ascii_punct(p);
-            let adapted = if is_zh && !force_ascii {
-                self.ctx.adapt_punctuation(normalized, true)
-            } else {
-                normalized
-            };
-            new_committed.push(adapted);
-            last.trailing_punct = Some(adapted);
-        }
+        let is_zh = ends_with_cjk(&new_committed);
+        let new_trailing = match trailing {
+            Some(' ') if is_zh => None,
+            Some(p) => {
+                // Re-adapt punctuation to match the new language (e.g. `你好，` -> `nihao,`, `make,` -> `马克，`)
+                let normalized = fullwidth_to_ascii_punct(p);
+                let adapted = if is_zh && !force_ascii && normalized != ' ' {
+                    self.ctx.adapt_punctuation(normalized, true)
+                } else {
+                    normalized
+                };
+                new_committed.push(adapted);
+                Some(adapted)
+            }
+            None => None,
+        };
+        last.trailing_punct = new_trailing;
 
         self.ctx.observe_backspace(delete_chars);
         self.ctx.observe_committed(&new_committed);
@@ -1627,6 +1708,14 @@ impl ZetaEngine {
         last.chosen_lang = replacement.lang;
         last.alt_cursor += 1;
         last.timestamp = Instant::now();
+
+        if let Some(tok) = self.semantic_window.back_mut() {
+            if tok.raw_input.eq_ignore_ascii_case(&raw_clone) {
+                tok.committed_text = replacement.text.clone();
+                tok.lang = replacement.lang;
+                tok.trailing_punct = new_trailing;
+            }
+        }
 
         let is_single_punct = raw_clone.len() == 1
             && raw_clone.chars().all(|c| c.is_ascii_punctuation());
@@ -3368,6 +3457,123 @@ mod tests {
             engine.ctx.line_buf.reset_line();
             let dns_out = type_str(&mut engine, "DNS ");
             assert_eq!(dns_out.trim_end(), "DNS", "DNS broke in {mode:?}");
+
+            // Semver / numeric prefix followed by pinyin (`0.1.1banben,`, `我用的是 0.1.1banben,`)
+            engine.ctx.line_buf.reset_line();
+            let ver_out = type_str(&mut engine, "0.1.1banben,");
+            assert!(
+                ver_out.contains("0.1.1") && ver_out.contains("版本"),
+                "0.1.1banben failed in {mode:?}: got `{ver_out}`"
+            );
+            engine.ctx.line_buf.reset_line();
+            let sentence_ver_out = type_str(&mut engine, "woyongdeshi  0.1.1banben,");
+            assert!(
+                sentence_ver_out.contains("我用的是")
+                    && sentence_ver_out.contains("0.1.1")
+                    && sentence_ver_out.contains("版本"),
+                "woyongdeshi  0.1.1banben, failed in {mode:?}: got `{sentence_ver_out}`"
+            );
         }
+    }
+
+    #[test]
+    fn stream_english_passthrough_undo_and_tab_delete_full_word_plus_space() {
+        let mut cfg = ZetaConfig::default();
+        cfg.general.input_mode = InputMode::StreamReplace;
+        let memory = Arc::new(MemoryStore::open_in_memory().unwrap());
+        let mut engine = ZetaEngine::new(cfg, Arc::new(MockPinyinEngine::default()), memory);
+        engine.set_window(WindowInfo {
+            app_class: "firefox".into(),
+            app_title: "Chat".into(),
+        });
+
+        let apply = |field: &mut String, action: EngineAction, key_ch: Option<char>| match action {
+            EngineAction::PassThrough { .. } => {
+                if let Some(ch) = key_ch {
+                    field.push(ch);
+                }
+            }
+            EngineAction::Commit {
+                text,
+                delete_before_chars,
+                ..
+            } => {
+                for _ in 0..delete_before_chars {
+                    field.pop();
+                }
+                field.push_str(&text);
+            }
+            EngineAction::UpdatePreedit { .. } => {}
+        };
+
+        // Type `we should make ` -> `make` passes through as English with trailing space (`"we should make "`)
+        let mut field = String::new();
+        for ch in "we should make".chars() {
+            let act = engine.process_key(&KeyEvent::from_char(ch), Some(&field));
+            apply(&mut field, act, Some(ch));
+        }
+        let sp = engine.process_key(
+            &KeyEvent::special(keysym::SPACE, KeyModifiers::none()),
+            Some(&field),
+        );
+        apply(&mut field, sp, Some(' '));
+        assert_eq!(field, "we should make ");
+
+        // Press Alt+Backspace: must delete ALL 5 chars (`"make "`) and replace cleanly with `"马克"` (NEVER `"m马克"` or `"mmake"`)
+        let alt_bs = KeyEvent::special(
+            keysym::BACKSPACE,
+            KeyModifiers {
+                alt: true,
+                ..Default::default()
+            },
+        );
+        let flip1 = engine.process_key(&alt_bs, Some(&field));
+        apply(&mut field, flip1, None);
+        assert_eq!(field, "we should 马克");
+
+        // Press Alt+Backspace a second time: flips cleanly back to `"make"` with zero duplicate `'m'`!
+        let flip2 = engine.process_key(&alt_bs, Some(&field));
+        apply(&mut field, flip2, None);
+        assert_eq!(field, "we should make");
+
+        // Press an idle Space after `make` (`"we should make "`), then Alt+Backspace again:
+        // must delete all 5 chars (`"make "`) and produce `"we should 马克"` (NEVER `"we should m马克"`)!
+        let sp_idle = engine.process_key(
+            &KeyEvent::special(keysym::SPACE, KeyModifiers::none()),
+            Some(&field),
+        );
+        apply(&mut field, sp_idle, Some(' '));
+        assert_eq!(field, "we should make ");
+        let flip3 = engine.process_key(&alt_bs, Some(&field));
+        apply(&mut field, flip3, None);
+        assert_eq!(field, "we should 马克");
+
+        // Now start a new Chinese sentence: prior English flip on an English line must NOT lock out `马克`!
+        let _ = engine.process_key(
+            &KeyEvent::special(keysym::RETURN, KeyModifiers::none()),
+            Some(&field),
+        );
+        field.clear();
+        for ch in "zhege".chars() {
+            let act = engine.process_key(&KeyEvent::from_char(ch), Some(&field));
+            apply(&mut field, act, Some(ch));
+        }
+        let sp_zh = engine.process_key(
+            &KeyEvent::special(keysym::SPACE, KeyModifiers::none()),
+            Some(&field),
+        );
+        apply(&mut field, sp_zh, Some(' '));
+        assert_eq!(field, "这个");
+
+        for ch in "make".chars() {
+            let act = engine.process_key(&KeyEvent::from_char(ch), Some(&field));
+            apply(&mut field, act, Some(ch));
+        }
+        let sp_make = engine.process_key(
+            &KeyEvent::special(keysym::SPACE, KeyModifiers::none()),
+            Some(&field),
+        );
+        apply(&mut field, sp_make, Some(' '));
+        assert_eq!(field, "这个马克");
     }
 }

@@ -363,28 +363,43 @@ impl WaylandImeState {
             return;
         };
 
+        let (depressed, latched, locked, group) = self.vk_mods;
+        let cleared_mods = delete_before_chars > 0 && (depressed != 0 || latched != 0);
+
         if delete_before_chars > 0 {
-            tracing::debug!(
-                serial = self.serial,
-                delete_before_chars,
-                text_bytes = text.len(),
-                vk_mods_depressed = self.vk_mods.0,
-                method = "virtual_keyboard_backspace",
-                "apply_delete_and_commit"
-            );
+            if cleared_mods {
+                tracing::info!(
+                    serial = self.serial,
+                    delete_before_chars,
+                    text_chars = text.chars().count(),
+                    vk_mods_depressed = depressed,
+                    method = "virtual_keyboard_backspace",
+                    "apply_delete_and_commit (with modifier clear)"
+                );
+            } else {
+                tracing::debug!(
+                    serial = self.serial,
+                    delete_before_chars,
+                    text_bytes = text.len(),
+                    vk_mods_depressed = depressed,
+                    method = "virtual_keyboard_backspace",
+                    "apply_delete_and_commit"
+                );
+            }
 
             // Use universal virtual-keyboard Backspace * N rather than `delete_surrounding_text`:
             // Chromium/Electron's `zwp_text_input_v3` silently rejects `delete_surrounding_text`
             // whenever its asynchronous SurroundingTextTracker lags wl_keyboard input or CJK byte offsets,
             // and terminals like Kitty do not implement surrounding_text at all.
             // Temporarily clear depressed/latched modifiers (e.g. Alt during Alt+Backspace / Alt+Return)
-            // so clients receive plain Backspace rather than Alt+Backspace (word-delete).
-            let (depressed, latched, locked, group) = self.vk_mods;
-            let cleared_mods = depressed != 0 || latched != 0;
+            // and FLUSH + settle BEFORE sending Backspaces, and restore modifiers ONLY AFTER the
+            // client has finished processing all Backspaces and `im.commit_string`.
             if cleared_mods {
                 if let Some(ref vk) = self.vk {
                     vk.modifiers(0, 0, locked, group);
                 }
+                let _ = self.conn.flush();
+                std::thread::sleep(Duration::from_millis(3));
             }
 
             let ts = self.started_at.elapsed().as_millis() as u32;
@@ -394,15 +409,13 @@ impl WaylandImeState {
                 self.forward_key(t.wrapping_add(1), EVDEV_KEY_BACKSPACE, false);
             }
 
-            if cleared_mods {
-                if let Some(ref vk) = self.vk {
-                    vk.modifiers(depressed, latched, locked, group);
-                }
-            }
-
             let _ = self.conn.flush();
-            if !text.is_empty() {
-                let pace_ms = (10 + (delete_before_chars as u64)).min(25);
+            if !text.is_empty() || cleared_mods {
+                let pace_ms = if cleared_mods {
+                    (18 + (delete_before_chars as u64) * 2).min(40)
+                } else {
+                    (12 + (delete_before_chars as u64)).min(28)
+                };
                 std::thread::sleep(Duration::from_millis(pace_ms));
             }
             if let Some(ref mut cur_sb) = self.surrounding_before {
@@ -425,6 +438,13 @@ impl WaylandImeState {
         }
         im.commit(self.serial);
         let _ = self.conn.flush();
+
+        if cleared_mods {
+            if let Some(ref vk) = self.vk {
+                vk.modifiers(depressed, latched, locked, group);
+            }
+            let _ = self.conn.flush();
+        }
     }
 
     fn process_key_press(

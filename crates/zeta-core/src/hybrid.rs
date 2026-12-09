@@ -26,6 +26,7 @@ enum MixedPiece {
         text: String,
         score: f32,
         is_phrase: bool,
+        start: usize,
     },
 }
 
@@ -47,13 +48,18 @@ pub fn fuse_candidates(
     let valid_full_py = is_valid_full_pinyin_sequence(&lower);
     let has_case_boundary = lexicon.has_pinyin_case_boundary(raw_input);
 
-    // 1. Lookup gentle SQLite correction memory (applied AFTER base candidates so a single
-    //    correction gently nudges ranking without hard-locking out other valid words or skipping L2).
+    // 1. Lookup gentle SQLite correction memory.
+    //    For bilingual-ambiguous words (`make`/`马克`, `mini`/`迷你`, `he`/`和`, `can`/`餐`),
+    //    NEVER hard-lock or skip L2 LLM arbitration (`strong_memory_override = false`).
+    let is_bilingual_ambiguous = lexicon.is_ambiguous_with_pinyin(&lower) && valid_full_py;
+    let in_english_sentence = ctx.is_english_sentence_context_before(raw_input);
+    let in_chinese_prose = ctx.is_chinese_prose_context_before(raw_input);
     let mem_entry = memory.lookup(ctx.app_category, ctx.sub_mode, raw_input);
-    let strong_memory_override = mem_entry.as_ref().is_some_and(|m| m.count >= 3);
+    let strong_memory_override =
+        !is_bilingual_ambiguous && mem_entry.as_ref().is_some_and(|m| m.count >= 3);
 
     // 2. Context priors
-    let (zh_prior, en_prior) = match (ctx.app_category, ctx.sub_mode) {
+    let (zh_prior, mut en_prior) = match (ctx.app_category, ctx.sub_mode) {
         (AppCategory::CodeEditor, SubMode::CommentBilingual) => (0.04, 0.02),
         (AppCategory::Terminal, SubMode::BilingualSoft) => (0.02, 0.03),
         (AppCategory::ChatWriting | AppCategory::MarkdownDoc, SubMode::BilingualAuto) => {
@@ -61,11 +67,16 @@ pub fn fuse_candidates(
         }
         _ => (-0.10, 0.15),
     };
+    if in_english_sentence && is_bilingual_ambiguous {
+        // Continuous English sentence (`we should make`, `please mini`) naturally stays English
+        // without requiring manual corrections that would pollute SQLite memory.
+        en_prior += 0.42;
+    }
 
-    // 3. Session hotword & Spaced Phrase Bigram lookup
+    // 3. Session hotword & Spaced Phrase Bigram lookup (works in both popup and stream modes)
     let session_match = ctx.session_lexicon.lookup(raw_input);
     let phrase_bigram_hit = ctx
-        .prev_ascii_word()
+        .prev_ascii_word_before(raw_input)
         .is_some_and(|prev| lexicon.is_phrase_continuation(prev, raw_input));
 
     let mut eng_score = lexicon.english_shape_score(raw_input) + en_prior;
@@ -164,48 +175,80 @@ pub fn fuse_candidates(
         comment: eng_comment,
     });
 
-    // 6. Unspaced bilingual mixed-split & case-boundary candidates
-    // IRONCLAD RULE: never split a word that is ALREADY a known English word (e.g. `replace`, `hello`)
+    // 6. Unspaced bilingual mixed-split, case-boundary, numeric/version-prefix, and typo/OOV fallback candidates
+    // IRONCLAD RULE: never split a word that is ALREADY a known (or inflected) English word (e.g. `replace`, `hello`, `installed`)
     // unless it has an explicit Chinese-pinyin -> Capitalized case boundary (e.g. `shangchuandaoGithub`).
-    let is_known_english = lexicon.contains(&lower) && !has_case_boundary;
+    let is_known_english = lexicon.contains_or_inflected(&lower) && !has_case_boundary;
+    let has_numeric_boundary = lexicon.has_numeric_pinyin_boundary(raw_input);
+    let pure_alpha = raw_input.bytes().all(|b| b.is_ascii_alphabetic());
     if !is_known_english
-        && raw_input.len() >= 4
         && raw_input.len() <= 48
-        && raw_input.bytes().all(|b| b.is_ascii_alphabetic())
+        && ((pure_alpha && raw_input.len() >= 4) || (has_numeric_boundary && raw_input.len() >= 3))
     {
-        for mixed in synthesize_mixed_candidates(raw_input, ctx, pinyin, lexicon, lex_cfg) {
-            candidates.push(mixed);
+        let mut mixed_cands =
+            synthesize_mixed_candidates(raw_input, ctx, pinyin, lexicon, lex_cfg);
+        if mixed_cands.is_empty() && pure_alpha && !valid_full_py && raw_input.len() >= 5 {
+            mixed_cands = synthesize_fuzzy_or_oov_mixed_candidates(
+                raw_input, pinyin, lexicon, lex_cfg,
+            );
         }
+        candidates.extend(mixed_cands);
     }
 
-    // 6b. Apply gentle, recency-decayed SQLite memory bias without blocking L2 until reinforced (count >= 3)
+    // 6b. Apply gentle, recency-decayed SQLite memory bias without blocking L2 until reinforced (count >= 3).
+    //     For bilingual-ambiguous words (`make`/`马克`, `mini`/`迷你`), keep memory context-aware and soft:
+    //     - In Chinese prose (`买一支 make`, `这个很 mini`), never let remembered English overpower Chinese.
+    //     - In neutral/empty context, cap English floor so Chinese stays immediately adjacent and L2 arbitrates.
     if let Some(mem) = mem_entry {
         let recency = mem.recency_factor();
-        let target_floor = match mem.count {
-            0 | 1 => 0.90 + 0.04 * recency, // gentle nudge (~0.94): competitive with Rime, L2 still arbitrates
-            2 => 0.94 + 0.06 * recency,     // moderate (~1.00): still allows L2 context check
-            _ => 1.02 + 0.08 * recency,     // strong (>=3 corrections): trusted personal default
-        };
-        let bonus = match mem.count {
-            0 | 1 => 0.08 * recency,
-            2 => 0.16 * recency,
-            _ => 0.26 * recency,
+        let soft_ambig_en_in_zh =
+            is_bilingual_ambiguous && mem.preferred_lang == CandidateLang::English && in_chinese_prose;
+        let soft_ambig_en = is_bilingual_ambiguous && mem.preferred_lang == CandidateLang::English;
+
+        let (target_floor, bonus) = if soft_ambig_en_in_zh {
+            // Chinese prose protects `马克` / `迷你` from English lock-in; L2 still arbitrates when relevant.
+            (0.0, 0.04 * recency)
+        } else if soft_ambig_en {
+            // Neutral/empty context: gentle nudge only, never hard-lock out Chinese (`马克`/`迷你`) or bypass L2.
+            let floor = match mem.count {
+                0 | 1 => 0.88 + 0.04 * recency,
+                2 => 0.91 + 0.04 * recency,
+                _ => 0.93 + 0.04 * recency,
+            };
+            let b = match mem.count {
+                0 | 1 => 0.06 * recency,
+                2 => 0.10 * recency,
+                _ => 0.14 * recency,
+            };
+            (floor, b)
+        } else {
+            let floor = match mem.count {
+                0 | 1 => 0.90 + 0.04 * recency, // gentle nudge (~0.94): competitive with Rime, L2 still arbitrates
+                2 => 0.94 + 0.06 * recency,     // moderate (~1.00): still allows L2 context check
+                _ => 1.02 + 0.08 * recency,     // strong (>=3 corrections): trusted personal default
+            };
+            let b = match mem.count {
+                0 | 1 => 0.08 * recency,
+                2 => 0.16 * recency,
+                _ => 0.26 * recency,
+            };
+            (floor, b)
         };
         if let Some(existing) = candidates.iter_mut().find(|c| c.text == mem.preferred_text) {
             existing.score = (existing.score + bonus).max(target_floor);
-            if mem.count >= 3 {
+            if mem.count >= 3 && !is_bilingual_ambiguous {
                 existing.source = CandidateSource::Memory;
             }
-            if existing.comment.is_none() {
+            if existing.comment.is_none() && !soft_ambig_en_in_zh {
                 existing.comment = Some("习惯".to_string());
             }
-        } else {
+        } else if !soft_ambig_en_in_zh {
             candidates.push(Candidate {
                 text: mem.preferred_text,
                 raw_input: raw_input.to_string(),
                 lang: mem.preferred_lang,
                 score: target_floor,
-                source: if mem.count >= 3 {
+                source: if mem.count >= 3 && !is_bilingual_ambiguous {
                     CandidateSource::Memory
                 } else {
                     CandidateSource::RawFallback
@@ -292,6 +335,9 @@ fn synthesize_mixed_candidates(
     //    `Python` in `woxielegePythonjiaoben`).
     collect_case_boundary_spans(raw_input, lexicon, lex_cfg, &mut eng_spans);
 
+    // A2) Numeric / semver prefix spans followed by pinyin (e.g. `0.1.1banben`, `v0.1.1banben`, `2026nian`, `woyongdeshi0.1.1banben`).
+    collect_numeric_boundary_spans(raw_input, lexicon, &mut eng_spans);
+
     // B) Session hotwords (e.g. `aaa` in `dayinaaa`)
     for (hot_lower, canonical, hot_score) in ctx.session_lexicon.hotwords_iter() {
         if hot_lower.len() < 2 || hot_lower.len() >= n {
@@ -375,12 +421,32 @@ fn synthesize_mixed_candidates(
 
             // Transition 1: English / Phrase / Proper span starting at `i`
             if eng_cnt < 3 {
+                let prev_eng = match cur_path.last() {
+                    Some(MixedPiece::English {
+                        text: prev_text,
+                        is_phrase: prev_phrase,
+                        ..
+                    }) => Some((prev_text.as_str(), *prev_phrase)),
+                    _ => None,
+                };
                 for (end, text, span_score, is_phrase) in &by_start[i] {
                     let span_len = end - i;
+                    // Penalize splitting adjacent unspaced English spans that are neither a registered
+                    // phrase bigram nor an explicit case boundary (prevents `micro` + `phone` beating `microphone`).
+                    let adjacent_non_phrase_penalty = if let Some((prev_text, prev_phrase)) = prev_eng {
+                        let is_bigram = prev_phrase
+                            || *is_phrase
+                            || lexicon.is_phrase_continuation(prev_text, text)
+                            || raw_input.as_bytes()[i].is_ascii_uppercase();
+                        if is_bigram { 0.0 } else { 1.4 }
+                    } else {
+                        0.0
+                    };
                     // Reward longer real English spans and phrases; mild penalty per extra switch
                     let gain = (span_len as f32) * (*span_score) * 1.24
                         + if *is_phrase { 1.2 } else { 0.0 }
-                        - 0.45;
+                        - 0.45
+                        - adjacent_non_phrase_penalty;
                     let next_st = (has_py as usize) * 4 + (eng_cnt + 1);
                     let next_score = cur_score + gain;
                     if dp[*end][next_st]
@@ -392,6 +458,7 @@ fn synthesize_mixed_candidates(
                             text: text.clone(),
                             score: *span_score,
                             is_phrase: *is_phrase,
+                            start: i,
                         });
                         dp[*end][next_st] = Some((next_score, next_path));
                     }
@@ -445,34 +512,66 @@ fn synthesize_mixed_candidates(
     completed.sort_by(|a, b| b.0.total_cmp(&a.0));
 
     let mut out = Vec::new();
+    let mut emitted_texts: HashSet<String> = HashSet::new();
     for (rank_idx, (_, path)) in completed.into_iter().take(2).enumerate() {
-        let mut rendered_tokens: Vec<(String, bool)> = Vec::new();
+        // Each slot stores `(is_cjk, variants)` where Chinese pinyin segments fetch Top-4 homophones
+        // so `Tab` cycling and L2/L3 semantic verification can disambiguate homophones like
+        // `你卖的 microphone 到了吗` vs `你买的 microphone 到了吗`.
+        let mut slot_variants: Vec<(bool, Vec<String>)> = Vec::new();
         let mut ok = true;
         let mut avg_eng_score = 0.0f32;
         let mut eng_count = 0usize;
         let mut has_phrase = false;
+        let mut prev_eng_meta: Option<(String, bool)> = None;
 
         for piece in &path {
             match piece {
                 MixedPiece::Pinyin { start, end } => {
                     let py = &lower[*start..*end];
-                    let maybe_zh = pinyin
-                        .query(py, 1)
-                        .into_iter()
-                        .find(|c| !c.text.eq_ignore_ascii_case(py) && c.text.chars().any(is_cjk))
-                        .map(|c| c.text);
-                    let Some(zh) = maybe_zh else {
+                    let zh_limit = if rank_idx == 0 { 4 } else { 1 };
+                    let mut zh_alts: Vec<String> = Vec::new();
+                    for c in pinyin.query(py, zh_limit) {
+                        if !c.text.eq_ignore_ascii_case(py)
+                            && c.text.chars().any(is_cjk)
+                            && !zh_alts.contains(&c.text)
+                        {
+                            zh_alts.push(c.text);
+                        }
+                    }
+                    if zh_alts.is_empty() {
                         ok = false;
                         break;
-                    };
-                    rendered_tokens.push((zh, true));
+                    }
+                    slot_variants.push((true, zh_alts));
+                    prev_eng_meta = None;
                 }
                 MixedPiece::English {
                     text,
                     score,
                     is_phrase,
+                    start,
                 } => {
-                    rendered_tokens.push((text.clone(), false));
+                    // Never force-insert a space between two adjacent unspaced lowercase English pieces
+                    // unless they form a registered phrase bigram or an explicit case boundary.
+                    // This protects OOV compound words (`openclaw`, `screenlock`, `microphone`) from oversplitting.
+                    let merge_with_prev = if let Some((ref prev_text, prev_phrase)) = prev_eng_meta {
+                        !prev_phrase
+                            && !*is_phrase
+                            && !lexicon.is_phrase_continuation(prev_text, text)
+                            && !raw_input.as_bytes()[*start].is_ascii_uppercase()
+                    } else {
+                        false
+                    };
+                    if merge_with_prev {
+                        if let Some((_, last_variants)) = slot_variants.last_mut() {
+                            if let Some(last_tok) = last_variants.first_mut() {
+                                last_tok.push_str(text);
+                            }
+                        }
+                    } else {
+                        slot_variants.push((false, vec![text.clone()]));
+                    }
+                    prev_eng_meta = Some((text.clone(), *is_phrase));
                     avg_eng_score += *score;
                     eng_count += 1;
                     has_phrase |= *is_phrase;
@@ -485,7 +584,6 @@ fn synthesize_mixed_candidates(
         }
         avg_eng_score /= eng_count as f32;
 
-        let joined = join_mixed_tokens(&rendered_tokens, lex_cfg.auto_space_cjk_latin);
         // Preserve DP path rank so multi-English paths with higher DP score stay ahead
         let base_score = if has_phrase {
             1.04
@@ -493,19 +591,63 @@ fn synthesize_mixed_candidates(
             (0.97 + (avg_eng_score - 0.88).max(0.0) * 0.5).min(1.03)
         };
         let final_score = (base_score - (rank_idx as f32) * 0.04).max(0.85);
-
-        out.push(Candidate {
-            text: joined,
-            raw_input: raw_input.to_string(),
-            lang: CandidateLang::Mixed,
-            score: final_score,
-            source: CandidateSource::HybridSplit,
-            comment: Some(if has_phrase {
-                "短语混排".to_string()
-            } else {
-                "中英混排".to_string()
-            }),
+        let comment = Some(if has_phrase {
+            "短语混排".to_string()
+        } else {
+            "中英混排".to_string()
         });
+
+        // Primary Top-1 combination
+        let primary_tokens: Vec<(String, bool)> = slot_variants
+            .iter()
+            .map(|(is_cjk_tok, vs)| (vs[0].clone(), *is_cjk_tok))
+            .collect();
+        let primary_joined = join_mixed_tokens(&primary_tokens, lex_cfg.auto_space_cjk_latin);
+        if emitted_texts.insert(primary_joined.clone()) {
+            out.push(Candidate {
+                text: primary_joined,
+                raw_input: raw_input.to_string(),
+                lang: CandidateLang::Mixed,
+                score: final_score,
+                source: CandidateSource::HybridSplit,
+                comment: comment.clone(),
+            });
+        }
+
+        // For the best DP path, synthesize single-segment Chinese homophone alternatives
+        // (up to 4 extra variants) so `Tab` and L2/L3 semantic verifier can fix `你卖的` -> `你买的`.
+        if rank_idx == 0 {
+            let mut extra_count = 0usize;
+            for alt_rank in 1..4 {
+                for (slot_idx, (is_cjk_tok, vs)) in slot_variants.iter().enumerate() {
+                    if !*is_cjk_tok || alt_rank >= vs.len() {
+                        continue;
+                    }
+                    let mut alt_tokens = primary_tokens.clone();
+                    alt_tokens[slot_idx].0 = vs[alt_rank].clone();
+                    let alt_joined = join_mixed_tokens(&alt_tokens, lex_cfg.auto_space_cjk_latin);
+                    if emitted_texts.insert(alt_joined.clone()) {
+                        extra_count += 1;
+                        let alt_score =
+                            (final_score - 0.015 * (extra_count as f32)).max(0.84);
+                        out.push(Candidate {
+                            text: alt_joined,
+                            raw_input: raw_input.to_string(),
+                            lang: CandidateLang::Mixed,
+                            score: alt_score,
+                            source: CandidateSource::HybridSplit,
+                            comment: comment.clone(),
+                        });
+                        if extra_count >= 4 {
+                            break;
+                        }
+                    }
+                }
+                if extra_count >= 4 {
+                    break;
+                }
+            }
+        }
     }
 
     out
@@ -643,6 +785,280 @@ fn collect_case_boundary_spans(
     }
 }
 
+/// Finds numeric / semver prefix spans followed by lowercase Mandarin pinyin:
+///   - `0.1.1banben`            -> `(0, 5, "0.1.1")`
+///   - `v0.1.1banben`           -> `(0, 6, "v0.1.1")`
+///   - `2026nian`               -> `(0, 4, "2026")`
+///   - `woyongdeshi0.1.1banben` -> `(11, 16, "0.1.1")`
+fn collect_numeric_boundary_spans(
+    raw: &str,
+    lexicon: &EnglishLexicon,
+    out: &mut Vec<(usize, usize, String, f32, bool)>,
+) {
+    let bytes = raw.as_bytes();
+    let n = bytes.len();
+    if !bytes.iter().any(|b| b.is_ascii_digit()) {
+        return;
+    }
+
+    let mut i = 0;
+    while i < n {
+        if let Some(num_end) = lexicon.numeric_pinyin_split_end(raw, i) {
+            out.push((i, num_end, raw[i..num_end].to_string(), 1.00, false));
+            i = num_end;
+        } else {
+            i += 1;
+        }
+    }
+}
+
+/// Fallback mixed decoder when exact DP finds no full-coverage path:
+/// 1. Pass 1 (SymSpell ED-1 typo recovery): strips valid full-pinyin prefix/suffix around a
+///    misspelled English word (`volumnshiduoshao` -> `volume 是多少`, `dangqiandevolumnshiduoshao` -> `当前的 volume 是多少`),
+///    emitting both the spell-corrected mixed candidate and the raw-island mixed candidate.
+/// 2. Pass 2 (Unknown OOV English island): when an unrecorded English/tool name is glued to a
+///    strong multi-syllable pinyin prefix/suffix (e.g. `niriwmzenmeyang` -> `niriwm 怎么样`),
+///    recovers the surrounding Chinese instead of collapsing the entire string to raw ASCII.
+fn synthesize_fuzzy_or_oov_mixed_candidates(
+    raw_input: &str,
+    pinyin: &dyn PinyinEngine,
+    lexicon: &EnglishLexicon,
+    lex_cfg: &LexiconConfig,
+) -> Vec<Candidate> {
+    let lower = raw_input.to_ascii_lowercase();
+    let n = lower.len();
+    if n < 5 {
+        return Vec::new();
+    }
+
+    // Collect valid full-pinyin prefix end positions (0 or >= 2) and suffix start positions (n or <= n - 2)
+    let mut valid_prefixes = vec![0usize];
+    for p in 2..=n.saturating_sub(3) {
+        if raw_input.as_bytes()[..p]
+            .iter()
+            .all(|b| b.is_ascii_lowercase())
+            && is_valid_full_pinyin_sequence(&lower[..p])
+        {
+            valid_prefixes.push(p);
+        }
+    }
+
+    let mut valid_suffixes = vec![n];
+    for s in 3..=n.saturating_sub(2) {
+        if raw_input.as_bytes()[s..]
+            .iter()
+            .all(|b| b.is_ascii_lowercase())
+            && is_valid_full_pinyin_sequence(&lower[s..])
+        {
+            valid_suffixes.push(s);
+        }
+    }
+
+    // Helper to render `(prefix_py, eng_text, suffix_py)` via Rime
+    let render = |p: usize, eng_text: &str, s: usize| -> Option<String> {
+        let mut tokens: Vec<(String, bool)> = Vec::with_capacity(3);
+        if p > 0 {
+            let py = &lower[..p];
+            let zh = pinyin
+                .query(py, 1)
+                .into_iter()
+                .find(|c| !c.text.eq_ignore_ascii_case(py) && c.text.chars().any(is_cjk))
+                .map(|c| c.text)?;
+            tokens.push((zh, true));
+        }
+        tokens.push((eng_text.to_string(), false));
+        if s < n {
+            let py = &lower[s..];
+            let zh = pinyin
+                .query(py, 1)
+                .into_iter()
+                .find(|c| !c.text.eq_ignore_ascii_case(py) && c.text.chars().any(is_cjk))
+                .map(|c| c.text)?;
+            tokens.push((zh, true));
+        }
+        Some(join_mixed_tokens(&tokens, lex_cfg.auto_space_cjk_latin))
+    };
+
+    // Pass 1: SymSpell ED-1 typo recovery on embedded English island.
+    // Collect & rank all valid candidates (strongly preferring longer matched English words
+    // and penalizing lone-vowel boundary stealing like `o`+`nedaolema` or `zhege`+`o`).
+    let mut fuzzy_candidates: Vec<(f32, usize, usize, String)> = Vec::new();
+    for &p in &valid_prefixes {
+        for &s in &valid_suffixes {
+            if p == 0 && s == n {
+                continue;
+            }
+            if s <= p {
+                continue;
+            }
+            let island_len = s - p;
+            if !(4..=24).contains(&island_len) {
+                continue;
+            }
+            let raw_island = &raw_input[p..s];
+            if let Some((corrected, fscore)) = lexicon.fuzzy_lookup_ed1(raw_island) {
+                let py_chars = p + (n - s);
+                // Guard against accidentally stealing a 2-letter syllable off a standalone English typo
+                if py_chars < 3 && island_len <= 5 {
+                    continue;
+                }
+                let boundary_penalty = lone_vowel_boundary_penalty(&lower, p, s);
+                let rank_score = fscore * 10.0
+                    + (island_len as f32) * 0.40
+                    + (py_chars as f32) * 0.08
+                    - boundary_penalty;
+                let display = if lex_cfg.preserve_case {
+                    corrected
+                } else {
+                    corrected.to_ascii_lowercase()
+                };
+                fuzzy_candidates.push((rank_score, p, s, display));
+            }
+        }
+    }
+    fuzzy_candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
+
+    for (_, p, s, corrected) in fuzzy_candidates.into_iter().take(6) {
+        let mut out = Vec::new();
+        if let Some(joined_fixed) = render(p, &corrected, s) {
+            out.push(Candidate {
+                text: joined_fixed,
+                raw_input: raw_input.to_string(),
+                lang: CandidateLang::Mixed,
+                score: 0.99,
+                source: CandidateSource::HybridSplit,
+                comment: Some("拼写纠错".to_string()),
+            });
+        }
+        let raw_island = if lex_cfg.preserve_case {
+            raw_input[p..s].to_string()
+        } else {
+            lower[p..s].to_string()
+        };
+        if !raw_island.eq_ignore_ascii_case(&corrected)
+            && let Some(joined_raw) = render(p, &raw_island, s)
+        {
+            out.push(Candidate {
+                text: joined_raw,
+                raw_input: raw_input.to_string(),
+                lang: CandidateLang::Mixed,
+                score: 0.93,
+                source: CandidateSource::HybridSplit,
+                comment: Some("中英混排".to_string()),
+            });
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+
+    // Pass 2: Unknown OOV English island fallback (strictly guarded against mangling standalone English words)
+    let mut oov_candidates: Vec<(f32, usize, usize)> = Vec::new();
+    for &p in &valid_prefixes {
+        if p > 0 && (p < 4 || lexicon.contains(&lower[..p])) {
+            continue;
+        }
+        for &s in &valid_suffixes {
+            if s < n && (n - s < 4 || lexicon.contains(&lower[s..])) {
+                continue;
+            }
+            if p == 0 && s == n {
+                continue;
+            }
+            if s <= p {
+                continue;
+            }
+            let island_len = s - p;
+            if !(4..=20).contains(&island_len) {
+                continue;
+            }
+            let py_chars = p + (n - s);
+            // Require strong multi-syllable pinyin evidence (>= 6 chars on one side, or >= 4 on both sides)
+            let strong_py = (p >= 6) || (n - s >= 6) || (p >= 4 && n - s >= 4);
+            if !strong_py {
+                continue;
+            }
+            let island_lower = &lower[p..s];
+            let ends_with_non_pinyin_final = island_lower
+                .bytes()
+                .last()
+                .is_some_and(|b| !matches!(b, b'a' | b'e' | b'i' | b'o' | b'u' | b'n' | b'g' | b'r'));
+            let has_english_shape = !is_valid_full_pinyin_sequence(island_lower)
+                && (!looks_like_valid_pinyin_chars(island_lower)
+                    || has_doubled_vowel(island_lower)
+                    || island_lower.contains('v')
+                    || ends_with_non_pinyin_final);
+            if !has_english_shape {
+                continue;
+            }
+            let boundary_penalty = lone_vowel_boundary_penalty(&lower, p, s);
+            let compound_bonus = if is_two_word_english_compound(island_lower, lexicon) {
+                6.0
+            } else {
+                0.0
+            };
+            let score = (py_chars as f32) + compound_bonus - boundary_penalty;
+            oov_candidates.push((score, p, s));
+        }
+    }
+    oov_candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
+
+    for (_, p, s) in oov_candidates.into_iter().take(6) {
+        let island_disp = if lex_cfg.preserve_case {
+            raw_input[p..s].to_string()
+        } else {
+            lower[p..s].to_string()
+        };
+        if let Some(joined) = render(p, &island_disp, s) {
+            return vec![Candidate {
+                text: joined,
+                raw_input: raw_input.to_string(),
+                lang: CandidateLang::Mixed,
+                score: 0.94,
+                source: CandidateSource::HybridSplit,
+                comment: Some("中英混排".to_string()),
+            }];
+        }
+    }
+
+    Vec::new()
+}
+
+/// Penalizes fuzzy/OOV splits where the prefix ends in a stolen lone vowel syllable (`zhege`+`o`)
+/// or the suffix starts with a stolen lone vowel syllable (`o`+`nedaolema`, `e`+`daolema`).
+fn lone_vowel_boundary_penalty(lower: &str, p: usize, s: usize) -> f32 {
+    let bytes = lower.as_bytes();
+    let n = bytes.len();
+    let mut penalty = 0.0f32;
+    if p >= 3
+        && matches!(bytes[p - 1], b'a' | b'e' | b'o')
+        && is_valid_full_pinyin_sequence(&lower[..p - 1])
+    {
+        penalty += 2.5;
+    }
+    if s + 3 <= n
+        && matches!(bytes[s], b'a' | b'e' | b'o')
+        && is_valid_full_pinyin_sequence(&lower[s + 1..])
+    {
+        penalty += 2.5;
+    }
+    penalty
+}
+
+/// Returns true if `word` splits cleanly into two known English words of length >= 3 (e.g. `open` + `claw`).
+fn is_two_word_english_compound(word: &str, lexicon: &EnglishLexicon) -> bool {
+    let n = word.len();
+    if n < 6 {
+        return false;
+    }
+    for split in 3..=(n - 3) {
+        if lexicon.contains(&word[..split]) && lexicon.contains(&word[split..]) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Joins decoded CJK and Latin tokens respecting `auto_space_cjk_latin`.
 /// - `auto_space_cjk_latin = true`:  `["查看", "log", "日志"]` -> `"查看 log 日志"`
 /// - `auto_space_cjk_latin = false`: `["查看", "log", "日志"]` -> `"查看log日志"`
@@ -699,9 +1115,10 @@ fn should_trigger_llm(
     if top.lang != second.lang && (top.score - second.score).abs() < 0.25 {
         return true;
     }
-    // 3. Input has a synthesized hybrid mixed candidate (unless unambiguous case-boundary)
+    // 3. Input has a synthesized hybrid mixed candidate (unless unambiguous case-boundary or numeric-boundary)
     if candidates.iter().any(|c| c.source == CandidateSource::HybridSplit)
         && !lexicon.has_pinyin_case_boundary(raw_input)
+        && !lexicon.has_numeric_pinyin_boundary(raw_input)
     {
         return true;
     }
@@ -956,5 +1373,256 @@ mod tests {
             );
             assert_eq!(res.candidates[0].lang, CandidateLang::English);
         }
+    }
+
+    #[test]
+    fn compound_words_and_oov_compounds_never_oversplit_with_space() {
+        let cfg = ContextConfig::default();
+        let lex_cfg = LexiconConfig::default();
+        let pinyin = MockPinyinEngine::default();
+        let lexicon = EnglishLexicon::default();
+        let memory = MemoryStore::open_in_memory().unwrap();
+        let mut ctx = ContextTracker::default();
+        ctx.set_window(
+            WindowInfo {
+                app_class: "firefox".into(),
+                app_title: "Chat".into(),
+            },
+            &cfg,
+        );
+
+        // `microphone` is now in lexicon and must stay intact (never `micro phone`),
+        // and Top-K Chinese homophone alternatives are preserved in the candidate pool.
+        let r1 = fuse_candidates(
+            "nimaidemicrophonedaolema",
+            &ctx,
+            &pinyin,
+            &lexicon,
+            &memory,
+            &lex_cfg,
+            None,
+        );
+        assert_eq!(r1.candidates[0].text, "你买的 microphone 到了吗");
+        assert!(
+            r1.candidates
+                .iter()
+                .any(|c| c.text == "你卖的 microphone 到了吗"),
+            "expected Top-K Chinese homophone variant in candidate pool: {:?}",
+            r1.candidates
+        );
+
+        // `screenshot` / `clipboard` / `workspace` stay single words
+        let r2 = fuse_candidates(
+            "zhegescreenshotzenmeyang",
+            &ctx,
+            &pinyin,
+            &lexicon,
+            &memory,
+            &lex_cfg,
+            None,
+        );
+        assert_eq!(r2.candidates[0].text, "这个 screenshot 怎么样");
+
+        // OOV compound word (`openclaw` = `open` + `claw`, not a phrase bigram) stays fused unspaced
+        let r3 = fuse_candidates(
+            "zhegeopenclawzenmeyang",
+            &ctx,
+            &pinyin,
+            &lexicon,
+            &memory,
+            &lex_cfg,
+            None,
+        );
+        assert_eq!(r3.candidates[0].text, "这个 openclaw 怎么样");
+
+        // Registered compact phrases (`codereview`) STILL expand with a space
+        let r4 = fuse_candidates(
+            "zhegecodereviewzenmeyang",
+            &ctx,
+            &pinyin,
+            &lexicon,
+            &memory,
+            &lex_cfg,
+            None,
+        );
+        assert_eq!(r4.candidates[0].text, "这个 code review 怎么样");
+    }
+
+    #[test]
+    fn symspell_ed1_and_oov_island_mixed_recovery() {
+        let cfg = ContextConfig::default();
+        let lex_cfg = LexiconConfig::default();
+        let pinyin = MockPinyinEngine::default();
+        let lexicon = EnglishLexicon::default();
+        let memory = MemoryStore::open_in_memory().unwrap();
+        let mut ctx = ContextTracker::default();
+        ctx.set_window(
+            WindowInfo {
+                app_class: "firefox".into(),
+                app_title: "Chat".into(),
+            },
+            &cfg,
+        );
+
+        // Misspelled `volumn` -> SymSpell ED-1 recovers `volume` and keeps raw `volumn` as fallback candidate
+        let r1 = fuse_candidates(
+            "volumnshiduoshao",
+            &ctx,
+            &pinyin,
+            &lexicon,
+            &memory,
+            &lex_cfg,
+            None,
+        );
+        assert_eq!(r1.candidates[0].text, "volume 是多少");
+        assert!(
+            r1.candidates.iter().any(|c| c.text == "volumn 是多少"),
+            "expected raw-island fallback candidate, got {:?}",
+            r1.candidates
+        );
+
+        let r2 = fuse_candidates(
+            "dangqiandevolumnshiduoshao",
+            &ctx,
+            &pinyin,
+            &lexicon,
+            &memory,
+            &lex_cfg,
+            None,
+        );
+        assert_eq!(r2.candidates[0].text, "当前的 volume 是多少");
+
+        // Transposition typo `micorphone` -> `microphone`
+        let r3 = fuse_candidates(
+            "nimaidemicorphonedaolema",
+            &ctx,
+            &pinyin,
+            &lexicon,
+            &memory,
+            &lex_cfg,
+            None,
+        );
+        assert_eq!(r3.candidates[0].text, "你买的 microphone 到了吗");
+
+        // Unknown OOV tool name glued to strong multi-syllable pinyin recovers surrounding Chinese
+        let r4 = fuse_candidates(
+            "niriwmzenmeyang",
+            &ctx,
+            &pinyin,
+            &lexicon,
+            &memory,
+            &lex_cfg,
+            None,
+        );
+        assert_eq!(r4.candidates[0].text, "niriwm 怎么样");
+    }
+
+    #[test]
+    fn numeric_and_semver_prefix_mixed_splitting() {
+        let cfg = ContextConfig::default();
+        let lex_cfg = LexiconConfig::default();
+        let pinyin = MockPinyinEngine::default();
+        let lexicon = EnglishLexicon::default();
+        let memory = MemoryStore::open_in_memory().unwrap();
+        let mut ctx = ContextTracker::default();
+        ctx.set_window(
+            WindowInfo {
+                app_class: "firefox".into(),
+                app_title: "Chat".into(),
+            },
+            &cfg,
+        );
+
+        for (raw, expected) in [
+            ("0.1.1banben", "0.1.1 版本"),
+            ("v0.1.1banben", "v0.1.1 版本"),
+            ("woyongdeshi0.1.1banben", "我用的是 0.1.1 版本"),
+            ("2026nian", "2026 年"),
+        ] {
+            let res = fuse_candidates(raw, &ctx, &pinyin, &lexicon, &memory, &lex_cfg, None);
+            assert_eq!(
+                res.candidates[0].text, expected,
+                "unexpected candidate for `{raw}`: {:?}",
+                res.candidates
+            );
+            assert_eq!(res.candidates[0].lang, CandidateLang::Mixed);
+            assert!(!res.needs_llm);
+        }
+
+        // Units, hex literals, and filenames must remain untouched English
+        for raw in ["100px", "50ms", "16gb", "0xface", "3.14e2", "v0.1.1.tar.gz"] {
+            let res = fuse_candidates(raw, &ctx, &pinyin, &lexicon, &memory, &lex_cfg, None);
+            assert_eq!(res.candidates[0].text, raw);
+            assert_eq!(res.candidates[0].lang, CandidateLang::English);
+        }
+    }
+
+    #[test]
+    fn bilingual_ambiguous_words_never_lock_out_chinese_and_follow_context() {
+        let cfg = ContextConfig::default();
+        let lex_cfg = LexiconConfig::default();
+        let pinyin = MockPinyinEngine::default();
+        let lexicon = EnglishLexicon::default();
+        let memory = MemoryStore::open_in_memory().unwrap();
+
+        // Simulate user having remembered `make` and `mini` as English 5 times in SQLite!
+        for _ in 0..5 {
+            memory
+                .record_correction(
+                    AppCategory::ChatWriting,
+                    SubMode::BilingualAuto,
+                    "make",
+                    "make",
+                    CandidateLang::English,
+                )
+                .unwrap();
+            memory
+                .record_correction(
+                    AppCategory::ChatWriting,
+                    SubMode::BilingualAuto,
+                    "mini",
+                    "mini",
+                    CandidateLang::English,
+                )
+                .unwrap();
+        }
+
+        let mut ctx = ContextTracker::default();
+        ctx.set_window(
+            WindowInfo {
+                app_class: "firefox".into(),
+                app_title: "Chat".into(),
+            },
+            &cfg,
+        );
+
+        // 1. In Chinese prose, `make` -> `马克` and `mini` -> `迷你` remain reachable & L2 stays active!
+        ctx.observe_committed("我买了一个 ");
+        let r_make_zh = fuse_candidates("make", &ctx, &pinyin, &lexicon, &memory, &lex_cfg, None);
+        assert_eq!(r_make_zh.candidates[0].text, "马克");
+        assert!(r_make_zh.needs_llm, "bilingual ambiguous word must never disable L2");
+
+        let r_mini_zh = fuse_candidates("mini", &ctx, &pinyin, &lexicon, &memory, &lex_cfg, None);
+        assert_eq!(r_mini_zh.candidates[0].text, "迷你");
+        assert!(r_mini_zh.needs_llm);
+
+        // 2. Spaced bigram (`Mac mini` in stream mode where `mini` is already in line_buf) locks English `mini`!
+        ctx.line_buf.reset_line();
+        ctx.observe_committed("我买了一台 Mac ");
+        for ch in "mini".chars() {
+            ctx.observe_passthrough_char(ch);
+        }
+        let r_mac_mini = fuse_candidates("mini", &ctx, &pinyin, &lexicon, &memory, &lex_cfg, None);
+        assert_eq!(r_mac_mini.candidates[0].text, "mini");
+        assert_eq!(r_mac_mini.candidates[0].lang, CandidateLang::English);
+
+        // 3. Continuous English sentence (`we should make`) naturally chooses English `make`
+        ctx.line_buf.reset_line();
+        for ch in "we should make".chars() {
+            ctx.observe_passthrough_char(ch);
+        }
+        let r_make_en = fuse_candidates("make", &ctx, &pinyin, &lexicon, &memory, &lex_cfg, None);
+        assert_eq!(r_make_en.candidates[0].text, "make");
+        assert_eq!(r_make_en.candidates[0].lang, CandidateLang::English);
     }
 }
