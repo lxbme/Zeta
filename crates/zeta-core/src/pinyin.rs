@@ -69,6 +69,18 @@ impl Default for MockPinyinEngine {
             ("fuwu", &["服务"]),
             ("bendide", &["本地的"]),
             ("yuancheng", &["远程"]),
+            ("dangqiande", &["当前的"]),
+            ("shiduoshao", &["是多少"]),
+            ("nimaide", &["你买的", "你卖的"]),
+            ("daolema", &["到了吗"]),
+            ("banben", &["版本"]),
+            ("woyongdeshi", &["我用的是"]),
+            ("zenmeyang", &["怎么样"]),
+            ("nian", &["年"]),
+            ("kanyixianidiannaode", &["看一下你电脑的"]),
+            ("zhanyongliang", &["占用量"]),
+            ("make", &["马克"]),
+            ("mini", &["迷你"]),
         ];
         for (k, vs) in pairs {
             entries.insert((*k).to_string(), vs.iter().map(|s| (*s).to_string()).collect());
