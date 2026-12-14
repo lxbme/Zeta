@@ -108,5 +108,5 @@ jobs:
 
       - name: Validate bash syntax and ShellCheck
         run: |
-          bash -n scripts/install.sh packaging/tarball/install.sh packaging/tarball/uninstall.sh
-          shellcheck scripts/install.sh packaging/tarball/install.sh packaging/tarball/uninstall.sh
+          bash -n scripts/install.sh scripts/package-release.sh packaging/tarball/install.sh packaging/tarball/uninstall.sh
+          shellcheck scripts/install.sh scripts/package-release.sh packaging/tarball/install.sh packaging/tarball/uninstall.sh

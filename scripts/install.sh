@@ -5,6 +5,7 @@
 # Usage:
 #   curl -fsSL https://zetatype.com/install.sh | bash
 #   curl -fsSL https://zetatype.com/install.sh | bash -s -- [OPTIONS]
+#   curl -fsSL https://zetatype.com/install-nightly.sh | bash
 
 set -euo pipefail
 
@@ -60,12 +61,14 @@ Zeta IME Installer (Linux Wayland)
 Usage:
   curl -fsSL https://zetatype.com/install.sh | bash
   curl -fsSL https://zetatype.com/install.sh | bash -s -- [OPTIONS]
+  curl -fsSL https://zetatype.com/install-nightly.sh | bash
 
 Options:
   --core-only, --no-gui   Install core IME only (zero WebKit dependency)
   --with-gui              Require installing zeta-gui Desktop Control Center
   --prefix <dir>          Install prefix (default: ~/.local; use /usr/local for system-wide)
-  --version <tag>         Install a specific release tag (e.g. v0.1.1; default: latest)
+  --version <tag>         Install a specific release tag (e.g. v0.1.1 or nightly; default: latest)
+  --nightly               Install the latest daily nightly build from main (same as --version nightly)
   --mirror <url>          GitHub download mirror prefix (e.g. https://ghfast.top)
   --no-dict               Skip downloading rime-ice + wanxiang Chinese dictionaries
   --force-dict            Re-download dictionaries even if already present
@@ -105,6 +108,10 @@ EOF
         [[ $# -ge 2 ]] || die "--version requires a tag argument (e.g. v0.1.1)"
         ZETA_VERSION="$2"
         shift 2
+        ;;
+      --nightly)
+        ZETA_VERSION="nightly"
+        shift
         ;;
       --mirror)
         [[ $# -ge 2 ]] || die "--mirror requires a URL prefix argument"
@@ -586,6 +593,10 @@ EOF
   elif [[ "${ZETA_VERSION}" =~ ^[0-9] ]]; then
     ZETA_VERSION="v${ZETA_VERSION}"
   fi
+  if [[ "${ZETA_VERSION}" == "nightly" ]]; then
+    warn "Installing Zeta nightly prerelease (daily build from main)."
+    warn "Switch back to stable anytime: curl -fsSL https://zetatype.com/install.sh | bash"
+  fi
   ok "Target release: ${ZETA_VERSION}"
 
   # ---------------------------------------------------------------------------
@@ -905,6 +916,11 @@ EOF
     printf '      zeta-cli models install-runtime\n'
     printf '      zeta-cli models download %s\n' "${LLM_MODEL}"
     printf '      zeta-cli models use managed --target %s --persist\n' "${LLM_MODEL}"
+  fi
+  if [[ "${ZETA_VERSION}" == "nightly" ]]; then
+    printf '  • Update nightly or switch back to stable anytime:\n'
+    printf '      curl -fsSL https://zetatype.com/install-nightly.sh | bash\n'
+    printf '      curl -fsSL https://zetatype.com/install.sh | bash\n'
   fi
   printf '  • Uninstall anytime (keeps ~/.config/zeta & user data):\n'
   printf '      curl -fsSL https://zetatype.com/install.sh | bash -s -- --uninstall\n'
