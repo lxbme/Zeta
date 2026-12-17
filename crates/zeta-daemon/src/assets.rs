@@ -27,6 +27,10 @@ const WANXIANG_GRAM_URLS: &[&str] = &[
 
 const LLAMA_CPP_LATEST_RELEASE_API: &str =
     "https://api.github.com/repos/ggml-org/llama.cpp/releases/latest";
+const LLAMA_CPP_RELEASE_BY_TAG_API: &str =
+    "https://api.github.com/repos/ggml-org/llama.cpp/releases/tags";
+const LLAMA_CPP_RELEASES_LIST_API: &str =
+    "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=20";
 
 pub struct ManagedAssetInstaller {
     http: reqwest::Client,
@@ -245,35 +249,13 @@ impl ManagedAssetInstaller {
         runtime_dir: &Path,
     ) -> Result<()> {
         let effective_backend = resolve_runtime_backend(backend);
-        let release: serde_json::Value = self
-            .http
-            .get(LLAMA_CPP_LATEST_RELEASE_API)
-            .send()
-            .await
-            .context("fetching llama.cpp latest release metadata")?
-            .error_for_status()?
-            .json()
-            .await?;
-
-        let assets = release
-            .get("assets")
-            .and_then(|v| v.as_array())
-            .context("GitHub release missing assets list")?;
-
-        let (asset_name, download_url) = select_llama_release_asset(
-            assets,
-            std::env::consts::OS,
-            std::env::consts::ARCH,
-            effective_backend,
-        )
-        .with_context(|| {
-            format!(
-                "no matching llama.cpp prebuilt asset found for {}/{} ({:?})",
+        let (asset_name, download_url) = self
+            .resolve_llama_release_asset(
                 std::env::consts::OS,
                 std::env::consts::ARCH,
-                effective_backend
+                effective_backend,
             )
-        })?;
+            .await?;
 
         if let Some(parent) = runtime_dir.parent() {
             tokio::fs::create_dir_all(parent).await?;
@@ -398,6 +380,174 @@ impl ManagedAssetInstaller {
         file.flush().await?;
         Ok(())
     }
+
+    async fn resolve_llama_release_asset(
+        &self,
+        os: &str,
+        arch: &str,
+        backend: RuntimeBackend,
+    ) -> Result<(String, String)> {
+        self.resolve_llama_release_asset_with_endpoints(
+            LLAMA_CPP_LATEST_RELEASE_API,
+            LLAMA_CPP_RELEASE_BY_TAG_API,
+            LLAMA_CPP_RELEASES_LIST_API,
+            os,
+            arch,
+            backend,
+        )
+        .await
+    }
+
+    async fn resolve_llama_release_asset_with_endpoints(
+        &self,
+        latest_url: &str,
+        tag_api_base: &str,
+        releases_list_url: &str,
+        os: &str,
+        arch: &str,
+        backend: RuntimeBackend,
+    ) -> Result<(String, String)> {
+        let mut latest_err: Option<anyhow::Error> = None;
+
+        // 1. Try `/releases/latest` first:
+        //    - If it directly attaches prebuilt binary archives, use them immediately.
+        //    - Newer semver releases (e.g. `v1.2.0`) only attach `nightly-tag.txt` pointing to
+        //      the corresponding `b<build>` release that hosts the actual prebuilt binaries.
+        match self.fetch_json(latest_url).await {
+            Ok(release) => {
+                if let Some(assets) = release.get("assets").and_then(|v| v.as_array()) {
+                    if let Some(hit) = select_llama_release_asset(assets, os, arch, backend) {
+                        return Ok(hit);
+                    }
+
+                    if let Some(tag_asset_url) = find_nightly_tag_asset_url(assets) {
+                        match self.fetch_nightly_tag(&tag_asset_url).await {
+                            Ok(tag) => {
+                                let tagged_url =
+                                    format!("{}/{}", tag_api_base.trim_end_matches('/'), tag);
+                                match self.fetch_json(&tagged_url).await {
+                                    Ok(tagged_release) => {
+                                        if let Some(tagged_assets) =
+                                            tagged_release.get("assets").and_then(|v| v.as_array())
+                                            && let Some(hit) = select_llama_release_asset(
+                                                tagged_assets,
+                                                os,
+                                                arch,
+                                                backend,
+                                            )
+                                        {
+                                            tracing::info!(
+                                                latest_tag = release
+                                                    .get("tag_name")
+                                                    .and_then(|v| v.as_str())
+                                                    .unwrap_or("latest"),
+                                                resolved_tag = %tag,
+                                                asset = %hit.0,
+                                                "resolved llama.cpp prebuilt asset via nightly-tag.txt"
+                                            );
+                                            return Ok(hit);
+                                        }
+                                    }
+                                    Err(e) => {
+                                        tracing::debug!(
+                                            tag = %tag,
+                                            error = %e,
+                                            "failed to fetch llama.cpp release referenced by nightly-tag.txt; falling back to releases list"
+                                        );
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                tracing::debug!(
+                                    url = %tag_asset_url,
+                                    error = %e,
+                                    "failed to read nightly-tag.txt; falling back to releases list"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::debug!(
+                    url = %latest_url,
+                    error = %e,
+                    "fetching llama.cpp latest release failed; falling back to releases list"
+                );
+                latest_err = Some(e);
+            }
+        }
+
+        // 2. Fallback: scan recent non-draft releases (including `b<build>` prereleases)
+        //    and select the newest release containing a matching prebuilt archive.
+        let releases_json = match self.fetch_json(releases_list_url).await {
+            Ok(v) => v,
+            Err(list_err) => {
+                if let Some(err) = latest_err {
+                    return Err(err.context("fetching llama.cpp latest release metadata"));
+                }
+                return Err(list_err.context("fetching llama.cpp releases list"));
+            }
+        };
+
+        let releases = releases_json
+            .as_array()
+            .context("GitHub releases list response was not an array")?;
+
+        if let Some((tag, name, url)) =
+            select_llama_asset_from_releases(releases, os, arch, backend)
+        {
+            tracing::info!(
+                resolved_tag = %tag,
+                asset = %name,
+                "resolved llama.cpp prebuilt asset from recent releases list"
+            );
+            return Ok((name, url));
+        }
+
+        bail!("no matching llama.cpp prebuilt asset found for {os}/{arch} ({backend:?})")
+    }
+
+    async fn fetch_json(&self, url: &str) -> Result<serde_json::Value> {
+        self.http
+            .get(url)
+            .send()
+            .await
+            .with_context(|| format!("requesting {url}"))?
+            .error_for_status()
+            .with_context(|| format!("HTTP error from {url}"))?
+            .json()
+            .await
+            .with_context(|| format!("parsing JSON from {url}"))
+    }
+
+    async fn fetch_nightly_tag(&self, tag_asset_url: &str) -> Result<String> {
+        let mut urls = vec![tag_asset_url.to_string()];
+        if tag_asset_url.starts_with("https://github.com/") {
+            urls.push(format!("https://ghfast.top/{tag_asset_url}"));
+        }
+        let mut last_err = None;
+        for url in &urls {
+            match self.http.get(url).send().await {
+                Ok(resp) => match resp.error_for_status() {
+                    Ok(ok_resp) => match ok_resp.text().await {
+                        Ok(body) => {
+                            if let Some(tag) = parse_release_tag_text(&body) {
+                                return Ok(tag);
+                            }
+                            last_err = Some(anyhow::anyhow!(
+                                "invalid tag content in nightly-tag.txt from {url}"
+                            ));
+                        }
+                        Err(e) => last_err = Some(e.into()),
+                    },
+                    Err(e) => last_err = Some(e.into()),
+                },
+                Err(e) => last_err = Some(e.into()),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("failed to fetch nightly-tag.txt")))
+    }
 }
 
 fn ordered_urls<'a>(urls: &'a [&'a str], mirror: DownloadMirror) -> Vec<&'a str> {
@@ -453,10 +603,18 @@ pub fn select_llama_release_asset(
             vec!["bin-ubuntu-vulkan-x64", "bin-ubuntu-x64"]
         }
         ("linux", "x86_64", _) => vec!["bin-ubuntu-x64", "bin-ubuntu-vulkan-x64"],
+        ("linux", "aarch64", RuntimeBackend::Vulkan) => {
+            vec!["bin-ubuntu-vulkan-arm64", "bin-ubuntu-arm64"]
+        }
+        ("linux", "aarch64", _) => vec!["bin-ubuntu-arm64", "bin-ubuntu-vulkan-arm64"],
         ("windows", "x86_64", RuntimeBackend::Vulkan) => {
             vec!["bin-win-vulkan-x64", "bin-win-cpu-x64"]
         }
         ("windows", "x86_64", _) => vec!["bin-win-cpu-x64", "bin-win-vulkan-x64"],
+        ("windows", "aarch64", RuntimeBackend::Vulkan) => {
+            vec!["bin-win-vulkan-arm64", "bin-win-cpu-arm64"]
+        }
+        ("windows", "aarch64", _) => vec!["bin-win-cpu-arm64", "bin-win-vulkan-arm64"],
         ("macos", "aarch64", _) => vec!["bin-macos-arm64"],
         ("macos", "x86_64", _) => vec!["bin-macos-x64"],
         _ => vec![],
@@ -469,6 +627,60 @@ pub fn select_llama_release_asset(
                 && !n.contains("cudart")
         }) {
             return Some((name.clone(), url.clone()));
+        }
+    }
+    None
+}
+
+fn find_nightly_tag_asset_url(assets: &[serde_json::Value]) -> Option<String> {
+    assets.iter().find_map(|a| {
+        let name = a.get("name")?.as_str()?;
+        if name == "nightly-tag.txt" {
+            a.get("browser_download_url")?
+                .as_str()
+                .map(ToString::to_string)
+        } else {
+            None
+        }
+    })
+}
+
+fn parse_release_tag_text(raw: &str) -> Option<String> {
+    let tag = raw.lines().map(str::trim).find(|line| !line.is_empty())?;
+    let valid = !tag.contains("..")
+        && tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    if valid { Some(tag.to_string()) } else { None }
+}
+
+/// Scans a list of GitHub release objects (newest first), skipping drafts,
+/// and returns `(tag_name, asset_name, browser_download_url)` for the first
+/// release that provides a matching prebuilt archive.
+pub fn select_llama_asset_from_releases(
+    releases: &[serde_json::Value],
+    os: &str,
+    arch: &str,
+    backend: RuntimeBackend,
+) -> Option<(String, String, String)> {
+    for release in releases {
+        if release
+            .get("draft")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let Some(assets) = release.get("assets").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        if let Some((name, url)) = select_llama_release_asset(assets, os, arch, backend) {
+            let tag = release
+                .get("tag_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown")
+                .to_string();
+            return Some((tag, name, url));
         }
     }
     None
@@ -615,25 +827,85 @@ fn find_file_recursive(dir: &Path, filename: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn spawn_mock_http_server<F>(build_routes: F) -> (String, tokio::task::JoinHandle<()>)
+    where
+        F: FnOnce(&str) -> HashMap<String, (u16, String, String)>,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let routes = Arc::new(build_routes(&base));
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let routes = routes.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let (status, content_type, body) = routes.get(path).cloned().unwrap_or((
+                        404,
+                        "application/json".to_string(),
+                        r#"{"message":"Not Found"}"#.to_string(),
+                    ));
+                    let status_text = match status {
+                        200 => "OK",
+                        404 => "Not Found",
+                        _ => "Error",
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status} {status_text}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        (base, handle)
+    }
 
     #[test]
     fn selects_correct_llama_cpp_asset_across_platforms() {
         let assets = vec![
             serde_json::json!({
-                "name": "llama-b5000-bin-ubuntu-x64.tar.gz",
+                "name": "llama-b13368-bin-ubuntu-x64.tar.gz",
                 "browser_download_url": "https://example.com/ubuntu-cpu.tar.gz"
             }),
             serde_json::json!({
-                "name": "llama-b5000-bin-ubuntu-vulkan-x64.tar.gz",
+                "name": "llama-b13368-bin-ubuntu-vulkan-x64.tar.gz",
                 "browser_download_url": "https://example.com/ubuntu-vulkan.tar.gz"
             }),
             serde_json::json!({
-                "name": "llama-b5000-bin-win-vulkan-x64.zip",
+                "name": "llama-b13368-bin-ubuntu-vulkan-arm64.tar.gz",
+                "browser_download_url": "https://example.com/ubuntu-vulkan-arm64.tar.gz"
+            }),
+            serde_json::json!({
+                "name": "llama-b13368-bin-win-vulkan-x64.zip",
                 "browser_download_url": "https://example.com/win-vulkan.zip"
             }),
             serde_json::json!({
-                "name": "llama-b5000-bin-win-cpu-x64.zip",
+                "name": "llama-b13368-bin-win-cpu-x64.zip",
                 "browser_download_url": "https://example.com/win-cpu.zip"
+            }),
+            serde_json::json!({
+                "name": "llama-b13368-bin-win-vulkan-arm64.zip",
+                "browser_download_url": "https://example.com/win-vulkan-arm64.zip"
+            }),
+            serde_json::json!({
+                "name": "llama-b13368-bin-macos-arm64.tar.gz",
+                "browser_download_url": "https://example.com/macos-arm64.tar.gz"
             }),
         ];
 
@@ -646,9 +918,311 @@ mod tests {
             select_llama_release_asset(&assets, "linux", "x86_64", RuntimeBackend::Cpu).unwrap();
         assert!(name_cpu.contains("bin-ubuntu-x64"));
 
+        let (arm_linux, _) =
+            select_llama_release_asset(&assets, "linux", "aarch64", RuntimeBackend::Vulkan)
+                .unwrap();
+        assert!(arm_linux.contains("ubuntu-vulkan-arm64"));
+
         let (win, _) =
             select_llama_release_asset(&assets, "windows", "x86_64", RuntimeBackend::Vulkan)
                 .unwrap();
         assert!(win.contains("win-vulkan-x64"));
+
+        let (win_arm, _) =
+            select_llama_release_asset(&assets, "windows", "aarch64", RuntimeBackend::Vulkan)
+                .unwrap();
+        assert!(win_arm.contains("win-vulkan-arm64"));
+
+        let (mac_arm, _) =
+            select_llama_release_asset(&assets, "macos", "aarch64", RuntimeBackend::Cpu).unwrap();
+        assert!(mac_arm.contains("macos-arm64"));
+    }
+
+    #[test]
+    fn parses_nightly_tag_text_safely() {
+        assert_eq!(parse_release_tag_text("b13368\n"), Some("b13368".into()));
+        assert_eq!(
+            parse_release_tag_text("\n  b13409  \r\n"),
+            Some("b13409".into())
+        );
+        assert_eq!(parse_release_tag_text(""), None);
+        assert_eq!(parse_release_tag_text("   \n  "), None);
+        assert_eq!(parse_release_tag_text("../evil"), None);
+        assert_eq!(parse_release_tag_text("b13368/extra"), None);
+        assert_eq!(parse_release_tag_text("b13368?foo=1"), None);
+    }
+
+    #[test]
+    fn selects_asset_from_releases_list_skipping_drafts_and_metadata_only_releases() {
+        let releases = vec![
+            serde_json::json!({
+                "tag_name": "b13410",
+                "draft": true,
+                "prerelease": true,
+                "assets": [{
+                    "name": "llama-b13410-bin-ubuntu-vulkan-x64.tar.gz",
+                    "browser_download_url": "https://example.com/draft.tar.gz"
+                }]
+            }),
+            serde_json::json!({
+                "tag_name": "v1.2.0",
+                "draft": false,
+                "prerelease": false,
+                "assets": [{
+                    "name": "nightly-tag.txt",
+                    "browser_download_url": "https://example.com/nightly-tag.txt"
+                }]
+            }),
+            serde_json::json!({
+                "tag_name": "b13409",
+                "draft": false,
+                "prerelease": true,
+                "assets": [{
+                    "name": "llama-b13409-bin-ubuntu-vulkan-x64.tar.gz",
+                    "browser_download_url": "https://example.com/b13409-vulkan.tar.gz"
+                }]
+            }),
+        ];
+
+        let (tag, name, url) =
+            select_llama_asset_from_releases(&releases, "linux", "x86_64", RuntimeBackend::Vulkan)
+                .unwrap();
+        assert_eq!(tag, "b13409");
+        assert_eq!(name, "llama-b13409-bin-ubuntu-vulkan-x64.tar.gz");
+        assert_eq!(url, "https://example.com/b13409-vulkan.tar.gz");
+    }
+
+    #[tokio::test]
+    async fn resolves_asset_via_nightly_tag_indirection() {
+        let (base, handle) = spawn_mock_http_server(|base| {
+            let mut routes = HashMap::new();
+            routes.insert(
+                "/releases/latest".to_string(),
+                (
+                    200,
+                    "application/json".to_string(),
+                    serde_json::json!({
+                        "tag_name": "v1.2.0",
+                        "prerelease": false,
+                        "assets": [{
+                            "name": "nightly-tag.txt",
+                            "browser_download_url": format!("{base}/download/v1.2.0/nightly-tag.txt")
+                        }]
+                    })
+                    .to_string(),
+                ),
+            );
+            routes.insert(
+                "/download/v1.2.0/nightly-tag.txt".to_string(),
+                (200, "text/plain".to_string(), "b13368\n".to_string()),
+            );
+            routes.insert(
+                "/releases/tags/b13368".to_string(),
+                (
+                    200,
+                    "application/json".to_string(),
+                    serde_json::json!({
+                        "tag_name": "b13368",
+                        "prerelease": true,
+                        "assets": [
+                            {
+                                "name": "llama-b13368-bin-ubuntu-x64.tar.gz",
+                                "browser_download_url": "https://example.com/b13368-cpu.tar.gz"
+                            },
+                            {
+                                "name": "llama-b13368-bin-ubuntu-vulkan-x64.tar.gz",
+                                "browser_download_url": "https://example.com/b13368-vulkan.tar.gz"
+                            }
+                        ]
+                    })
+                    .to_string(),
+                ),
+            );
+            routes
+        })
+        .await;
+
+        let installer = ManagedAssetInstaller::new();
+        let (name, url) = installer
+            .resolve_llama_release_asset_with_endpoints(
+                &format!("{base}/releases/latest"),
+                &format!("{base}/releases/tags"),
+                &format!("{base}/releases?per_page=20"),
+                "linux",
+                "x86_64",
+                RuntimeBackend::Vulkan,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(name, "llama-b13368-bin-ubuntu-vulkan-x64.tar.gz");
+        assert_eq!(url, "https://example.com/b13368-vulkan.tar.gz");
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn falls_back_to_releases_list_when_latest_has_no_matching_asset() {
+        let (base, handle) = spawn_mock_http_server(|_| {
+            let mut routes = HashMap::new();
+            routes.insert(
+                "/releases/latest".to_string(),
+                (
+                    200,
+                    "application/json".to_string(),
+                    serde_json::json!({
+                        "tag_name": "v1.2.0",
+                        "prerelease": false,
+                        "assets": []
+                    })
+                    .to_string(),
+                ),
+            );
+            routes.insert(
+                "/releases?per_page=20".to_string(),
+                (
+                    200,
+                    "application/json".to_string(),
+                    serde_json::json!([
+                        {
+                            "tag_name": "v1.2.0",
+                            "draft": false,
+                            "prerelease": false,
+                            "assets": []
+                        },
+                        {
+                            "tag_name": "b13409",
+                            "draft": false,
+                            "prerelease": true,
+                            "assets": [
+                                {
+                                    "name": "llama-b13409-bin-ubuntu-vulkan-x64.tar.gz",
+                                    "browser_download_url": "https://example.com/b13409-vulkan.tar.gz"
+                                }
+                            ]
+                        }
+                    ])
+                    .to_string(),
+                ),
+            );
+            routes
+        })
+        .await;
+
+        let installer = ManagedAssetInstaller::new();
+        let (name, url) = installer
+            .resolve_llama_release_asset_with_endpoints(
+                &format!("{base}/releases/latest"),
+                &format!("{base}/releases/tags"),
+                &format!("{base}/releases?per_page=20"),
+                "linux",
+                "x86_64",
+                RuntimeBackend::Vulkan,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(name, "llama-b13409-bin-ubuntu-vulkan-x64.tar.gz");
+        assert_eq!(url, "https://example.com/b13409-vulkan.tar.gz");
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn uses_direct_latest_asset_when_present() {
+        let (base, handle) = spawn_mock_http_server(|_| {
+            let mut routes = HashMap::new();
+            routes.insert(
+                "/releases/latest".to_string(),
+                (
+                    200,
+                    "application/json".to_string(),
+                    serde_json::json!({
+                        "tag_name": "b5000",
+                        "prerelease": false,
+                        "assets": [
+                            {
+                                "name": "llama-b5000-bin-ubuntu-vulkan-x64.tar.gz",
+                                "browser_download_url": "https://example.com/b5000-vulkan.tar.gz"
+                            }
+                        ]
+                    })
+                    .to_string(),
+                ),
+            );
+            routes
+        })
+        .await;
+
+        let installer = ManagedAssetInstaller::new();
+        let (name, url) = installer
+            .resolve_llama_release_asset_with_endpoints(
+                &format!("{base}/releases/latest"),
+                &format!("{base}/releases/tags"),
+                &format!("{base}/releases?per_page=20"),
+                "linux",
+                "x86_64",
+                RuntimeBackend::Vulkan,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(name, "llama-b5000-bin-ubuntu-vulkan-x64.tar.gz");
+        assert_eq!(url, "https://example.com/b5000-vulkan.tar.gz");
+        handle.abort();
+    }
+
+    #[tokio::test]
+    #[ignore = "hits live GitHub API and downloads prebuilt llama.cpp runtime"]
+    async fn live_installs_llama_cpp_runtime_from_github() {
+        let installer = ManagedAssetInstaller::new();
+        let (asset_name, download_url) = installer
+            .resolve_llama_release_asset(
+                std::env::consts::OS,
+                std::env::consts::ARCH,
+                RuntimeBackend::Vulkan,
+            )
+            .await
+            .expect("should resolve live llama.cpp asset");
+        println!("resolved asset: {asset_name} -> {download_url}");
+
+        let tmp_root =
+            std::env::temp_dir().join(format!("zeta-llama-live-test-{}", std::process::id()));
+        let runtime_dir = tmp_root.join("llama.cpp");
+        let _ = std::fs::remove_dir_all(&tmp_root);
+
+        installer
+            .claim_task(AssetInstallKind::LlamaRuntime, "live test".into())
+            .await
+            .unwrap();
+        installer
+            .run_llama_runtime_install(RuntimeBackend::Vulkan, &runtime_dir)
+            .await
+            .expect("live llama.cpp runtime install should succeed");
+
+        let exe_name = if cfg!(windows) {
+            "llama-server.exe"
+        } else {
+            "llama-server"
+        };
+        let bin = runtime_dir.join(exe_name);
+        assert!(bin.is_file(), "expected {} to exist", bin.display());
+
+        let out = std::process::Command::new(&bin)
+            .arg("--version")
+            .current_dir(&runtime_dir)
+            .env("LD_LIBRARY_PATH", &runtime_dir)
+            .output()
+            .expect("should execute llama-server --version");
+        assert!(
+            out.status.success(),
+            "llama-server --version failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        println!(
+            "llama-server --version:\n{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
     }
 }
