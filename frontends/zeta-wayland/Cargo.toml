@@ -22,3 +22,6 @@ cairo-rs = "0.20"
 pango = "0.20"
 pangocairo = "0.20"
 ksni = { version = "0.3", features = ["blocking"] }
+
+[dev-dependencies]
+tempfile = "3"

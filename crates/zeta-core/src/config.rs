@@ -10,6 +10,7 @@ use crate::types::{KeyEvent, KeyModifiers, keysym};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ZetaConfig {
+    pub voice: crate::voice::VoiceConfig,
     pub general: GeneralConfig,
     pub shortcuts: ShortcutConfig,
     pub context: ContextConfig,
@@ -20,6 +21,7 @@ pub struct ZetaConfig {
 impl Default for ZetaConfig {
     fn default() -> Self {
         Self {
+            voice: Default::default(),
             general: GeneralConfig::default(),
             shortcuts: ShortcutConfig::default(),
             context: ContextConfig::default(),
@@ -493,6 +495,20 @@ impl ZetaConfig {
 
     /// Validates shortcut syntax and profile references before applying or hot-reloading.
     pub fn validate(&self) -> Result<()> {
+        self.voice.validate()?;
+        if self.voice.enabled {
+            for shortcut in [
+                &self.shortcuts.undo_flip,
+                &self.shortcuts.toggle_candidate_lang,
+                &self.shortcuts.commit_raw_english,
+                &self.shortcuts.toggle_ascii_punct,
+                &self.llm.semantic_verifier.accept_shortcut,
+            ] {
+                if self.voice.hotkey.conflicts_with(shortcut) {
+                    anyhow::bail!("录音快捷键与输入法快捷键 {shortcut} 冲突，请换一个按键");
+                }
+            }
+        }
         KeyCombo::parse(&self.shortcuts.undo_flip)
             .with_context(|| format!("invalid shortcuts.undo_flip '{}'", self.shortcuts.undo_flip))?;
         KeyCombo::parse(&self.shortcuts.toggle_candidate_lang).with_context(|| {

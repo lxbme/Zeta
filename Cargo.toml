@@ -5,6 +5,7 @@ members = [
     "crates/zeta-protocol",
     "crates/zeta-rime",
     "crates/zeta-llm",
+    "crates/zeta-asr",
     "crates/zeta-daemon",
     "crates/zeta-cli",
     "frontends/zeta-wayland",

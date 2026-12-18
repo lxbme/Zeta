@@ -114,3 +114,19 @@ model = "qwen/qwen-2.5-7b-instruct"
 api_key_env = "OPENROUTER_API_KEY"
 is_local = false
 timeout_ms = 2500
+
+# Optional Wayland dictation. Requires pw-record on the daemon's PATH.
+# Esc cancels. Alt+Enter retries or confirms insertion after a focus change.
+[voice]
+enabled = false
+# Physical key or chord, e.g. LeftCtrl, RightAlt, F8, Ctrl+Space, Ctrl+Shift+V.
+hotkey = "Ctrl+Alt+Space"
+mode = "hold" # hold | toggle
+active_profile = "openrouter" # openrouter | local (loopback only, no cloud fallback)
+auto_commit = true
+max_duration_secs = 120
+timeout_secs = 60
+openrouter_model = "qwen/qwen-audio-3.1-asr-flash"
+api_key_env = "OPENROUTER_API_KEY" # daemon environment, never put the key here
+local_base_url = "http://127.0.0.1:8000/v1"
+local_model = "Qwen/Qwen3-ASR-1.7B"

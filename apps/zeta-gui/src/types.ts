@@ -200,7 +200,22 @@ export interface MemoryEntryDto {
   updated_at: number;
 }
 
+export interface VoiceConfig {
+  enabled: boolean;
+  hotkey: string;
+  mode: "hold" | "toggle";
+  active_profile: "openrouter" | "local";
+  auto_commit: boolean;
+  max_duration_secs: number;
+  timeout_secs: number;
+  openrouter_model: string;
+  api_key_env: string;
+  local_base_url: string;
+  local_model: string;
+}
+
 export interface ConfigSummary {
+  voice: VoiceConfig;
   config_path?: string;
   input_mode: InputMode;
   rime_schema: string;
@@ -217,6 +232,7 @@ export interface ConfigSummary {
 }
 
 export interface RuntimeConfigPatch {
+  voice?: VoiceConfig;
   input_mode?: InputMode;
   llm_active_profile?: string;
   semantic_enabled?: boolean;

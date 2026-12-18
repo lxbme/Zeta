@@ -17,6 +17,13 @@ import type {
   ThemeConfig,
 } from "./types";
 
+let mockVoice: ConfigSummary["voice"] = {
+  enabled: false, hotkey: "Ctrl+Alt+Space", mode: "hold", active_profile: "openrouter",
+  auto_commit: true, max_duration_secs: 120, timeout_secs: 60,
+  openrouter_model: "qwen/qwen-audio-3.1-asr-flash", api_key_env: "OPENROUTER_API_KEY",
+  local_base_url: "http://127.0.0.1:8000/v1", local_model: "Qwen/Qwen3-ASR-1.7B",
+};
+
 export const THEME_PRESETS: Record<string, ThemeConfig> = {
   "macos-light": {
     preset: "macos-light",
@@ -298,6 +305,7 @@ export const api = {
   async getConfig(): Promise<ConfigSummary> {
     if (isTauriRuntime()) return invoke<ConfigSummary>("get_config");
     return {
+      voice: mockVoice,
       config_path: "~/.config/zeta/config.toml",
       input_mode: mockStatus.input_mode,
       rime_schema: "rime_ice",
@@ -317,6 +325,7 @@ export const api = {
       await invoke("update_runtime_config", { patch, persist });
       return;
     }
+    if (patch.voice) mockVoice = patch.voice;
     if (patch.input_mode) mockStatus = { ...mockStatus, input_mode: patch.input_mode };
     if (patch.semantic_enabled !== undefined) mockStatus = { ...mockStatus, semantic_enabled: patch.semantic_enabled };
     if (patch.semantic_apply_mode) mockStatus = { ...mockStatus, semantic_apply_mode: patch.semantic_apply_mode };

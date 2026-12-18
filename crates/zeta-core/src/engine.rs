@@ -292,6 +292,20 @@ impl ZetaEngine {
         self.last_adapted_punct = None;
     }
 
+    /// Mark an external insertion without feeding the transcript to the pinyin engine.
+    pub fn voice_committed(&mut self) {
+        self.reset();
+        self.needs_stream_rehydrate = false;
+        self.last_commit = None;
+        self.last_commit_was_semantic_fix = false;
+        self.pending_suggestion = None;
+        self.semantic_window.clear();
+        self.recently_deleted = None;
+        self.manual_backspace_count = 0;
+        self.ctx.observe_cursor_jump();
+        self.bump_revision();
+    }
+
     pub fn is_force_ascii_punct(&self) -> bool {
         self.force_ascii_punct
     }
@@ -2690,6 +2704,25 @@ mod tests {
         // Pure English words (`hello`, `world`, `replace`) remain untouched, Chinese + comma becomes `你好，`
         let out = type_str(&mut engine, "hello world, replace nihao,");
         assert_eq!(out, "hello world, replace 你好，");
+    }
+
+    #[test]
+    fn dictation_is_a_boundary_for_pinyin_and_undo() {
+        let mut cfg = ZetaConfig::default();
+        cfg.general.input_mode = InputMode::StreamReplace;
+        let mut engine = ZetaEngine::new(
+            cfg,
+            Arc::new(MockPinyinEngine::default()),
+            Arc::new(MemoryStore::open_in_memory().unwrap()),
+        );
+        type_str(&mut engine, "nihao ");
+        engine.voice_committed();
+        assert!(engine.last_commit.is_none());
+        let action = engine.process_key(
+            &KeyEvent::special(keysym::SPACE, KeyModifiers::none()),
+            Some("语音结果 nihao"),
+        );
+        assert!(matches!(action, EngineAction::PassThrough { .. }));
     }
 
     #[test]

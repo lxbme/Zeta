@@ -23,7 +23,11 @@ zeta-core = { path = "../zeta-core" }
 zeta-protocol = { path = "../zeta-protocol", features = ["tokio-ipc"] }
 zeta-rime = { path = "../zeta-rime", optional = true }
 zeta-llm = { path = "../zeta-llm" }
+zeta-asr = { path = "../zeta-asr" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 wayland-client = "0.31"
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+
+[dev-dependencies]
+tempfile = "3"

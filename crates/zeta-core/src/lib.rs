@@ -1,3 +1,4 @@
+pub mod voice;
 pub mod config;
 pub mod context;
 pub mod engine;

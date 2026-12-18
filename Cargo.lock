@@ -1062,6 +1062,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "mime"
+version = "0.3.18"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d5848f5a9e8117cf94f2f90faac24a87ff81600ff8628c1e3deaab572e76bfa1"
+
+[[package]]
+name = "mime_guess"
+version = "2.0.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f7c44f8e672c00fe5308fa235f821cb4198414e1c77935c1ab6948d3fd78550e"
+dependencies = [
+ "mime",
+ "unicase",
+]
+
+[[package]]
 name = "miniz_oxide"
 version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1412,6 +1428,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "futures-core",
+ "futures-util",
  "http",
  "http-body",
  "http-body-util",
@@ -1420,6 +1437,7 @@ dependencies = [
  "hyper-util",
  "js-sys",
  "log",
+ "mime_guess",
  "percent-encoding",
  "pin-project-lite",
  "quinn",
@@ -2081,6 +2099,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "unicase"
+version = "2.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "357cc3acc6a036009fd6c973ed009037c732d60d0b4f6c673e9041497482a28f"
+
+[[package]]
 name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2639,6 +2663,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "zeta-asr"
+version = "0.1.1"
+dependencies = [
+ "base64 0.22.1",
+ "reqwest",
+ "serde_json",
+ "tokio",
+ "zeta-core",
+]
+
+[[package]]
 name = "zeta-cli"
 version = "0.1.1"
 dependencies = [
@@ -2665,6 +2700,7 @@ dependencies = [
  "serde",
  "serde_json",
  "toml 0.8.23",
+ "url",
 ]
 
 [[package]]
@@ -2678,11 +2714,13 @@ dependencies = [
  "serde",
  "serde_json",
  "tar",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
  "wayland-client",
  "wayland-protocols-wlr",
+ "zeta-asr",
  "zeta-core",
  "zeta-llm",
  "zeta-protocol",
@@ -2740,6 +2778,7 @@ dependencies = [
  "pangocairo",
  "serde",
  "serde_json",
+ "tempfile",
  "tracing",
  "tracing-subscriber",
  "wayland-client",

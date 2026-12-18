@@ -1,3 +1,4 @@
+mod voice;
 use std::collections::HashSet;
 use std::os::unix::io::{AsFd, AsRawFd, OwnedFd};
 use std::path::PathBuf;
@@ -16,7 +17,7 @@ use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_man
 use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::{
     self, WpFractionalScaleV1,
 };
-use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::ContentPurpose;
+use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::{ContentHint, ContentPurpose};
 use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 use wayland_protocols_misc::zwp_input_method_v2::client::zwp_input_method_keyboard_grab_v2::{
@@ -45,6 +46,7 @@ struct PendingImState {
     active: bool,
     surrounding_text: String,
     surrounding_cursor: usize,
+    surrounding_anchor: usize,
     has_surrounding: bool,
     is_password: bool,
 }
@@ -60,6 +62,9 @@ pub struct WaylandImeState {
     pub conn: Connection,
     pub session_id: String,
     pub client: DaemonClient,
+    voice: voice::Voice,
+    voice_socket: PathBuf,
+    voice_keys: HashSet<u32>,
     pub popup: PopupRenderer,
     pub should_exit: bool,
 
@@ -108,6 +113,9 @@ impl WaylandImeState {
         Self {
             conn,
             session_id,
+            voice: voice::Voice::default(),
+            voice_socket: socket_path.clone(),
+            voice_keys: HashSet::new(),
             client: DaemonClient::new(socket_path),
             popup: PopupRenderer::new(theme_path),
             should_exit: false,
@@ -189,9 +197,13 @@ impl WaylandImeState {
     }
 
     pub fn next_timer_deadline(&self) -> Option<Instant> {
-        let mut earliest: Option<Instant> = None;
+        let mut earliest = self.voice.expires.into_iter()
+            .chain(self.voice.start_at)
+            .chain(self.voice.popup_deadline)
+            .chain(self.voice.animation_at)
+            .min();
         if let Some(ref rep) = self.active_repeat {
-            earliest = Some(rep.next_fire);
+            earliest = Some(earliest.map_or(rep.next_fire, |t| t.min(rep.next_fire)));
         }
         if let Some(hide_at) = self.popup.hide_deadline {
             earliest = Some(match earliest {
@@ -204,6 +216,10 @@ impl WaylandImeState {
 
     pub fn handle_timers(&mut self, qh: &QueueHandle<Self>) {
         let now = Instant::now();
+        self.voice_timer(now, qh);
+        if self.voice.expires.is_some_and(|at| now >= at) {
+            self.cancel_voice();
+        }
 
         if let Some(hide_at) = self.popup.hide_deadline {
             if now >= hide_at {
@@ -222,6 +238,13 @@ impl WaylandImeState {
     }
 
     pub fn handle_push_response(&mut self, resp: DaemonResponse, qh: &QueueHandle<Self>) {
+        if let DaemonResponse::VoiceSettings { config } = resp {
+            if self.voice.config != config {
+                self.cancel_voice();
+                self.voice.config = config;
+            }
+            return;
+        }
         if !self.active || self.is_password {
             return;
         }
@@ -237,12 +260,7 @@ impl WaylandImeState {
                     return;
                 }
                 self.last_mode_badge = short_badge(&mode_badge);
-                if let Some(ref im) = self.im {
-                    let len = preedit.len() as i32;
-                    im.set_preedit_string(preedit.clone(), len, len);
-                    im.commit(self.serial);
-                    self.has_active_preedit = !preedit.is_empty();
-                }
+                self.commit_preedit(&preedit, preedit.len());
                 if candidates.is_empty() && preedit.is_empty() {
                     self.hide_popup();
                 } else {
@@ -297,6 +315,15 @@ impl WaylandImeState {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn commit_preedit(&mut self, preedit: &str, cursor: usize) {
+        if let Some(im) = &self.im {
+            let c = cursor.min(preedit.len()) as i32;
+            im.set_preedit_string(preedit.to_owned(), c, c);
+            im.commit(self.serial);
+            self.has_active_preedit = !preedit.is_empty();
         }
     }
 
@@ -583,13 +610,8 @@ impl WaylandImeState {
                 self.last_revision = revision;
                 self.last_mode_badge = short_badge(&mode_badge);
 
-                if let Some(ref im) = self.im {
-                    if !preedit.is_empty() || self.has_active_preedit {
-                        let c = cursor.min(preedit.len()) as i32;
-                        im.set_preedit_string(preedit.clone(), c, c);
-                        im.commit(self.serial);
-                        self.has_active_preedit = !preedit.is_empty();
-                    }
+                if !preedit.is_empty() || self.has_active_preedit {
+                    self.commit_preedit(&preedit, cursor);
                 }
                 if preedit.is_empty() && candidates.is_empty() {
                     self.hide_popup();
@@ -661,7 +683,14 @@ impl WaylandImeState {
     ) {
         match state {
             WEnum::Value(KeyState::Pressed) => {
+                if self.voice_keys.contains(&evdev_key) || self.voice_press(evdev_key, time, qh) {
+                    self.voice_keys.insert(evdev_key);
+                    return;
+                }
                 self.process_key_press(evdev_key, time, false, qh);
+                if !self.popup.is_visible() {
+                    self.show_voice(qh);
+                }
                 if self.repeat_rate > 0 && self.key_repeats(evdev_key) {
                     let delay = Duration::from_millis(self.repeat_delay_ms.max(100) as u64);
                     let interval = Duration::from_millis((1000 / self.repeat_rate.max(1)) as u64);
@@ -673,6 +702,10 @@ impl WaylandImeState {
                 }
             }
             WEnum::Value(KeyState::Released) => {
+                self.voice_release(evdev_key, qh);
+                if self.voice_keys.remove(&evdev_key) {
+                    return;
+                }
                 if self
                     .active_repeat
                     .as_ref()
@@ -817,34 +850,50 @@ impl Dispatch<ZwpInputMethodV2, ()> for WaylandImeState {
         event: zwp_input_method_v2::Event,
         _: &(),
         _: &Connection,
-        _: &QueueHandle<Self>,
+        qh: &QueueHandle<Self>,
     ) {
         match event {
             zwp_input_method_v2::Event::Activate => {
+                state.voice_changed_context(true);
                 state.pending.active = true;
             }
             zwp_input_method_v2::Event::Deactivate => {
+                state.voice_changed_context(true);
+                state.voice_keys.clear();
                 state.pending.active = false;
                 state.pending.has_surrounding = false;
                 state.pending.surrounding_text.clear();
                 state.pending.is_password = false;
             }
-            zwp_input_method_v2::Event::SurroundingText { text, cursor, .. } => {
+            zwp_input_method_v2::Event::SurroundingText { text, cursor, anchor } => {
+                if state.pending.surrounding_text != text
+                    || state.pending.surrounding_cursor != cursor as usize
+                    || state.pending.surrounding_anchor != anchor as usize
+                {
+                    state.voice_changed_context(false);
+                }
                 state.pending.surrounding_text = text;
                 state.pending.surrounding_cursor = cursor as usize;
+                state.pending.surrounding_anchor = anchor as usize;
                 state.pending.has_surrounding = true;
             }
-            zwp_input_method_v2::Event::ContentType { purpose, .. } => {
+            zwp_input_method_v2::Event::ContentType { purpose, hint } => {
                 state.pending.is_password = matches!(
                     purpose,
                     WEnum::Value(ContentPurpose::Password | ContentPurpose::Pin)
-                );
+                ) || u32::from(hint) & (ContentHint::HiddenText | ContentHint::SensitiveData).bits() != 0;
+                if state.pending.is_password {
+                    state.cancel_voice();
+                }
             }
             zwp_input_method_v2::Event::Done => {
                 state.serial = state.serial.wrapping_add(1);
                 let was_active = state.active;
                 state.active = state.pending.active;
                 state.is_password = state.pending.is_password;
+                if state.is_password {
+                    state.cancel_voice();
+                }
                 state.surrounding_before = if state.pending.has_surrounding {
                     Some(extract_utf8_prefix(
                         &state.pending.surrounding_text,
@@ -865,6 +914,7 @@ impl Dispatch<ZwpInputMethodV2, ()> for WaylandImeState {
 
                 if state.active && !was_active {
                     state.has_active_preedit = false;
+                    state.prepare_voice_popup();
                     let _ = state.client.request(&DaemonRequest::FocusIn {
                         session_id: state.session_id.clone(),
                         app_class: String::new(),
@@ -879,6 +929,8 @@ impl Dispatch<ZwpInputMethodV2, ()> for WaylandImeState {
                     let _ = state.client.request(&DaemonRequest::Reset {
                         session_id: state.session_id.clone(),
                     });
+                } else if state.active && state.voice.popup_deadline.take().is_some() {
+                    state.show_voice(qh);
                 }
             }
             zwp_input_method_v2::Event::Unavailable => {
@@ -934,11 +986,13 @@ impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for WaylandImeState {
                 group,
                 ..
             } => {
+                // Keep the actual XKB state for shortcut matching. Only defer
+                // forwarding to the application while a lone modifier is armed.
                 state.vk_mods = (mods_depressed, mods_latched, mods_locked, group);
                 if let Some(ref mut xkb_st) = state.xkb_state {
                     xkb_st.update_mask(mods_depressed, mods_latched, mods_locked, 0, 0, group);
                 }
-                if let Some(ref vk) = state.vk {
+                if state.voice.modifier.is_none() && let Some(ref vk) = state.vk {
                     vk.modifiers(mods_depressed, mods_latched, mods_locked, group);
                 }
             }

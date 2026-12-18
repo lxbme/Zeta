@@ -63,6 +63,7 @@ package_zeta-ime() {
     'gcc-libs'
   )
   optdepends=(
+    'pipewire-audio: pw-record for voice input'
     'zeta-ime-gui: Tauri v2 desktop Control Center and first-run onboarding wizard'
     'librime-octagram: Wanxiang N-gram grammar model support'
     'rime-ice-git: Modern Chinese pinyin dictionary (or pull via zeta-cli init --fetch-dict)'

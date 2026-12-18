@@ -10,3 +10,6 @@
 .env
 *.local.toml
 /data/rime-user/
+
+/docs/voice-input-design.md
+/docs/voice-ui-preview.html

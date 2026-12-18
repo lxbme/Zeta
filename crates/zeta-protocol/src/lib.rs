@@ -1,10 +1,29 @@
 pub mod ipc;
 
 use serde::{Deserialize, Serialize};
+use zeta_core::voice::VoiceConfig;
 use zeta_core::{
     Candidate, CandidateLang, DownloadMirror, EngineAction, InputMode, KeyModifiers,
     LlmProviderKind, ModelCatalogEntry, SemanticApplyMode, StatsSnapshot, ThemeConfig,
 };
+
+/// After VoiceStart this connection carries only voice commands/events. EOF cancels.
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceCommand {
+    Stop,
+    Retry,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum VoiceEvent {
+    Level { millis: u32, level: u8 },
+    Transcribing,
+    Retryable { message: String },
+    Failed { message: String },
+    Text { text: String, same_window: bool },
+}
 
 /// Wire protocol version between `zeta-daemon` and all frontends / CLI / Phase 3 GUI.
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -15,6 +34,8 @@ fn default_memory_limit() -> usize {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RuntimeConfigPatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice: Option<VoiceConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_mode: Option<InputMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -37,6 +58,8 @@ pub struct RuntimeConfigPatch {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConfigSummary {
+    #[serde(default)]
+    pub voice: VoiceConfig,
     pub config_path: Option<String>,
     pub input_mode: InputMode,
     pub rime_schema: String,
@@ -272,6 +295,8 @@ pub struct AssetStatusDto {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum DaemonRequest {
+    VoiceStart { config: VoiceConfig },
+    VoiceCommitted { session_id: String },
     Ping,
     Status,
     FocusIn {
@@ -395,6 +420,7 @@ fn default_true() -> bool {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum DaemonResponse {
+    VoiceSettings { config: VoiceConfig },
     Pong {
         protocol_version: u32,
         version: String,

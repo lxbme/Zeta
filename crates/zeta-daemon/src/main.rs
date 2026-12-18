@@ -1,3 +1,4 @@
+mod voice;
 mod assets;
 #[cfg(unix)]
 mod hyprland;
@@ -129,6 +130,7 @@ impl DaemonState {
     async fn config_summary(&self) -> ConfigSummary {
         let rt = self.runtime.read().await;
         ConfigSummary {
+            voice: rt.config.voice.clone(),
             config_path: self
                 .config_path
                 .as_ref()
@@ -553,6 +555,9 @@ impl DaemonState {
         persist: bool,
     ) -> Result<ConfigSummary> {
         let mut next_cfg = self.runtime.read().await.config.clone();
+        if let Some(voice) = patch.voice {
+            next_cfg.voice = voice;
+        }
         if let Some(mode) = patch.input_mode {
             next_cfg.general.input_mode = mode;
         }
@@ -616,6 +621,9 @@ impl DaemonState {
             }
             entry.async_update = None;
             entry.engine.apply_hot_reload(cfg.clone(), lex.clone());
+            if let Some(tx) = &entry.push_tx {
+                let _ = tx.send(DaemonResponse::VoiceSettings { config: cfg.voice.clone() });
+            }
         }
     }
 
@@ -1093,6 +1101,9 @@ async fn handle_connection(stream: AsyncIpcStream, state: Arc<DaemonState>) -> R
             continue;
         }
         match serde_json::from_str::<DaemonRequest>(&line) {
+            Ok(DaemonRequest::VoiceStart { config }) => {
+                return voice::serve(&state, config, lines, writer).await;
+            }
             Ok(DaemonRequest::Subscribe { session_id }) => {
                 let (tx, mut rx) = mpsc::unbounded_channel();
                 {
@@ -1105,6 +1116,7 @@ async fn handle_connection(stream: AsyncIpcStream, state: Arc<DaemonState>) -> R
                         .entry(session_id.clone())
                         .or_insert_with(|| state.create_session_entry(&cfg, &lex));
                     entry.last_active = Instant::now();
+                    let _ = tx.send(DaemonResponse::VoiceSettings { config: cfg.voice });
                     entry.push_tx = Some(tx);
                 }
                 let mut ok_line = serde_json::to_string(&DaemonResponse::Ok)?;
@@ -1430,9 +1442,9 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
             entry.engine.set_password_field(is_password);
             DaemonResponse::Ok
         }
-        DaemonRequest::Reset { session_id } => {
+        DaemonRequest::Reset { ref session_id } | DaemonRequest::VoiceCommitted { ref session_id } => {
             let mut sessions = state.sessions.lock().await;
-            if let Some(entry) = sessions.get_mut(&session_id) {
+            if let Some(entry) = sessions.get_mut(session_id) {
                 entry.last_active = Instant::now();
                 if let Some(handle) = entry.pending_llm.take() {
                     handle.abort();
@@ -1441,11 +1453,15 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
                     handle.abort();
                 }
                 entry.async_update = None;
-                entry.engine.reset();
+                if matches!(req, DaemonRequest::VoiceCommitted { .. }) {
+                    entry.engine.voice_committed();
+                } else {
+                    entry.engine.reset();
+                }
             }
             DaemonResponse::Ok
         }
-        DaemonRequest::Subscribe { .. } => DaemonResponse::Ok,
+        DaemonRequest::VoiceStart { .. } | DaemonRequest::Subscribe { .. } => DaemonResponse::Ok,
         DaemonRequest::PollAsync {
             session_id,
             revision,

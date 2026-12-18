@@ -162,6 +162,11 @@ fn main() -> Result<()> {
                 revents: 0,
             },
             libc::pollfd {
+                fd: state.voice_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
                 fd: tray_quit_fd.unwrap_or(-1),
                 events: libc::POLLIN,
                 revents: 0,
@@ -192,7 +197,7 @@ fn main() -> Result<()> {
             drop(read_guard);
         }
 
-        if (fds[2].revents & libc::POLLIN) != 0
+        if (fds[3].revents & libc::POLLIN) != 0
             || tray_handle.as_ref().is_some_and(|h| h.quit_requested())
         {
             tracing::info!("shutting down zeta-wayland on user request");
@@ -212,6 +217,9 @@ fn main() -> Result<()> {
             }
         }
 
+        if fds[2].revents != 0 {
+            state.receive_voice(&qh);
+        }
         state.handle_timers(&qh);
 
         if last_theme_check.elapsed() >= Duration::from_secs(2) {

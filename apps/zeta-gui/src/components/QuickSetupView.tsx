@@ -77,8 +77,8 @@ export function QuickSetupView({
       >
         <SettingsGroup>
           <SettingsRow
-            title="使用场景预设"
-            description="初次使用可直接选择一套组合，所有改动即时生效并自动保存"
+            title="键盘输入预设"
+            description="仅调整键盘输入与语境纠错，语音识别服务单独设置"
           >
             <Tabs
               value={activeBundle}

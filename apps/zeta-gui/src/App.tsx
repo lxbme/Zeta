@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   Cpu,
   HeartPulse,
+  Mic,
   Monitor,
   Moon,
   Palette,
@@ -15,6 +16,7 @@ import {
   SlidersHorizontal,
   Sparkles,
   Sun,
+  Undo2,
   X,
 } from "lucide-react";
 import logoUrl from "./assets/logo.png";
@@ -29,6 +31,7 @@ import { MemoryView } from "./components/MemoryView";
 import { ModelsView } from "./components/ModelsView";
 import { OnboardingWizard } from "./components/OnboardingWizard";
 import { PanelThemeView } from "./components/PanelThemeView";
+import { VoiceView } from "./components/VoiceView";
 import { QuickSetupView } from "./components/QuickSetupView";
 import { TelemetryDashboard } from "./components/TelemetryDashboard";
 import { ThemeView } from "./components/ThemeView";
@@ -54,6 +57,7 @@ import type {
 
 type NavKey =
   | "setup"
+  | "voice"
   | "models"
   | "theme"
   | "panel-theme"
@@ -78,6 +82,14 @@ const NAV_ITEMS: NavItem[] = [
     title: "常规与输入",
     subtitle: "输入方式、语境纠错与常用快捷键",
     icon: SlidersHorizontal,
+  },
+  {
+    key: "voice",
+    group: "settings",
+    label: "语音输入",
+    title: "语音输入",
+    subtitle: "设置录音快捷键，选择本机或云端语音识别服务",
+    icon: Mic,
   },
   {
     key: "models",
@@ -752,14 +764,23 @@ export function App() {
           </nav>
 
           <div className="ms-auto flex shrink-0 items-center gap-1">
-            <Button size="xs" variant="ghost" onClick={handleReload}>
-              <RefreshCw className="size-3.5" />
-              热重载配置
-            </Button>
-            <Button size="xs" variant="ghost" onClick={refreshCore} disabled={refreshing}>
-              <RotateCcw className={`size-3.5 ${refreshing ? "animate-spin" : ""}`} />
-              刷新
-            </Button>
+            {nav === "voice" ? (
+              <Button size="xs" variant="ghost" type="reset" form="voice-settings" disabled={!config?.voice}>
+                <Undo2 className="size-3.5" />
+                还原
+              </Button>
+            ) : (
+              <>
+                <Button size="xs" variant="ghost" onClick={handleReload}>
+                  <RefreshCw className="size-3.5" />
+                  热重载配置
+                </Button>
+                <Button size="xs" variant="ghost" onClick={refreshCore} disabled={refreshing}>
+                  <RotateCcw className={`size-3.5 ${refreshing ? "animate-spin" : ""}`} />
+                  刷新
+                </Button>
+              </>
+            )}
             {nav === "telemetry" && (
               <Button size="xs" variant="outline" onClick={handleResetStats}>
                 <RotateCcw className="size-3" />
@@ -794,6 +815,9 @@ export function App() {
               onApplyPresetBundle={handleApplyPresetBundle}
               onNavigate={setNav}
             />
+          )}
+          {nav === "voice" && config?.voice && (
+            <VoiceView key={JSON.stringify(config.voice)} config={config.voice} onSave={handleUpdateRuntime} />
           )}
           {nav === "models" && (
             <ModelsView

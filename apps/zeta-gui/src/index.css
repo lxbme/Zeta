@@ -234,3 +234,32 @@ body {
   background-color: #fef2f2 !important;
   color: #991b1b !important;
 }
+
+/* Keep the voice settings flat while sharing controls and panel theme tokens. */
+#voice-settings h2 {
+  @apply mb-1 text-[15px] font-semibold;
+}
+
+#voice-settings [data-slot="settings-row"] {
+  @apply min-h-13 gap-3 px-0 py-2.5;
+}
+
+#voice-settings [data-slot="settings-row"] + [data-slot="settings-row"] {
+  @apply border-t border-border/70;
+}
+
+#voice-settings input {
+  @apply rounded-md px-1.5 py-1.5 text-right text-[12.5px] text-foreground hover:bg-muted focus:bg-muted focus:outline-2 focus:outline-ring;
+}
+
+#voice-settings [role="tablist"] {
+  @apply h-7.5 rounded-[7px] border-0;
+}
+
+#voice-settings [role="tab"] {
+  @apply h-full rounded-[5px] focus-visible:outline-2 focus-visible:outline-ring;
+}
+
+#voice-settings [role="tab"][data-state="active"] {
+  @apply bg-background shadow-none;
+}

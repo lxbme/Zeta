@@ -1,3 +1,5 @@
+pub mod voice;
+
 use std::f64::consts::PI;
 use std::ffi::CString;
 use std::io::Write;
@@ -84,6 +86,7 @@ pub enum CapsuleSegment {
 #[derive(Debug, Clone)]
 pub enum PopupContent {
     Hidden,
+    Voice(voice::VoiceCapsule),
     Segments {
         icon: Option<BadgeIcon>,
         accent: AccentKind,
@@ -535,7 +538,7 @@ impl PopupRenderer {
                     None
                 };
             }
-            PopupContent::Candidates { .. } => {
+            PopupContent::Candidates { .. } | PopupContent::Voice(_) => {
                 self.hide_deadline = None;
             }
         }
@@ -839,9 +842,14 @@ fn draw_macos_panel(
     pw: f64,
     ph: f64,
     theme: &ThemeConfig,
-    accent: AccentKind,
+    content: &PopupContent,
 ) -> Result<()> {
-    let radius = theme.border_radius.clamp(0.0, 20.0);
+    let accent = match content {
+        PopupContent::Segments { accent, .. } => *accent,
+        _ => AccentKind::Normal,
+    };
+    let voice = matches!(content, PopupContent::Voice(_));
+    let radius = if voice { ph / 2.0 } else { theme.border_radius.clamp(0.0, 20.0) };
     let bg = theme.bg_rgba();
     let light = is_light_bg(bg);
 
@@ -860,7 +868,7 @@ fn draw_macos_panel(
                 ph + spread * 1.4,
                 radius + spread * 0.65,
             );
-            cr.set_source_rgba(0.0, 0.0, 0.0, alpha);
+            cr.set_source_rgba(0.0, 0.0, 0.0, if voice { alpha * 0.5 } else { alpha });
             cr.fill()?;
         }
     }
@@ -946,6 +954,7 @@ pub fn render_capsule_argb(
     let cell_gap = 3.0;
 
     let (panel_w, panel_h) = match content {
+        PopupContent::Voice(voice) => voice.measure(&mcr, theme),
         PopupContent::Hidden => {
             return Ok((1, 1, 1, 1, vec![0; 4]));
         }
@@ -1153,11 +1162,7 @@ pub fn render_capsule_argb(
         let py = pad_top;
         let light = is_light_bg(theme.bg_rgba());
 
-        let panel_accent = match content {
-            PopupContent::Segments { accent, .. } => *accent,
-            _ => AccentKind::Normal,
-        };
-        draw_macos_panel(&cr, px, py, panel_w, panel_h, theme, panel_accent)?;
+        draw_macos_panel(&cr, px, py, panel_w, panel_h, theme, content)?;
 
         let row_cy = py + panel_h / 2.0;
         // Optical CJK + Latin shared baseline centered inside `pill_h`
@@ -1165,6 +1170,7 @@ pub fn render_capsule_argb(
 
         match content {
             PopupContent::Hidden => {}
+            PopupContent::Voice(voice) => voice.draw(&cr, theme, px, panel_w, row_cy)?,
             PopupContent::Segments {
                 icon,
                 accent,
@@ -1905,10 +1911,19 @@ mod tests {
             ),
             PopupContent::from_hint("语义建议: 无赶方案 → 无感方案 (Alt+Return 采纳)", true),
             PopupContent::from_hint("已修正: 无赶方案 → 无感方案 (Alt+BS撤回)", false),
+            PopupContent::Voice(voice::VoiceCapsule::Recording {
+                levels: [0, 1, 2, 4, 1, 3, 5, 7, 4, 2, 1, 2, 6, 3, 5, 7, 4, 1, 3, 2, 0],
+                seconds: 12,
+                remaining: 108,
+                local: false,
+            }),
+            PopupContent::Voice(voice::VoiceCapsule::Waiting { frame: 0, local: true }),
+            PopupContent::Voice(voice::VoiceCapsule::Confirm),
+            PopupContent::Voice(voice::VoiceCapsule::Retry("识别超时".into())),
         ];
 
         let canvas_w = 1220;
-        let canvas_h = 980;
+        let canvas_h = 1930;
         let mut canvas = ImageSurface::create(Format::ARgb32, canvas_w, canvas_h).unwrap();
         {
             let cr = Context::new(&canvas).unwrap();
