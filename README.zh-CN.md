@@ -9,6 +9,7 @@
 面向开发者的 AI 驱动、离线优先中英双语自动切换输入法（Linux Wayland 原生实现）。
 
 <p>
+  <a href="https://zetatype.com/">官网</a> ·
   <a href="README.md">English</a> ·
   <a href="README.zh-CN.md"><strong>简体中文</strong></a>
 </p>

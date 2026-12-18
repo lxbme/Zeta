@@ -9,6 +9,7 @@
 An LLM-powered, offline-first bilingual Chinese/English IME built for developers on Linux Wayland.
 
 <p>
+  <a href="https://zetatype.com/">Website</a> ·
   <a href="README.md"><strong>English</strong></a> ·
   <a href="README.zh-CN.md">简体中文</a>
 </p>
