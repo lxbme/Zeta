@@ -287,7 +287,7 @@ export const api = {
     return {
       ok: true,
       protocol_version: 1,
-      daemon_version: "0.1.1",
+      daemon_version: "0.2.0",
       checks: [
         { id: "config", title: "Configuration & Hot Reload", status: "ok", detail: "Valid (StreamReplace, rime_ice)" },
         { id: "pinyin", title: "Pinyin Engine (librime)", status: "ok", detail: "engine=librime, schema=rime_ice" },
