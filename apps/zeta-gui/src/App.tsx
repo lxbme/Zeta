@@ -359,7 +359,13 @@ export function App() {
     try {
       await api.updateRuntimeConfig({ input_mode: mode }, true);
       await refreshCore();
-      flash(mode === "stream_replace" ? "已切换为流式替换" : "已切换为传统弹窗");
+      flash(
+        mode === "stream_replace"
+          ? "已切换为流式替换"
+          : mode === "stream_badge"
+            ? "已切换为流式浮标（黑白）"
+            : "已切换为传统弹窗",
+      );
     } catch (e) {
       flash(`切换失败: ${String(e)}`, "error");
     }

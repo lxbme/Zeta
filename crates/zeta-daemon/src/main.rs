@@ -1485,6 +1485,7 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
                 if let Some(update) = entry.async_update.take() {
                     let upd_rev = match &update {
                         DaemonResponse::AsyncUpdate { revision, .. }
+                        | DaemonResponse::PinyinBadgeUpdate { revision, .. }
                         | DaemonResponse::SemanticHint { revision, .. }
                         | DaemonResponse::AsyncCommit { revision, .. } => Some(*revision),
                         _ => None,
@@ -1509,6 +1510,7 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
             // async tasks or clear staged semantic suggestions/hints.
             if keysym::is_modifier(keyval) {
                 return DaemonResponse::Action {
+                    pinyin_badge: None,
                     chromium_client: false,
                     action: EngineAction::PassThrough {
                         mode_badge: String::new(),
@@ -1541,7 +1543,7 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
                 (rt.config.clone(), rt.lexicon.clone(), rt.llm.clone())
             };
 
-            let (action, chromium_client) = {
+            let (action, chromium_client, pinyin_badge) = {
                 let mut sessions = state.sessions.lock().await;
                 let entry = sessions
                     .entry(session_id.clone())
@@ -1563,6 +1565,7 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
                     entry.engine.set_password_field(true);
                     state.telemetry.record_password_bypass();
                     return DaemonResponse::Action {
+                        pinyin_badge: None,
                         chromium_client: false,
                         action: EngineAction::PassThrough {
                             mode_badge: "隐私直通".to_string(),
@@ -1692,6 +1695,7 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
                                     let is_rewrite = outcome.strategy == LlmStrategy::Rewrite;
                                     let mut guard = st.sessions.lock().await;
                                     if let Some(sess) = guard.get_mut(&sid) {
+                                        let prev_badge = sess.engine.current_pinyin_badge();
                                         if let Some(EngineAction::UpdatePreedit {
                                             revision,
                                             preedit,
@@ -1711,6 +1715,18 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
                                                 selected_index,
                                                 mode_badge,
                                             });
+                                        } else {
+                                            let next_badge = sess.engine.current_pinyin_badge();
+                                            if next_badge != prev_badge
+                                                && sess.engine.revision() == outcome.revision
+                                            {
+                                                sess.emit_async(
+                                                    DaemonResponse::PinyinBadgeUpdate {
+                                                        revision: outcome.revision,
+                                                        badge: next_badge,
+                                                    },
+                                                );
+                                            }
                                         }
                                     }
                                 }
@@ -1839,10 +1855,22 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
                 }
 
                 let chromium_client = window::is_chromium_client(&entry.engine.ctx.window.app_class);
-                (action, chromium_client)
+                let pinyin_badge = match &action {
+                    EngineAction::PassThrough { .. }
+                    | EngineAction::UpdatePreedit {
+                        composition: Some(_),
+                        ..
+                    } => entry.engine.current_pinyin_badge(),
+                    _ => None,
+                };
+                (action, chromium_client, pinyin_badge)
             };
 
-            DaemonResponse::Action { action, chromium_client }
+            DaemonResponse::Action {
+                action,
+                chromium_client,
+                pinyin_badge,
+            }
         }
     }
 }

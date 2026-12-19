@@ -67,6 +67,8 @@ pub enum InputMode {
     /// English-default continuous typing: ASCII passes through uninterrupted, and Chinese/mixed
     /// words are replaced in-place at Space/punctuation boundaries.
     StreamReplace,
+    /// Stream replacement with an opt-in monochrome preview and Tab picker.
+    StreamBadge,
 }
 
 impl Default for InputMode {
@@ -83,9 +85,9 @@ pub struct GeneralConfig {
     pub rime_schema: String,
     pub rime_shared_data_dir: PathBuf,
     pub rime_user_data_dir: Option<PathBuf>,
-    /// Interaction mode: `"preedit_popup"` or `"stream_replace"`.
+    /// Interaction mode: `"preedit_popup"`, `"stream_replace"`, or `"stream_badge"`.
     pub input_mode: InputMode,
-    /// Apps that should fall back from `stream_replace` to `preedit_popup` if needed.
+    /// Apps that should fall back from either stream mode to `preedit_popup` if needed.
     pub stream_fallback_apps: Vec<String>,
     /// Window (ms) after an in-place stream replacement during which `Tab` cycles homophones.
     pub stream_cycle_window_ms: u64,

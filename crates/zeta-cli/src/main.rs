@@ -98,7 +98,7 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Switch active input mode live (`stream` or `popup`)
+    /// Switch active input mode live (`stream`, `badge`, or `popup`)
     Mode {
         #[arg(value_enum)]
         target: ModeArg,
@@ -220,6 +220,7 @@ enum ThemeCmd {
 #[derive(ValueEnum, Clone, Copy, Debug)]
 enum ModeArg {
     Stream,
+    Badge,
     Popup,
 }
 
@@ -307,6 +308,7 @@ async fn main() -> Result<()> {
         } => {
             let input_mode = match target {
                 ModeArg::Stream => InputMode::StreamReplace,
+                ModeArg::Badge => InputMode::StreamBadge,
                 ModeArg::Popup => InputMode::PreeditPopup,
             };
             cmd_update_runtime(

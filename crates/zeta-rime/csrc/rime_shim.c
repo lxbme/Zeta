@@ -54,6 +54,7 @@ int zeta_rime_init(
 int zeta_rime_query(
     uintptr_t session,
     const char* raw_pinyin,
+    size_t offset,
     int max_results,
     ZetaRimeCandidate* out_buf
 ) {
@@ -84,8 +85,13 @@ int zeta_rime_query(
         RimeCandidateListIterator iter;
         memset(&iter, 0, sizeof(iter));
         if (api->candidate_list_begin((RimeSessionId)session, &iter)) {
+            size_t skipped = 0;
             while (count < max_results && api->candidate_list_next(&iter)) {
                 if (iter.candidate.text && iter.candidate.text[0] != '\0') {
+                    if (skipped < offset) {
+                        skipped++;
+                        continue;
+                    }
                     out_buf[count].text = dup_cstr(iter.candidate.text);
                     out_buf[count].comment = dup_cstr(iter.candidate.comment);
                     out_buf[count].remaining = NULL;
@@ -98,8 +104,8 @@ int zeta_rime_query(
         RIME_STRUCT(RimeContext, ctx);
         if (api->get_context((RimeSessionId)session, &ctx)) {
             int n = ctx.menu.num_candidates;
-            if (n > max_results) n = max_results;
-            for (int i = 0; i < n; i++) {
+            for (int i = 0; i < n && count < max_results; i++) {
+                if ((size_t)i < offset) continue;
                 if (ctx.menu.candidates[i].text) {
                     out_buf[count].text = dup_cstr(ctx.menu.candidates[i].text);
                     out_buf[count].comment = dup_cstr(ctx.menu.candidates[i].comment);
@@ -122,7 +128,7 @@ int zeta_rime_query(
             RIME_API_AVAILABLE(api, free_candidate_preview);
 #endif
         for (int i = 0; i < count; i++) {
-            if (i > 0 && !api->highlight_candidate((RimeSessionId)session, (size_t)i)) {
+            if ((offset || i) && !api->highlight_candidate((RimeSessionId)session, offset + (size_t)i)) {
                 break;
             }
 #if defined(ZETA_HAVE_RIME_CANDIDATE_PREVIEW)

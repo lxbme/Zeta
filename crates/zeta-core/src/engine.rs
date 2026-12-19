@@ -2,6 +2,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod badge;
 mod syllable_picker;
 use syllable_picker::SyllablePicker;
 
@@ -13,7 +14,8 @@ use crate::memory::MemoryStore;
 use crate::pinyin::PinyinEngine;
 use crate::types::{
     AppCategory, Candidate, CandidateLang, CandidateSource, EngineAction, KeyEvent, LlmTrigger,
-    SemanticSuggestion, SemanticTokenRecord, SemanticVerifyTrigger, SubMode, WindowInfo, keysym,
+    PinyinBadge, SemanticSuggestion, SemanticTokenRecord, SemanticVerifyTrigger, SubMode,
+    WindowInfo, keysym,
 };
 
 const CANDIDATE_PAGE_SIZE: usize = 9;
@@ -66,11 +68,12 @@ struct AdaptedPunctState {
     deleted_at: Option<Instant>,
 }
 
-/// Stateful per-session IME engine supporting both:
+/// Stateful per-session IME engine.
 /// - `InputMode::PreeditPopup`: traditional candidate popup with inline code-expression protection
 /// - `InputMode::StreamReplace`: English-default continuous typing with silent L1+L2 tracking,
 ///   in-place boundary replacement (`Space`/punctuation), visible `Tab` candidate picker,
 ///   `Alt+Backspace` undo, 30-min session correction memory, and async semantic verification.
+/// - `InputMode::StreamBadge`: stream replacement with a preview and pre-commit picker.
 pub struct ZetaEngine {
     pub config: ZetaConfig,
     pub ctx: ContextTracker,
@@ -91,7 +94,7 @@ pub struct ZetaEngine {
 
     /// Preedit text (used in `PreeditPopup` mode).
     preedit: String,
-    /// Active on-screen ASCII word being silently tracked (used in `StreamReplace` mode).
+    /// Active on-screen ASCII word being silently tracked (used in `StreamReplace` / `StreamBadge`).
     stream_word: String,
     spelling: crate::spelling::SpellingSearch,
     /// Only true immediately after a client `reset()` so we rehydrate mid-word resets
@@ -213,9 +216,14 @@ impl ZetaEngine {
         if let Ok(c) = KeyCombo::parse(&config.llm.semantic_verifier.accept_shortcut) {
             self.accept_semantic_combo = c;
         }
+        let was_badge = self.effective_input_mode() == InputMode::StreamBadge;
         let win = self.ctx.window.clone();
         self.ctx.set_window(win, &config.context);
         self.config = config;
+        if was_badge != (self.effective_input_mode() == InputMode::StreamBadge) {
+            self.clear_active_composition();
+            self.bump_revision();
+        }
         self.lexicon = lexicon;
         if !self.config.llm.semantic_verifier.enabled {
             self.pending_suggestion = None;
@@ -264,7 +272,7 @@ impl ZetaEngine {
         {
             InputMode::PreeditPopup
         } else {
-            InputMode::StreamReplace
+            self.config.general.input_mode
         }
     }
 
@@ -500,7 +508,9 @@ impl ZetaEngine {
             self.dotted_prefix = None;
         }
         let action = match self.effective_input_mode() {
-            InputMode::StreamReplace => self.process_key_stream_replace(event, surrounding_before),
+            InputMode::StreamReplace | InputMode::StreamBadge => {
+                self.process_key_stream_replace(event, surrounding_before)
+            }
             InputMode::PreeditPopup => self.process_key_preedit_popup(event),
         };
         if let (Some(label), EngineAction::Commit { text, .. }) = (dotted_label, &action)
@@ -656,6 +666,7 @@ impl ZetaEngine {
                 }
             }
         }
+        let is_badge_mode = self.config.general.input_mode == InputMode::StreamBadge;
         // Ignore Ctrl/Alt/Super chords (clear stream word & stale line/language context for editing shortcuts)
         if event.modifiers.has_non_shift() {
             self.clear_active_composition();
@@ -720,13 +731,19 @@ impl ZetaEngine {
             }
             keysym::BACKSPACE => {
                 self.ctx.observe_backspace(1);
+                let mut llm_trigger = None;
                 if !self.stream_word.is_empty() {
                     self.last_adapted_punct = None;
                     self.stream_word.pop();
-                    if self.stream_word.is_empty() || self.config.llm.active_profile == "disabled" {
+                    if self.stream_word.is_empty()
+                        || (!is_badge_mode && self.config.llm.active_profile == "disabled")
+                    {
                         self.candidates.clear();
                     } else {
-                        let _ = self.recompute_stream_word();
+                        let trigger = self.recompute_stream_word();
+                        if is_badge_mode {
+                            llm_trigger = trigger;
+                        }
                     }
                 } else {
                     self.note_backspace_on_adapted_punct();
@@ -735,7 +752,7 @@ impl ZetaEngine {
                 }
                 return EngineAction::PassThrough {
                     mode_badge: self.mode_badge(),
-                    llm_trigger: None,
+                    llm_trigger,
                     semantic_trigger: None,
                 };
             }
@@ -820,9 +837,9 @@ impl ZetaEngine {
             self.last_adapted_punct = None;
             self.stream_word.push(ch);
             self.ctx.observe_passthrough_char(ch);
-            // Offline streaming shows the ASCII keys directly. Decode once at the
-            // boundary instead of running Rime and the mixed DP on every prefix.
-            let llm_trigger = if self.config.llm.active_profile == "disabled" {
+            // Offline stream replacement decodes only at boundaries. The
+            // opt-in badge needs local candidates while typing, even offline.
+            let llm_trigger = if !is_badge_mode && self.config.llm.active_profile == "disabled" {
                 self.candidates.clear();
                 self.bump_revision();
                 None
@@ -1051,7 +1068,11 @@ impl ZetaEngine {
             None
         };
 
-        let hint = build_stream_hint(&top.text, &alts);
+        let hint = if self.config.general.input_mode == InputMode::StreamBadge {
+            None
+        } else {
+            build_stream_hint(&top.text, &alts)
+        };
         self.record_semantic_token(&raw, &top.text, trailing, &alts, top.lang);
 
         self.manual_backspace_count = 0;
@@ -2603,6 +2624,7 @@ impl ZetaEngine {
         let punct_suffix = if self.force_ascii_punct { "·半" } else { "" };
         match self.effective_input_mode() {
             InputMode::StreamReplace => format!("流·{}{punct_suffix}", self.ctx.sub_mode.badge()),
+            InputMode::StreamBadge => format!("标·{}{punct_suffix}", self.ctx.sub_mode.badge()),
             InputMode::PreeditPopup => format!("{}{punct_suffix}", self.ctx.sub_mode.badge()),
         }
     }
@@ -2911,7 +2933,11 @@ mod tests {
 
     #[test]
     fn literal_addresses_and_paths_end_at_whitespace() {
-        for mode in [InputMode::StreamReplace, InputMode::PreeditPopup] {
+        for mode in [
+            InputMode::StreamReplace,
+            InputMode::PreeditPopup,
+            InputMode::StreamBadge,
+        ] {
             for address in [
                 "nihao@gmail.com",
                 "wo.nihao+dayin@gmail.com",
@@ -2936,7 +2962,11 @@ mod tests {
 
     #[test]
     fn editing_the_local_part_preserves_a_dotted_mailbox() {
-        for mode in [InputMode::StreamReplace, InputMode::PreeditPopup] {
+        for mode in [
+            InputMode::StreamReplace,
+            InputMode::PreeditPopup,
+            InputMode::StreamBadge,
+        ] {
             let mut e = writing_engine(mode);
             let mut out = type_str(&mut e, "wo.xiao.nihaox");
             let action = e.process_key(
@@ -3665,6 +3695,7 @@ mod tests {
                     mode_badge,
                     llm_trigger,
                     semantic_trigger,
+                    ..
                 } => {
                     assert_eq!(mode_badge, "隐私直通");
                     assert!(llm_trigger.is_none());
@@ -3710,7 +3741,11 @@ mod tests {
 
     #[test]
     fn ascii_period_after_pasted_or_existing_english_in_search_bar_never_turns_fullwidth() {
-        for mode in [InputMode::StreamReplace, InputMode::PreeditPopup] {
+        for mode in [
+            InputMode::StreamReplace,
+            InputMode::PreeditPopup,
+            InputMode::StreamBadge,
+        ] {
             let mut cfg = ZetaConfig::default();
             cfg.general.input_mode = mode;
             let mut engine = ZetaEngine::new(
@@ -3805,7 +3840,11 @@ mod tests {
 
     #[test]
     fn backspace_and_retype_period_flips_fullwidth_to_ascii_escape_hatch() {
-        for mode in [InputMode::StreamReplace, InputMode::PreeditPopup] {
+        for mode in [
+            InputMode::StreamReplace,
+            InputMode::PreeditPopup,
+            InputMode::StreamBadge,
+        ] {
             let mut cfg = ZetaConfig::default();
             cfg.general.input_mode = mode;
             let mut engine = ZetaEngine::new(
@@ -3957,7 +3996,11 @@ mod tests {
 
     #[test]
     fn uppercase_prefix_mixed_pinyin_triggers_in_stream_and_preedit_modes() {
-        for mode in [InputMode::StreamReplace, InputMode::PreeditPopup] {
+        for mode in [
+            InputMode::StreamReplace,
+            InputMode::PreeditPopup,
+            InputMode::StreamBadge,
+        ] {
             let mut cfg = ZetaConfig::default();
             cfg.general.input_mode = mode;
             let mut engine = ZetaEngine::new(
@@ -4269,7 +4312,11 @@ mod tests {
 
     #[test]
     fn long_typo_survives_fusion_and_triggers_chinese_reranking() {
-        for mode in [InputMode::PreeditPopup, InputMode::StreamReplace] {
+        for mode in [
+            InputMode::PreeditPopup,
+            InputMode::StreamReplace,
+            InputMode::StreamBadge,
+        ] {
             let mut e = writing_engine(mode);
             e.pinyin = Arc::new(SentencePinyin);
             e.config.llm.active_profile = "local_llamacpp".into();
@@ -4316,5 +4363,182 @@ mod tests {
         assert_eq!(e.selected_index, 1);
         e.apply_llm_result(revision, "我想明天下午去超市".into(), false);
         assert_eq!(e.selected_index, 1);
+    }
+
+    #[test]
+    fn badge_respects_english_tab_privacy_and_per_app_fallback() {
+        let mut e = writing_engine(InputMode::StreamBadge);
+        let tab = KeyEvent::special(keysym::TAB, KeyModifiers::none());
+        type_str(&mut e, "hello");
+        assert!(e.current_pinyin_badge().is_none());
+        assert!(matches!(
+            e.process_key(&tab, None),
+            EngineAction::PassThrough { .. }
+        ));
+        e.set_password_field(true);
+        type_str(&mut e, "nihao");
+        assert!(e.active_raw().is_empty());
+        assert!(e.current_pinyin_badge().is_none());
+        e.set_password_field(false);
+        e.config.general.stream_fallback_apps = vec!["editor".into()];
+        e.set_window(WindowInfo {
+            app_class: "Editor".into(),
+            app_title: String::new(),
+        });
+        type_str(&mut e, "nihao");
+        assert_eq!(e.effective_input_mode(), InputMode::PreeditPopup);
+        assert_eq!(e.preedit(), "nihao");
+        assert!(e.current_pinyin_badge().is_none());
+    }
+
+    #[test]
+    fn offline_badge_preserves_editor_text_during_selection_and_hot_reload() {
+        let mut e = writing_engine(InputMode::StreamBadge);
+        e.config.llm.active_profile = "disabled".into();
+        let key = |k| KeyEvent::special(k, KeyModifiers::none());
+        type_str(&mut e, "nihaox");
+        e.process_key(&key(keysym::BACKSPACE), None);
+        assert_eq!(e.current_pinyin_badge().unwrap().preview, "你好");
+        let page = e.process_key(&key(keysym::TAB), None);
+        assert!(matches!(page, EngineAction::UpdatePreedit {
+            ref candidates, composition: Some(_), ..
+        } if candidates[0].text == "你好"));
+        e.apply_llm_result(e.revision(), "拟好".into(), false);
+        assert_eq!(e.current_pinyin_badge().unwrap().preview, "你好");
+        e.process_key(&key(keysym::ESCAPE), None);
+        assert_eq!(e.ctx.line_buf.current_line(), "nihao");
+        assert!(!e.is_stream_picker_active());
+        e.set_window(WindowInfo {
+            app_class: "chat".into(),
+            app_title: String::new(),
+        });
+        type_str(&mut e, "nihao");
+        e.process_key(&key(keysym::TAB), None);
+        assert!(e.is_stream_picker_active());
+        let mut cfg = e.config.clone();
+        cfg.general.input_mode = InputMode::StreamReplace;
+        e.apply_hot_reload(cfg, e.lexicon.clone());
+        assert!(!e.is_stream_picker_active());
+        assert!(e.active_raw().is_empty());
+        assert_eq!(type_str(&mut e, "nihao "), "你好");
+        assert!(e.current_pinyin_badge().is_none());
+    }
+
+    #[test]
+    fn badge_preserves_mixed_prefix_and_preview_when_expanded() {
+        let mut e = writing_engine(InputMode::StreamBadge);
+        type_str(&mut e, "DNSfuwu");
+        let badge = e.current_pinyin_badge().unwrap();
+        assert_eq!(
+            &badge.raw[badge.highlight_start..badge.highlight_end],
+            "fuwu"
+        );
+        let page = e.process_key(&KeyEvent::special(keysym::TAB, KeyModifiers::none()), None);
+        assert!(matches!(page, EngineAction::UpdatePreedit {
+            candidates, composition: Some(_), ..
+        } if candidates[0].text == badge.preview));
+        let choice = e.process_key(&KeyEvent::from_char('1'), None);
+        assert!(
+            matches!(choice, EngineAction::Commit { text, delete_before_chars: 7, .. } if text == badge.preview)
+        );
+    }
+
+    #[test]
+    fn badge_space_accepts_the_preview_and_tab_selects_an_alternative() {
+        let mut e = writing_engine(InputMode::StreamBadge);
+        type_str(&mut e, "nihao");
+        let preview = e.current_pinyin_badge().unwrap();
+        assert_eq!(preview.raw, "nihao");
+        let space = e.process_key(&KeyEvent::from_char(' '), None);
+        assert!(matches!(space, EngineAction::Commit {
+            text, delete_before_chars: 5, hint: None, ..
+        } if text == preview.preview));
+        type_str(&mut e, "nihao");
+        let page = e.process_key(&KeyEvent::special(keysym::TAB, KeyModifiers::none()), None);
+        let EngineAction::UpdatePreedit {
+            candidates,
+            preedit,
+            ..
+        } = page
+        else {
+            panic!("missing picker");
+        };
+        assert!(preedit.is_empty());
+        let choice = e.process_key(&KeyEvent::from_char('2'), None);
+        assert!(matches!(choice, EngineAction::Commit {
+            text, delete_before_chars: 5, ..
+        } if text == candidates[1].text));
+    }
+
+    #[test]
+    fn badge_keeps_enter_literal_and_space_selects_after_tab() {
+        let mut e = writing_engine(InputMode::StreamBadge);
+        assert_eq!(type_str(&mut e, "nihao\n"), "nihao\n");
+        assert!(e.current_pinyin_badge().is_none());
+        assert_eq!(type_str(&mut e, "hello "), "hello ");
+        type_str(&mut e, "nihao");
+        let key = |k| KeyEvent::special(k, KeyModifiers::none());
+        e.process_key(&key(keysym::TAB), None);
+        assert!(matches!(
+            e.process_key(&key(keysym::SPACE), None),
+            EngineAction::Commit { text, delete_before_chars: 5, .. } if text == "你好"
+        ));
+    }
+
+    #[test]
+    fn badge_pages_until_exhaustion_and_commits_a_deep_choice() {
+        struct Deep;
+        impl PinyinEngine for Deep {
+            fn name(&self) -> &'static str {
+                "deep"
+            }
+            fn query(&self, raw: &str, limit: usize) -> Vec<crate::PinyinCandidate> {
+                if raw != "nihao" && raw != "ni'hao" {
+                    return Vec::new();
+                }
+                (0..550u32)
+                    .take(limit)
+                    .map(|i| crate::PinyinCandidate {
+                        text: format!("你{}", char::from_u32(0x4e00 + i).unwrap()),
+                        score: 0.99,
+                        comment: None,
+                    })
+                    .collect()
+            }
+        }
+        let mut cfg = ZetaConfig::default();
+        cfg.general.input_mode = InputMode::StreamBadge;
+        let mut e = ZetaEngine::new(
+            cfg,
+            Arc::new(Deep),
+            Arc::new(MemoryStore::open_in_memory().unwrap()),
+        );
+        type_str(&mut e, "nihao");
+        let key = |k| KeyEvent::special(k, KeyModifiers::none());
+        let mut result = e.process_key(&key(keysym::TAB), None);
+        let mut seen = std::collections::HashSet::new();
+        let mut previous = String::new();
+        for _ in 0..70 {
+            let EngineAction::UpdatePreedit { candidates, .. } = result else {
+                panic!("expected a candidate page")
+            };
+            if candidates[0].text == previous {
+                break;
+            }
+            previous = candidates[0].text.clone();
+            for c in candidates {
+                assert!(
+                    seen.insert(c.text.clone()),
+                    "duplicate candidate {}",
+                    c.text
+                );
+            }
+            result = e.process_key(&key(keysym::PAGE_DOWN), None);
+        }
+        assert!(seen.len() >= 550, "only {} candidates", seen.len());
+        let choice = e.process_key(&key(keysym::SPACE), None);
+        assert!(
+            matches!(choice, EngineAction::Commit { text, delete_before_chars: 5, .. } if text == previous)
+        );
     }
 }

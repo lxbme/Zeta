@@ -33,6 +33,7 @@ impl PinyinEngine for Dictionary {
             "xi" => vec!["希".into()],
             "an" => vec!["安".into()],
             "he" => vec!["贺".into()],
+            "e" => vec!["饿".into()],
             "yi" => vec!["！".into(), "𠮷".into(), "祎".into()],
             _ => vec![],
         };
@@ -341,4 +342,37 @@ fn undoing_a_deep_selection_restores_the_exact_page_and_highlight() {
     page(press(&mut e, keysym::SPACE), "");
     assert!(matches!(press(&mut e, '2' as u32), EngineAction::Commit {
         text, delete_before_chars: 3, ..} if text == "林钰墨"));
+}
+
+#[test]
+fn badge_expands_into_the_syllable_picker_and_commits_a_custom_name() {
+    let (mut e, _) = engine(InputMode::StreamBadge);
+    type_raw(&mut e, "linyumo");
+    let preview = e.current_pinyin_badge().unwrap().preview;
+    let first = page(press(&mut e, keysym::TAB), "");
+    assert_eq!(first[0].text, preview);
+    let second = pick(&mut e, &first, "林");
+    assert!(
+        matches!(&second, EngineAction::UpdatePreedit { composition: Some(line), .. } if line == "林  yu mo")
+    );
+    let next = page(second, "");
+    assert!(
+        matches!(pick(&mut e, &next, "雨墨"), EngineAction::Commit { text, delete_before_chars: 7, .. } if text == "林雨墨")
+    );
+    assert!(e.current_pinyin_badge().is_none());
+}
+
+#[test]
+fn hidden_badge_leaves_tab_to_the_app_but_allows_shift_tab() {
+    let (mut e, _) = engine(InputMode::StreamBadge);
+    type_raw(&mut e, "e");
+    assert!(e.current_pinyin_badge().is_none());
+    assert!(matches!(
+        press(&mut e, keysym::TAB),
+        EngineAction::PassThrough { .. }
+    ));
+    let (mut e, _) = engine(InputMode::StreamBadge);
+    type_raw(&mut e, "e");
+    let choices = page(press(&mut e, keysym::ISO_LEFT_TAB), "");
+    assert_eq!(choices[0].text, "饿");
 }

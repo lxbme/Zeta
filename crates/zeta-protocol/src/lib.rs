@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use zeta_core::voice::VoiceConfig;
 use zeta_core::{
     Candidate, CandidateLang, DownloadMirror, EngineAction, InputMode, KeyModifiers,
-    LlmProviderKind, ModelCatalogEntry, SemanticApplyMode, StatsSnapshot, ThemeConfig,
+    LlmProviderKind, ModelCatalogEntry, PinyinBadge, SemanticApplyMode, StatsSnapshot, ThemeConfig,
 };
 
 /// After VoiceStart this connection carries only voice commands/events. EOF cancels.
@@ -444,6 +444,8 @@ pub enum DaemonResponse {
     },
     Action {
         action: EngineAction,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pinyin_badge: Option<PinyinBadge>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         chromium_client: bool,
     },
@@ -453,6 +455,11 @@ pub enum DaemonResponse {
         candidates: Vec<Candidate>,
         selected_index: usize,
         mode_badge: String,
+    },
+    PinyinBadgeUpdate {
+        revision: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        badge: Option<PinyinBadge>,
     },
     SemanticHint {
         revision: u64,
@@ -569,6 +576,41 @@ mod tests {
             }
             other => panic!("unexpected: {other:?}"),
         }
+    }
+
+    #[test]
+    fn legacy_actions_roundtrip_without_badge_fields() {
+        for json in [
+            r#"{"type":"pass_through","mode_badge":"stream"}"#,
+            r#"{"type":"update_preedit","revision":3,"preedit":"ni","cursor":2,"candidates":[],"selected_index":0,"mode_badge":"popup"}"#,
+        ] {
+            let action: serde_json::Value = serde_json::from_str(json).unwrap();
+            let legacy = serde_json::json!({"op": "action", "action": action});
+            let decoded: DaemonResponse = serde_json::from_value(legacy.clone()).unwrap();
+            assert_eq!(serde_json::to_value(decoded).unwrap(), legacy);
+        }
+    }
+
+    #[test]
+    fn badge_updates_roundtrip_with_revision() {
+        let update = DaemonResponse::PinyinBadgeUpdate {
+            revision: 42,
+            badge: Some(PinyinBadge {
+                raw: "nihao".into(),
+                highlight_start: 0,
+                highlight_end: 5,
+                preview: "你好".into(),
+            }),
+        };
+        let wire = serde_json::to_string(&update).unwrap();
+        let decoded: DaemonResponse = serde_json::from_str(&wire).unwrap();
+        assert!(matches!(decoded, DaemonResponse::PinyinBadgeUpdate {
+            revision: 42, badge: Some(b)
+        } if b.preview == "你好"));
+        assert_eq!(
+            serde_json::to_string(&InputMode::StreamBadge).unwrap(),
+            r#""stream_badge""#
+        );
     }
 
     #[test]

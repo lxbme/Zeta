@@ -118,6 +118,7 @@ pub struct WaylandImeState {
     is_address: bool,
     last_mode_badge: String,
     last_revision: u64,
+    pending_badge_revision: Option<u64>,
 
     // XKB & key forwarding state
     xkb_ctx: xkb::Context,
@@ -174,6 +175,7 @@ impl WaylandImeState {
             is_address: false,
             last_mode_badge: "流".to_string(),
             last_revision: 0,
+            pending_badge_revision: None,
             xkb_ctx: xkb::Context::new(xkb::CONTEXT_NO_FLAGS),
             xkb_state: None,
             vk_mods: (0, 0, 0, 0),
@@ -317,6 +319,17 @@ impl WaylandImeState {
                         },
                         qh,
                     );
+                }
+            }
+            DaemonResponse::PinyinBadgeUpdate { revision, badge } => {
+                if self.pending_badge_revision != Some(revision) {
+                    return;
+                }
+                self.pending_badge_revision = None;
+                if let Some(b) = badge {
+                    self.show_popup(&PopupContent::badge(b), qh);
+                } else if self.popup.is_pinyin_badge() {
+                    self.hide_popup();
                 }
             }
             DaemonResponse::SemanticHint {
@@ -704,8 +717,10 @@ impl WaylandImeState {
             is_password: self.is_password,
         };
 
+        self.pending_badge_revision = None;
         let Some(DaemonResponse::Action {
             action,
+            pinyin_badge,
             chromium_client,
         }) = self.client.request(&req)
         else {
@@ -727,12 +742,10 @@ impl WaylandImeState {
                 }
                 if let Some(ref t) = llm_trigger {
                     self.last_revision = t.revision;
+                    self.pending_badge_revision = Some(t.revision);
                 }
                 if let Some(ref st) = semantic_trigger {
                     self.last_revision = st.revision;
-                }
-                if self.popup.is_visible() {
-                    self.hide_popup();
                 }
                 // Update local surrounding cache for passed-through ASCII/Backspace/Return so rapid
                 // StreamReplace commits & rehydration stay exact even before client echoes `surrounding_text`.
@@ -775,6 +788,11 @@ impl WaylandImeState {
                     }
                 }
                 self.forward_app_press(time, evdev_key);
+                if let Some(badge) = pinyin_badge {
+                    self.show_popup(&PopupContent::badge(badge), qh);
+                } else if self.popup.is_visible() {
+                    self.hide_popup();
+                }
             }
             EngineAction::UpdatePreedit {
                 revision,
@@ -796,7 +814,22 @@ impl WaylandImeState {
                 if !preedit.is_empty() || self.has_active_preedit {
                     self.commit_preedit(&preedit, cursor);
                 }
-                if preedit.is_empty() && candidates.is_empty() {
+                if let Some(mut badge) = pinyin_badge {
+                    // Show the chosen Han prefix alongside the remaining syllables.
+                    if let Some(line) = composition.filter(|line| !line.is_ascii()) {
+                        badge.raw = line;
+                        badge.highlight_start = 0;
+                        badge.highlight_end = badge.raw.len();
+                    }
+                    self.show_popup(
+                        &PopupContent::PinyinBadge {
+                            badge,
+                            candidates,
+                            selected_index,
+                        },
+                        qh,
+                    );
+                } else if preedit.is_empty() && candidates.is_empty() {
                     self.hide_popup();
                 } else {
                     let (page_label, show_page_keys) = extract_page_info(hint.as_deref());
@@ -948,6 +981,8 @@ fn short_badge(badge: &str) -> String {
         "半".to_string()
     } else if badge.starts_with("流") {
         "流".to_string()
+    } else if badge.starts_with("标") {
+        "标".to_string()
     } else if badge.is_empty() {
         "Zeta".to_string()
     } else {
@@ -1136,6 +1171,12 @@ impl Dispatch<ZwpInputMethodV2, ()> for WaylandImeState {
                 state.serial = state.serial.wrapping_add(1);
                 let was_active = state.active;
                 state.active = state.pending.active;
+                if !state.active || state.pending.is_password || state.pending.is_address {
+                    state.pending_badge_revision = None;
+                    if state.popup.is_pinyin_badge() {
+                        state.hide_popup();
+                    }
+                }
                 if state.is_address != state.pending.is_address && was_active {
                     state.hide_popup();
                     state.has_active_preedit = false;

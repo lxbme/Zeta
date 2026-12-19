@@ -243,6 +243,7 @@ impl Tray for ZetaTray {
     fn tool_tip(&self) -> ToolTip {
         let mode_str = match self.input_mode {
             InputMode::StreamReplace => "流式原地替换",
+            InputMode::StreamBadge => "流式浮标",
             InputMode::PreeditPopup => "传统候选弹窗",
         };
         let sem_str = if !self.semantic_enabled {
@@ -271,7 +272,8 @@ impl Tray for ZetaTray {
     fn menu(&self) -> Vec<MenuItem<Self>> {
         let mode_idx = match self.input_mode {
             InputMode::StreamReplace => 0,
-            InputMode::PreeditPopup => 1,
+            InputMode::StreamBadge => 1,
+            InputMode::PreeditPopup => 2,
         };
         let sem_idx = if !self.semantic_enabled {
             2
@@ -294,10 +296,10 @@ impl Tray for ZetaTray {
             MenuItem::RadioGroup(RadioGroup {
                 selected: mode_idx,
                 select: Box::new(|this: &mut Self, idx| {
-                    let mode = if idx == 0 {
-                        InputMode::StreamReplace
-                    } else {
-                        InputMode::PreeditPopup
+                    let mode = match idx {
+                        0 => InputMode::StreamReplace,
+                        1 => InputMode::StreamBadge,
+                        _ => InputMode::PreeditPopup,
                     };
                     let _ = this.client.request(&DaemonRequest::UpdateRuntimeConfig {
                         patch: RuntimeConfigPatch {
@@ -311,6 +313,10 @@ impl Tray for ZetaTray {
                 options: vec![
                     RadioItem {
                         label: "流式原地替换模式".to_string(),
+                        ..Default::default()
+                    },
+                    RadioItem {
+                        label: "流式浮标模式（黑白）".to_string(),
                         ..Default::default()
                     },
                     RadioItem {

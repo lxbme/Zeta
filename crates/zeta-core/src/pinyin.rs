@@ -14,6 +14,22 @@ pub struct PinyinCandidate {
 /// Platform-agnostic pinyin decoding backend (implemented by `zeta-rime` via `librime`).
 pub trait PinyinEngine: Send + Sync {
     fn query(&self, raw_pinyin: &str, limit: usize) -> Vec<PinyinCandidate>;
+    /// Additional raw candidates and their unconsumed suffixes for the expanded badge.
+    /// Offset counts backend entries before deduplication. A short batch ends the list.
+    fn query_badge_page(
+        &self,
+        raw: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Vec<(String, Option<String>)> {
+        self.query(raw, offset.saturating_add(limit))
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .map(|c| (c.text, None))
+            .collect()
+    }
+
     /// Full phrases and leading words for manual composition. Each Han character
     /// consumes one syllable. Decoders with native prefix results can use one lookup.
     fn query_words(&self, syllables: &[&str]) -> Vec<String> {
@@ -45,6 +61,11 @@ pub trait PinyinEngine: Send + Sync {
                 .map(|c| c.text),
         )
     }
+    /// Optional extra readings for explicit browsing only, after ranked results.
+    fn extra_badge_characters(&self, _syllable: &str) -> &[char] {
+        &[]
+    }
+
     fn name(&self) -> &'static str;
     fn bigrams(&self) -> Option<&PinyinBigrams> {
         None

@@ -251,6 +251,13 @@ fn main() {
                     MenuItem::with_id(app, "show", "打开 Zeta 控制中心", true, None::<&str>)?;
                 let stream_i =
                     MenuItem::with_id(app, "mode_stream", "切换为流式替换模式", true, None::<&str>)?;
+                let badge_i = MenuItem::with_id(
+                    app,
+                    "mode_badge",
+                    "切换为流式浮标模式（黑白）",
+                    true,
+                    None::<&str>,
+                )?;
                 let popup_i =
                     MenuItem::with_id(app, "mode_popup", "切换为传统弹窗模式", true, None::<&str>)?;
                 let sem_i = MenuItem::with_id(
@@ -266,7 +273,9 @@ fn main() {
 
                 let menu = Menu::with_items(
                     app,
-                    &[&show_i, &stream_i, &popup_i, &sem_i, &reload_i, &quit_i],
+                    &[
+                        &show_i, &stream_i, &badge_i, &popup_i, &sem_i, &reload_i, &quit_i,
+                    ],
                 )?;
 
                 let mut tray = TrayIconBuilder::new()
@@ -287,6 +296,15 @@ fn main() {
                             let _ = ipc::call_daemon(&DaemonRequest::UpdateRuntimeConfig {
                                 patch: RuntimeConfigPatch {
                                     input_mode: Some(InputMode::StreamReplace),
+                                    ..Default::default()
+                                },
+                                persist: true,
+                            });
+                        }
+                        "mode_badge" => {
+                            let _ = ipc::call_daemon(&DaemonRequest::UpdateRuntimeConfig {
+                                patch: RuntimeConfigPatch {
+                                    input_mode: Some(InputMode::StreamBadge),
                                     ..Default::default()
                                 },
                                 persist: true,

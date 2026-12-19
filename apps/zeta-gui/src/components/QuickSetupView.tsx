@@ -114,6 +114,8 @@ export function QuickSetupView({
                   </span>
                   ）
                 </>
+              ) : inputMode === "stream_badge" ? (
+                "按空格确认浮标中的汉字。按 Tab 展开候选，用 - 和 = 翻页，Esc 取消。"
               ) : (
                 "边打字边在光标旁显示横排候选条，与系统拼音一致，按数字或空格选词。"
               )
@@ -122,6 +124,7 @@ export function QuickSetupView({
             <Tabs value={inputMode} onValueChange={(v) => onModeChange(v as InputMode)}>
               <TabsList>
                 <TabsTrigger value="stream_replace">流式替换</TabsTrigger>
+                <TabsTrigger value="stream_badge">流式浮标</TabsTrigger>
                 <TabsTrigger value="preedit_popup">传统弹窗</TabsTrigger>
               </TabsList>
             </Tabs>

@@ -258,6 +258,15 @@ pub struct SemanticSuggestion {
     pub hint: String,
 }
 
+/// Caret preview for the current stream token. The highlighted range uses UTF-8 byte offsets.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PinyinBadge {
+    pub raw: String,
+    pub highlight_start: usize,
+    pub highlight_end: usize,
+    pub preview: String,
+}
+
 /// Action returned by `ZetaEngine::process_key`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]

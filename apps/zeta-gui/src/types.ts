@@ -1,4 +1,4 @@
-export type InputMode = "stream_replace" | "preedit_popup";
+export type InputMode = "stream_replace" | "stream_badge" | "preedit_popup";
 export type SemanticApplyMode = "suggest" | "auto_apply";
 export type DownloadMirror = "auto" | "hugging_face" | "hf_mirror";
 export type LocalBackendMode = "managed_local" | "external_ollama" | "disabled";

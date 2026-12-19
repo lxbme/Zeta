@@ -24,6 +24,7 @@ int zeta_rime_init(
 int zeta_rime_query(
     uintptr_t session,
     const char* raw_pinyin,
+    size_t offset,
     int max_results,
     ZetaRimeCandidate* out_buf
 );

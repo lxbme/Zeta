@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
-use std::path::Path;
-use std::sync::Mutex;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use anyhow::{Context, Result, bail};
 use libc::{c_char, c_int};
@@ -36,6 +36,10 @@ fn is_emoji_or_symbol_only(s: &str) -> bool {
 }
 
 fn query_raw(session: usize, raw_pinyin: &str, max: usize) -> Vec<RawRimeItem> {
+    query_raw_page(session, raw_pinyin, 0, max)
+}
+
+fn query_raw_page(session: usize, raw_pinyin: &str, offset: usize, max: usize) -> Vec<RawRimeItem> {
     if session == 0 || raw_pinyin.is_empty() || max == 0 {
         return Vec::new();
     }
@@ -52,7 +56,13 @@ fn query_raw(session: usize, raw_pinyin: &str, max: usize) -> Vec<RawRimeItem> {
         .collect();
 
     let count = unsafe {
-        zeta_rime_query(session, c_input.as_ptr(), clamped as c_int, buf.as_mut_ptr())
+        zeta_rime_query(
+            session,
+            c_input.as_ptr(),
+            offset,
+            clamped as c_int,
+            buf.as_mut_ptr(),
+        )
     };
     if count <= 0 {
         return Vec::new();
@@ -107,6 +117,7 @@ unsafe extern "C" {
     fn zeta_rime_query(
         session: usize,
         raw_pinyin: *const c_char,
+        offset: usize,
         max_results: c_int,
         out_buf: *mut ZetaRimeCandidate,
     ) -> c_int;
@@ -120,6 +131,8 @@ unsafe extern "C" {
 pub struct RimePinyinEngine {
     session: Mutex<usize>,
     schema: String,
+    extra_table: PathBuf,
+    extra_readings: OnceLock<HashMap<String, Vec<char>>>,
     bigrams: Option<PinyinBigrams>,
     // This session only previews candidates. Cache the static character lists
     // by valid syllable, never a user's composition or selected phrase.
@@ -181,6 +194,8 @@ impl RimePinyinEngine {
         Ok(Self {
             session: Mutex::new(session),
             schema: schema_id.to_string(),
+            extra_table: shared_data_dir.join("cn_dicts/41448.dict.yaml"),
+            extra_readings: OnceLock::new(),
             character_cache: Mutex::default(),
             bigrams: std::fs::read_to_string(shared_data_dir.join("cn_dicts/base.dict.yaml"))
                 .ok()
@@ -205,9 +220,61 @@ impl Drop for RimePinyinEngine {
     }
 }
 
+// Rime Ice ships a larger optional character table alongside the default one.
+// Read it only at the end of an explicit picker, leaving automatic ranking intact.
+fn extra_readings(dict: &str) -> HashMap<String, Vec<char>> {
+    let mut readings = HashMap::<String, Vec<char>>::new();
+    for line in dict.lines() {
+        let mut columns = line.split('\t');
+        let (Some(text), Some(code)) = (columns.next(), columns.next()) else {
+            continue;
+        };
+        let mut chars = text.chars();
+        if let Some(ch) = chars.next()
+            && chars.next().is_none()
+            && is_han(ch)
+            && !code.is_empty()
+            && code.bytes().all(|b| b.is_ascii_lowercase())
+        {
+            readings.entry(code.to_owned()).or_default().push(ch);
+        }
+    }
+    readings
+}
+
 impl PinyinEngine for RimePinyinEngine {
+    fn extra_badge_characters(&self, syllable: &str) -> &[char] {
+        if self.schema != "rime_ice" {
+            return &[];
+        }
+        self.extra_readings
+            .get_or_init(|| {
+                std::fs::read_to_string(&self.extra_table)
+                    .map(|dict| extra_readings(&dict))
+                    .unwrap_or_default()
+            })
+            .get(syllable)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+
     fn bigrams(&self) -> Option<&PinyinBigrams> {
         self.bigrams.as_ref()
+    }
+
+    fn query_badge_page(
+        &self,
+        raw: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Vec<(String, Option<String>)> {
+        let Ok(session) = self.session.lock() else {
+            return Vec::new();
+        };
+        query_raw_page(*session, raw, offset, limit)
+            .into_iter()
+            .map(|item| (item.text, item.remaining))
+            .collect()
     }
 
     fn query_words(&self, syllables: &[&str]) -> Vec<String> {
@@ -448,6 +515,13 @@ impl PinyinEngine for RimePinyinEngine {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn extended_table_reads_only_single_han_characters() {
+        let dict = extra_readings("# 你\tni\n你\tni\t42\n𨺙\tni\n你好\tni hao\nA\tni\n");
+        assert_eq!(dict.len(), 1);
+        assert_eq!(dict["ni"], ['你', '𨺙']);
+    }
 
     #[test]
     fn rime_decodes_real_pinyin() {

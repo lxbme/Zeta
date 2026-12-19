@@ -101,9 +101,23 @@ pub enum PopupContent {
         /// Render as a 3×3 nine-grid (`九宫格`) for the post-replace `Tab` picker.
         grid: bool,
     },
+    /// The same payload drives the compact preview and the expanded picker.
+    PinyinBadge {
+        badge: zeta_core::PinyinBadge,
+        candidates: Vec<Candidate>,
+        selected_index: usize,
+    },
 }
 
 impl PopupContent {
+    pub fn badge(badge: zeta_core::PinyinBadge) -> Self {
+        Self::PinyinBadge {
+            badge,
+            candidates: Vec::new(),
+            selected_index: 0,
+        }
+    }
+
     /// Parses engine/daemon hint strings into structured, label-free visual segments
     /// (SF-style vector icon + crisp vector arrow + uniform keycap chips).
     pub fn from_hint(raw: &str, is_semantic_suggestion: bool) -> Self {
@@ -473,6 +487,10 @@ impl PopupRenderer {
         self.visible
     }
 
+    pub fn is_pinyin_badge(&self) -> bool {
+        self.visible && matches!(self.last_content, Some(PopupContent::PinyinBadge { .. }))
+    }
+
     pub fn hide(&mut self) {
         self.hide_deadline = None;
         self.last_content = None;
@@ -538,7 +556,9 @@ impl PopupRenderer {
                     None
                 };
             }
-            PopupContent::Candidates { .. } | PopupContent::Voice(_) => {
+            PopupContent::Candidates { .. }
+            | PopupContent::PinyinBadge { .. }
+            | PopupContent::Voice(_) => {
                 self.hide_deadline = None;
             }
         }
@@ -556,9 +576,10 @@ impl PopupRenderer {
             return;
         };
 
-        // If the popup shrinks in either dimension, cleanly unmap & recreate the surface so
-        // Hyprland's CInputPopup never leaves stale right/bottom shadow ghost pixels (残影).
+        // Only recreate the surface on shrink when drop shadow is enabled (prevents stale shadow
+        // ghost pixels on Hyprland while avoiding unnecessary Niri surface remaps on flat badges).
         if self.visible
+            && self.theme.shadow
             && (width_logical < self.last_logical_size.0
                 || height_logical < self.last_logical_size.1)
         {
@@ -1141,6 +1162,103 @@ pub fn render_capsule_argb(
                 (pw, ph)
             }
         }
+        PopupContent::PinyinBadge {
+            badge:
+                zeta_core::PinyinBadge {
+                    raw,
+                    highlight_start,
+                    highlight_end,
+                    preview,
+                },
+            candidates,
+            ..
+        } => {
+            let (prefix, pinyin_span, suffix) =
+                split_pinyin_spans(raw, *highlight_start, *highlight_end);
+            let is_mixed = !prefix.is_empty() || !suffix.is_empty();
+            let badge_font_size = (theme.font_size * 0.92).clamp(11.0, 22.0);
+            let badge_num_size = (theme.badge_font_size * 0.92).clamp(9.5, 18.0);
+            let badge_h = (ref_h + 6.0).max(26.0).round();
+            let pad_lr = 10.0;
+            let inner_chip_pad = 6.0;
+            let preview_gap = 8.0;
+
+            let mut w = pad_lr * 2.0;
+            if !prefix.is_empty() {
+                let lay = make_layout(
+                    &mcr,
+                    &theme.font_family,
+                    badge_font_size,
+                    pango::Weight::Normal,
+                    prefix,
+                );
+                w += lay.pixel_size().0 as f64 + 3.0;
+            }
+            if !pinyin_span.is_empty() {
+                let lay = make_layout(
+                    &mcr,
+                    &theme.font_family,
+                    badge_font_size,
+                    pango::Weight::Bold,
+                    pinyin_span,
+                );
+                w += lay.pixel_size().0 as f64;
+                if is_mixed {
+                    w += inner_chip_pad * 2.0;
+                }
+            }
+            if !suffix.is_empty() {
+                let lay = make_layout(
+                    &mcr,
+                    &theme.font_family,
+                    badge_font_size,
+                    pango::Weight::Normal,
+                    suffix,
+                );
+                w += 3.0 + lay.pixel_size().0 as f64;
+            }
+
+            if !candidates.is_empty() {
+                w += preview_gap + 1.0 + preview_gap;
+                let cand_pad_x = 7.0;
+                let cand_num_gap = 3.5;
+                let cand_gap = 3.0;
+                for (idx, c) in candidates.iter().enumerate() {
+                    let num_str = format!("{}", idx + 1);
+                    let num_lay = make_layout(
+                        &mcr,
+                        &theme.font_family,
+                        badge_num_size,
+                        pango::Weight::Normal,
+                        &num_str,
+                    );
+                    let txt_lay = make_layout(
+                        &mcr,
+                        &theme.font_family,
+                        badge_font_size,
+                        pango::Weight::Normal,
+                        &c.text,
+                    );
+                    if idx > 0 {
+                        w += cand_gap;
+                    }
+                    w += cand_pad_x * 2.0
+                        + num_lay.pixel_size().0 as f64
+                        + cand_num_gap
+                        + txt_lay.pixel_size().0 as f64;
+                }
+            } else if !preview.is_empty() && preview != raw {
+                let lay = make_layout(
+                    &mcr,
+                    &theme.font_family,
+                    badge_font_size,
+                    pango::Weight::Normal,
+                    preview,
+                );
+                w += preview_gap + 1.0 + preview_gap + lay.pixel_size().0 as f64;
+            }
+            (w.clamp(36.0, 2400.0).ceil(), badge_h)
+        }
     };
 
     let has_floating_dots = heading_page.is_none()
@@ -1201,7 +1319,9 @@ pub fn render_capsule_argb(
         let py = pad_top;
         let light = is_light_bg(theme.bg_rgba());
 
-        draw_macos_panel(&cr, px, py, panel_w, panel_h + heading_h, theme, content)?;
+        if !matches!(content, PopupContent::PinyinBadge { .. }) {
+            draw_macos_panel(&cr, px, py, panel_w, panel_h + heading_h, theme, content)?;
+        }
         if let Some(lay) = heading {
             let cy = py + heading_h / 2.0;
             set_rgba(&cr, theme.text_rgba());
@@ -1229,6 +1349,205 @@ pub fn render_capsule_argb(
         match content {
             PopupContent::Hidden => {}
             PopupContent::Voice(voice) => voice.draw(&cr, theme, px, panel_w, row_cy)?,
+            PopupContent::PinyinBadge {
+                badge:
+                    zeta_core::PinyinBadge {
+                        raw,
+                        highlight_start,
+                        highlight_end,
+                        preview,
+                    },
+                candidates,
+                selected_index,
+            } => {
+                // Strictly pure black (#000000) and pure white (#ffffff) two-color monochrome box!
+                // Light theme -> pure white box with pure black ink; dark theme -> pure black box with pure white ink.
+                let (bg_c, fg_c) = if light {
+                    ((1.0, 1.0, 1.0), (0.0, 0.0, 0.0))
+                } else {
+                    ((0.0, 0.0, 0.0), (1.0, 1.0, 1.0))
+                };
+                let (prefix, pinyin_span, suffix) =
+                    split_pinyin_spans(raw, *highlight_start, *highlight_end);
+                let is_mixed = !prefix.is_empty() || !suffix.is_empty();
+                let badge_font_size = (theme.font_size * 0.92).clamp(11.0, 22.0);
+                let badge_num_size = (theme.badge_font_size * 0.92).clamp(9.5, 18.0);
+                let badge_ref = make_layout(
+                    &cr,
+                    &theme.font_family,
+                    badge_font_size,
+                    pango::Weight::Normal,
+                    "欢迎Ag",
+                );
+                let badge_ref_h = badge_ref.pixel_size().1 as f64;
+                let badge_ref_base = badge_ref.baseline() as f64 / pango::SCALE as f64;
+                let badge_baseline_y = row_cy - badge_ref_h / 2.0 + badge_ref_base - 0.6;
+                let badge_radius = outer_radius.min(8.0);
+
+                if theme.shadow {
+                    draw_rounded_rect(&cr, px, py + 2.0, panel_w, panel_h, badge_radius);
+                    cr.set_source_rgba(0.0, 0.0, 0.0, 0.16);
+                    cr.fill()?;
+                }
+
+                draw_rounded_rect(&cr, px, py, panel_w, panel_h, badge_radius);
+                cr.set_source_rgba(bg_c.0, bg_c.1, bg_c.2, 1.0);
+                cr.fill_preserve()?;
+                cr.set_source_rgba(fg_c.0, fg_c.1, fg_c.2, 0.25);
+                cr.set_line_width(1.0);
+                cr.stroke()?;
+
+                let mut x = px + 10.0;
+                let inner_chip_pad = 6.0;
+                let preview_gap = 8.0;
+
+                if !prefix.is_empty() {
+                    let lay = make_layout(
+                        &cr,
+                        &theme.font_family,
+                        badge_font_size,
+                        pango::Weight::Normal,
+                        prefix,
+                    );
+                    cr.set_source_rgba(fg_c.0, fg_c.1, fg_c.2, 1.0);
+                    draw_text_on_baseline(&cr, &lay, x, badge_baseline_y);
+                    x += lay.pixel_size().0 as f64 + 3.0;
+                }
+
+                if !pinyin_span.is_empty() {
+                    let lay = make_layout(
+                        &cr,
+                        &theme.font_family,
+                        badge_font_size,
+                        pango::Weight::Bold,
+                        pinyin_span,
+                    );
+                    let tw = lay.pixel_size().0 as f64;
+                    if is_mixed {
+                        let chip_w = tw + inner_chip_pad * 2.0;
+                        let chip_h = (panel_h - 6.0).max(16.0);
+                        let chip_y = py + (panel_h - chip_h) / 2.0;
+                        let chip_r = (badge_radius - 2.0).max(2.0);
+                        draw_rounded_rect(&cr, x, chip_y, chip_w, chip_h, chip_r);
+                        cr.set_source_rgba(fg_c.0, fg_c.1, fg_c.2, 1.0);
+                        cr.fill()?;
+                        cr.set_source_rgba(bg_c.0, bg_c.1, bg_c.2, 1.0);
+                        draw_text_on_baseline(&cr, &lay, x + inner_chip_pad, badge_baseline_y);
+                        x += chip_w;
+                    } else {
+                        cr.set_source_rgba(fg_c.0, fg_c.1, fg_c.2, 1.0);
+                        draw_text_on_baseline(&cr, &lay, x, badge_baseline_y);
+                        x += tw;
+                    }
+                }
+
+                if !suffix.is_empty() {
+                    x += 3.0;
+                    let lay = make_layout(
+                        &cr,
+                        &theme.font_family,
+                        badge_font_size,
+                        pango::Weight::Normal,
+                        suffix,
+                    );
+                    cr.set_source_rgba(fg_c.0, fg_c.1, fg_c.2, 1.0);
+                    draw_text_on_baseline(&cr, &lay, x, badge_baseline_y);
+                    x += lay.pixel_size().0 as f64;
+                }
+
+                if !candidates.is_empty() {
+                    // Elongated traditional IME candidate bar in identical pure B&W style!
+                    x += preview_gap;
+                    cr.set_source_rgba(fg_c.0, fg_c.1, fg_c.2, 0.28);
+                    cr.set_line_width(1.0);
+                    cr.move_to(x + 0.5, py + 6.0);
+                    cr.line_to(x + 0.5, py + panel_h - 6.0);
+                    cr.stroke()?;
+                    x += 1.0 + preview_gap;
+
+                    let cand_pad_x = 7.0;
+                    let cand_num_gap = 3.5;
+                    let cand_gap = 3.0;
+                    let chip_h = (panel_h - 6.0).max(16.0);
+                    let chip_y = py + (panel_h - chip_h) / 2.0;
+                    let chip_r = (badge_radius - 2.0).max(2.0);
+
+                    for (idx, c) in candidates.iter().enumerate() {
+                        let is_sel = idx == *selected_index;
+                        let num_str = format!("{}", idx + 1);
+                        let num_lay = make_layout(
+                            &cr,
+                            &theme.font_family,
+                            badge_num_size,
+                            pango::Weight::Normal,
+                            &num_str,
+                        );
+                        let txt_lay = make_layout(
+                            &cr,
+                            &theme.font_family,
+                            badge_font_size,
+                            if is_sel {
+                                pango::Weight::Medium
+                            } else {
+                                pango::Weight::Normal
+                            },
+                            &c.text,
+                        );
+                        let num_w = num_lay.pixel_size().0 as f64;
+                        let txt_w = txt_lay.pixel_size().0 as f64;
+                        let cell_w = cand_pad_x * 2.0 + num_w + cand_num_gap + txt_w;
+
+                        if is_sel {
+                            draw_rounded_rect(&cr, x, chip_y, cell_w, chip_h, chip_r);
+                            cr.set_source_rgba(fg_c.0, fg_c.1, fg_c.2, 1.0);
+                            cr.fill()?;
+                        }
+
+                        let (num_col, txt_col) = if is_sel {
+                            (
+                                (bg_c.0, bg_c.1, bg_c.2, 0.72),
+                                (bg_c.0, bg_c.1, bg_c.2, 1.0),
+                            )
+                        } else {
+                            (
+                                (fg_c.0, fg_c.1, fg_c.2, 0.48),
+                                (fg_c.0, fg_c.1, fg_c.2, 0.95),
+                            )
+                        };
+
+                        let inner_x = x + cand_pad_x;
+                        cr.set_source_rgba(num_col.0, num_col.1, num_col.2, num_col.3);
+                        draw_text_on_baseline(&cr, &num_lay, inner_x, badge_baseline_y);
+                        cr.set_source_rgba(txt_col.0, txt_col.1, txt_col.2, txt_col.3);
+                        draw_text_on_baseline(
+                            &cr,
+                            &txt_lay,
+                            inner_x + num_w + cand_num_gap,
+                            badge_baseline_y,
+                        );
+
+                        x += cell_w + cand_gap;
+                    }
+                } else if !preview.is_empty() && preview != raw {
+                    x += preview_gap;
+                    cr.set_source_rgba(fg_c.0, fg_c.1, fg_c.2, 0.28);
+                    cr.set_line_width(1.0);
+                    cr.move_to(x + 0.5, py + 6.0);
+                    cr.line_to(x + 0.5, py + panel_h - 6.0);
+                    cr.stroke()?;
+                    x += 1.0 + preview_gap;
+
+                    let lay = make_layout(
+                        &cr,
+                        &theme.font_family,
+                        badge_font_size,
+                        pango::Weight::Normal,
+                        preview,
+                    );
+                    cr.set_source_rgba(fg_c.0, fg_c.1, fg_c.2, 0.85);
+                    draw_text_on_baseline(&cr, &lay, x, badge_baseline_y);
+                }
+            }
             PopupContent::Segments {
                 icon,
                 accent,
@@ -2032,4 +2351,93 @@ mod tests {
         }
         std::fs::write(&out_path, &out).unwrap();
     }
+
+    #[test]
+    fn renders_pure_black_and_white_stream_badge() {
+        let badge = PopupContent::PinyinBadge {
+            badge: zeta_core::PinyinBadge {
+                raw: "nihao".into(),
+                highlight_start: 0,
+                highlight_end: 5,
+                preview: "你好".into(),
+            },
+            candidates: Vec::new(),
+            selected_index: 0,
+        };
+
+        let mut light_theme = ThemeConfig::preset("macos-light");
+        light_theme.shadow = false;
+        let (w_compact, _, pw1, ph1, bytes1) =
+            render_capsule_argb(&light_theme, &badge, 120).unwrap();
+        let px1 = ((ph1 / 2) * pw1 + 4) as usize * 4;
+        assert_eq!(
+            (bytes1[px1], bytes1[px1 + 1], bytes1[px1 + 2]),
+            (255, 255, 255)
+        );
+
+        let mut dark_theme = ThemeConfig::preset("macos-dark");
+        dark_theme.shadow = false;
+        let (_, _, pw2, ph2, bytes2) = render_capsule_argb(&dark_theme, &badge, 120).unwrap();
+        let px2 = ((ph2 / 2) * pw2 + 4) as usize * 4;
+        assert_eq!((bytes2[px2], bytes2[px2 + 1], bytes2[px2 + 2]), (0, 0, 0));
+
+        // Expanded B&W badge elongates horizontally while keeping identical height & monochrome style
+        let expanded = PopupContent::PinyinBadge {
+            badge: zeta_core::PinyinBadge {
+                raw: "nihao".into(),
+                highlight_start: 0,
+                highlight_end: 5,
+                preview: "你好".into(),
+            },
+            candidates: vec![
+                Candidate {
+                    text: "你好".into(),
+                    raw_input: "nihao".into(),
+                    lang: zeta_core::CandidateLang::Chinese,
+                    score: 1.0,
+                    source: zeta_core::CandidateSource::Rime,
+                    comment: None,
+                },
+                Candidate {
+                    text: "拟好".into(),
+                    raw_input: "nihao".into(),
+                    lang: zeta_core::CandidateLang::Chinese,
+                    score: 0.9,
+                    source: zeta_core::CandidateSource::Rime,
+                    comment: None,
+                },
+                Candidate {
+                    text: "你号".into(),
+                    raw_input: "nihao".into(),
+                    lang: zeta_core::CandidateLang::Chinese,
+                    score: 0.8,
+                    source: zeta_core::CandidateSource::Rime,
+                    comment: None,
+                },
+            ],
+            selected_index: 2,
+        };
+        let (w_expanded, h_expanded, width, height, pixels) =
+            render_capsule_argb(&light_theme, &expanded, 120).unwrap();
+        assert!(w_expanded > w_compact + 60);
+        assert_eq!(h_expanded, ph1);
+        // The last selected chip ends at the normal right inset, with no pager gutter.
+        let edge = ((height / 2) * width + width - 14) as usize * 4;
+        assert_eq!(&pixels[edge..edge + 4], &[0, 0, 0, 255]);
+    }
+}
+
+fn split_pinyin_spans(raw: &str, start: usize, end: usize) -> (&str, &str, &str) {
+    let mut s = start.min(raw.len());
+    while s > 0 && !raw.is_char_boundary(s) {
+        s -= 1;
+    }
+    let mut e = end.clamp(s, raw.len());
+    while e < raw.len() && !raw.is_char_boundary(e) {
+        e += 1;
+    }
+    if s == e {
+        return ("", raw, "");
+    }
+    (&raw[..s], &raw[s..e], &raw[e..])
 }
