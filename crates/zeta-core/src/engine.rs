@@ -2,6 +2,9 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod syllable_picker;
+use syllable_picker::SyllablePicker;
+
 use crate::config::{InputMode, KeyCombo, ZetaConfig};
 use crate::context::{ContextTracker, is_cjk};
 use crate::hybrid::{fuse_candidates, fuse_with_search};
@@ -50,6 +53,7 @@ struct DeletedCommit {
 struct SessionCorrection {
     preferred_text: String,
     preferred_lang: CandidateLang,
+    assembled: bool,
     in_chinese_prose: bool,
     timestamp: Instant,
 }
@@ -105,6 +109,8 @@ pub struct ZetaEngine {
     /// Highlighted candidate index inside the open `Tab` picker (browsed without mutating the editor
     /// on every Tab press so cursor/popup never jitter; committed atomically on Space/Return/1-9/next-key).
     stream_picker_cursor: usize,
+    /// Separate from the normal word candidates so Escape can restore them unchanged.
+    syllable_picker: Option<SyllablePicker>,
     /// When true (`TabPickerLayout::Grid`), `Up`/`Down` navigate by 3-column rows inside the Tab picker.
     tab_picker_grid: bool,
     manual_backspace_count: usize,
@@ -176,6 +182,7 @@ impl ZetaEngine {
             dotted_prefix: None,
             stream_picker_active: false,
             stream_picker_cursor: 0,
+            syllable_picker: None,
             tab_picker_grid: false,
             manual_backspace_count: 0,
             recently_deleted: None,
@@ -240,7 +247,7 @@ impl ZetaEngine {
     }
 
     pub fn is_stream_picker_active(&self) -> bool {
-        self.stream_picker_active
+        self.stream_picker_active || (self.syllable_picker.is_some() && !self.stream_word.is_empty())
     }
 
     pub fn effective_input_mode(&self) -> InputMode {
@@ -324,6 +331,7 @@ impl ZetaEngine {
     }
 
     fn clear_active_composition(&mut self) {
+        self.syllable_picker = None;
         self.spelling.reset();
         self.preedit.clear();
         self.stream_word.clear();
@@ -373,6 +381,7 @@ impl ZetaEngine {
                 && !self.stream_word.starts_with(before)
             {
                 self.stream_word = before.to_owned();
+                self.syllable_picker = None;
                 self.candidates.clear();
                 self.dotted_prefix = None;
                 self.last_commit = None;
@@ -395,6 +404,12 @@ impl ZetaEngine {
                 }
                 self.sync_last_commit_lang_from_surrounding(before);
             }
+        }
+
+        if self.syllable_picker.is_some()
+            && let Some(action) = self.handle_syllable_picker_key(event)
+        {
+            return action;
         }
 
         // 0. Accept pending async semantic suggestion (default: Alt+Return)
@@ -550,6 +565,7 @@ impl ZetaEngine {
                 || last.trailing_punct.is_some()
                 || last.chosen_lang != CandidateLang::Chinese
                 || last.alt_cursor != 0
+                || self.is_assembled_word(&last.raw_input, &last.committed_text)
             {
                 return None;
             }
@@ -655,6 +671,12 @@ impl ZetaEngine {
                 llm_trigger: None,
                 semantic_trigger: None,
             };
+        }
+
+        if !self.stream_word.is_empty()
+            && let Some(action) = self.try_open_syllable_picker(event)
+        {
+            return action;
         }
 
         // Post-replace Tab homophone cycling + visible candidate picker (within cycle window)
@@ -882,11 +904,11 @@ impl ZetaEngine {
             &mut self.spelling,
         );
         self.apply_deleted_text_demotion(&raw, &mut fusion.candidates);
-        self.apply_session_correction_boost(&raw, &mut fusion.candidates);
+        let assembled = self.apply_session_correction_boost(&raw, &mut fusion.candidates);
         self.candidates = fusion.candidates;
         self.selected_index = 0;
 
-        if fusion.needs_llm && self.config.llm.active_profile != "disabled" {
+        if !assembled && fusion.needs_llm && self.config.llm.active_profile != "disabled" {
             // Strip `stream_word` from the end of prefix context because it is already on screen
             let full_prefix = self
                 .ctx
@@ -932,7 +954,9 @@ impl ZetaEngine {
         // Keep ordinary ASCII untouched. For a lowercase technical word typed
         // directly after a Chinese conversion, honor the same spacing option
         // as the unspaced mixed decoder. Never rewrite code or address tokens.
-        if raw.len() < 2 || (top.lang == CandidateLang::English && top.text == raw) {
+        if (raw.len() < 2 && !self.is_assembled_word(&raw, &top.text))
+            || (top.lang == CandidateLang::English && top.text == raw)
+        {
             let boundary_ch = punct.unwrap_or(' ');
             let add_space = punct.is_none()
                 && self.config.lexicon.auto_space_cjk_latin
@@ -1289,7 +1313,6 @@ impl ZetaEngine {
         let cur_idx = self.stream_picker_cursor.min(total - 1);
         let committed_idx = last.alt_cursor;
         let cur_page = cur_idx / CANDIDATE_PAGE_SIZE;
-        let total_pages = total.div_ceil(CANDIDATE_PAGE_SIZE);
 
         if self.toggle_lang_combo.matches(event) || event.keyval == keysym::RIGHT {
             return self.try_cycle_stream_alternative(1);
@@ -1305,46 +1328,8 @@ impl ZetaEngine {
                 return self.try_cycle_stream_alternative(-1);
             }
         }
-        // 3×3 grid row navigation for Up/Down when TabPickerLayout::Grid is enabled
-        if event.keyval == keysym::DOWN || event.keyval == keysym::UP {
-            let page_start = cur_page * CANDIDATE_PAGE_SIZE;
-            let page_end = (page_start + CANDIDATE_PAGE_SIZE).min(total);
-            let page_len = page_end - page_start;
-            let cols = page_len.clamp(1, 3);
-            let rel = cur_idx - page_start;
-            let row = rel / cols;
-            let col = rel % cols;
-            let num_rows = page_len.div_ceil(cols);
-
-            let target_idx = if event.keyval == keysym::DOWN {
-                if total_pages == 1 && num_rows == 1 {
-                    (cur_idx + 1) % total
-                } else if row + 1 < num_rows {
-                    (page_start + (row + 1) * cols + col).min(page_end - 1)
-                } else {
-                    let next_page = (cur_page + 1) % total_pages;
-                    let next_start = next_page * CANDIDATE_PAGE_SIZE;
-                    let next_end = (next_start + CANDIDATE_PAGE_SIZE).min(total);
-                    (next_start + col).min(next_end - 1)
-                }
-            } else if total_pages == 1 && num_rows == 1 {
-                (cur_idx + total - 1) % total
-            } else if row > 0 {
-                page_start + (row - 1) * cols + col
-            } else {
-                let prev_page = if cur_page > 0 {
-                    cur_page - 1
-                } else {
-                    total_pages - 1
-                };
-                let prev_start = prev_page * CANDIDATE_PAGE_SIZE;
-                let prev_end = (prev_start + CANDIDATE_PAGE_SIZE).min(total);
-                let prev_len = prev_end - prev_start;
-                let prev_cols = prev_len.clamp(1, 3);
-                let last_row_start = prev_start + ((prev_len - 1) / prev_cols) * prev_cols;
-                (last_row_start + col).min(prev_end - 1)
-            };
-            return self.preview_stream_alternative_index(target_idx);
+        if let Some(target) = page_or_grid_target(event, total, cur_idx, self.tab_picker_grid) {
+            return self.preview_stream_alternative_index(target);
         }
         if matches!(event.keyval, keysym::SPACE | keysym::RETURN | keysym::KP_ENTER) {
             self.stream_picker_active = false;
@@ -1374,20 +1359,6 @@ impl ZetaEngine {
                 llm_trigger: None,
                 hint: None,
             });
-        }
-        if event.keyval == keysym::PAGE_DOWN || event.as_ascii_char() == Some('=') {
-            if cur_page + 1 < total_pages {
-                let target = ((cur_page + 1) * CANDIDATE_PAGE_SIZE).min(total - 1);
-                return self.preview_stream_alternative_index(target);
-            }
-            return self.preview_stream_alternative_index(cur_idx);
-        }
-        if event.keyval == keysym::PAGE_UP || event.as_ascii_char() == Some('-') {
-            if cur_page > 0 {
-                let target = (cur_page - 1) * CANDIDATE_PAGE_SIZE;
-                return self.preview_stream_alternative_index(target);
-            }
-            return self.preview_stream_alternative_index(cur_idx);
         }
         if let Some(ch) = event.as_ascii_char() {
             if ('1'..='9').contains(&ch) {
@@ -1520,6 +1491,10 @@ impl ZetaEngine {
         if self.toggle_lang_combo.matches(event) {
             self.flip_selected_language();
             return self.make_update_action(None);
+        }
+
+        if let Some(action) = self.try_open_syllable_picker(event) {
+            return action;
         }
 
         match event.keyval {
@@ -1702,11 +1677,11 @@ impl ZetaEngine {
             &mut self.spelling,
         );
         self.apply_deleted_text_demotion(&raw, &mut fusion.candidates);
-        self.apply_session_correction_boost(&raw, &mut fusion.candidates);
+        let assembled = self.apply_session_correction_boost(&raw, &mut fusion.candidates);
         self.candidates = fusion.candidates;
         self.selected_index = 0;
 
-        let trigger = if fusion.needs_llm && self.config.llm.active_profile != "disabled" {
+        let trigger = if !assembled && fusion.needs_llm && self.config.llm.active_profile != "disabled" {
             Some(LlmTrigger {
                 revision: rev,
                 prefix_context: self
@@ -1859,6 +1834,16 @@ impl ZetaEngine {
         preferred_text: &str,
         preferred_lang: CandidateLang,
     ) {
+        self.remember_session_choice(raw_input, preferred_text, preferred_lang, false);
+    }
+
+    fn remember_session_choice(
+        &mut self,
+        raw_input: &str,
+        preferred_text: &str,
+        preferred_lang: CandidateLang,
+        assembled: bool,
+    ) {
         if raw_input.is_empty() || preferred_text.is_empty() {
             return;
         }
@@ -1872,6 +1857,7 @@ impl ZetaEngine {
             SessionCorrection {
                 preferred_text: preferred_text.to_string(),
                 preferred_lang,
+                assembled,
                 in_chinese_prose,
                 timestamp: Instant::now(),
             },
@@ -1888,17 +1874,28 @@ impl ZetaEngine {
         }
     }
 
-    fn apply_session_correction_boost(&self, raw: &str, candidates: &mut [Candidate]) {
+    fn is_assembled_word(&self, raw: &str, text: &str) -> bool {
+        self.recent_corrections.get(raw).is_some_and(|sc| {
+            sc.assembled && sc.preferred_text == text
+                && sc.timestamp.elapsed() <= Duration::from_secs(SESSION_CORRECTION_TTL_SECS)
+        })
+    }
+
+    /// Returns true for an exact, explicitly assembled choice that needs no LLM reranking.
+    fn apply_session_correction_boost(&self, raw: &str, candidates: &mut Vec<Candidate>) -> bool {
         let key = raw.to_ascii_lowercase();
         let Some(sc) = self.recent_corrections.get(&key) else {
-            return;
+            return false;
         };
-        if sc.timestamp.elapsed() > Duration::from_secs(SESSION_CORRECTION_TTL_SECS) {
-            return;
+        if sc.timestamp.elapsed() > Duration::from_secs(SESSION_CORRECTION_TTL_SECS)
+            || (sc.assembled && raw != key)
+        {
+            return false;
         }
         // Context-aware isolation for bilingual-ambiguous words (`make`/`马克`, `mini`/`迷你`, `he`/`和`):
         // An English correction learned on an English/blank line must NOT hijack Chinese prose later.
-        let is_bilingual_ambiguous = self.lexicon.is_ambiguous_with_pinyin(&key)
+        let is_bilingual_ambiguous = (self.lexicon.is_ambiguous_with_pinyin(&key)
+            || (sc.assembled && self.lexicon.contains(&key)))
             && crate::lexicon::is_valid_full_pinyin_sequence(&key);
         let ctx_conflict = is_bilingual_ambiguous
             && ((sc.preferred_lang == CandidateLang::English
@@ -1911,9 +1908,14 @@ impl ZetaEngine {
                 c.score += 0.04;
             }
             candidates.sort_by(|a, b| b.score.total_cmp(&a.score));
-            return;
+            return false;
         }
 
+        if sc.assembled {
+            // The assembled word may never appear in Rime's phrase results.
+            Self::prefer_assembled_word(raw, &sc.preferred_text, candidates);
+            return true;
+        }
         let top_score = candidates.first().map(|c| c.score).unwrap_or(0.95);
         if let Some(c) = candidates.iter_mut().find(|c| c.text == sc.preferred_text) {
             c.score = (c.score + 0.16).max(top_score + 0.08).max(1.06);
@@ -1922,6 +1924,7 @@ impl ZetaEngine {
             c.score += 0.10;
         }
         candidates.sort_by(|a, b| b.score.total_cmp(&a.score));
+        false
     }
 
     /// Exports recent session corrections (e.g. `yuyi->语义`) for the semantic verifier glossary.
@@ -2399,6 +2402,7 @@ impl ZetaEngine {
     ) -> Option<EngineAction> {
         let active = self.active_raw().to_string();
         if revision != self.revision
+            || self.syllable_picker.is_some()
             || self.selected_index != 0
             || active.is_empty()
             || chosen_text.trim().is_empty()
@@ -2604,8 +2608,14 @@ impl ZetaEngine {
     }
 
     fn make_update_action(&self, llm_trigger: Option<LlmTrigger>) -> EngineAction {
+        // Stream scores stay hidden when leaving the character picker.
+        let visible: &[Candidate] = if self.preedit.is_empty() {
+            &[]
+        } else {
+            &self.candidates
+        };
         let (page_cands, page_rel_idx, page_num, total_pages) =
-            slice_candidate_page(&self.candidates, self.selected_index);
+            slice_candidate_page(visible, self.selected_index);
         let hint = if total_pages > 1 {
             Some(format!("第{page_num}/{total_pages}页 (-/=翻页)"))
         } else {
@@ -2622,6 +2632,67 @@ impl ZetaEngine {
             hint,
         }
     }
+}
+
+fn page_or_grid_target(event: &KeyEvent, total: usize, cur_idx: usize, grid: bool) -> Option<usize> {
+    let cur_page = cur_idx / CANDIDATE_PAGE_SIZE;
+    let total_pages = total.div_ceil(CANDIDATE_PAGE_SIZE);
+    // 3×3 grid row navigation for Up/Down when TabPickerLayout::Grid is enabled
+    if grid && matches!(event.keyval, keysym::DOWN | keysym::UP) {
+        let page_start = cur_page * CANDIDATE_PAGE_SIZE;
+        let page_end = (page_start + CANDIDATE_PAGE_SIZE).min(total);
+        let page_len = page_end - page_start;
+        let cols = page_len.clamp(1, 3);
+        let rel = cur_idx - page_start;
+        let row = rel / cols;
+        let col = rel % cols;
+        let num_rows = page_len.div_ceil(cols);
+
+        let target_idx = if event.keyval == keysym::DOWN {
+            if total_pages == 1 && num_rows == 1 {
+                (cur_idx + 1) % total
+            } else if row + 1 < num_rows {
+                (page_start + (row + 1) * cols + col).min(page_end - 1)
+            } else {
+                let next_page = (cur_page + 1) % total_pages;
+                let next_start = next_page * CANDIDATE_PAGE_SIZE;
+                let next_end = (next_start + CANDIDATE_PAGE_SIZE).min(total);
+                (next_start + col).min(next_end - 1)
+            }
+        } else if total_pages == 1 && num_rows == 1 {
+            (cur_idx + total - 1) % total
+        } else if row > 0 {
+            page_start + (row - 1) * cols + col
+        } else {
+            let prev_page = if cur_page > 0 {
+                cur_page - 1
+            } else {
+                total_pages - 1
+            };
+            let prev_start = prev_page * CANDIDATE_PAGE_SIZE;
+            let prev_end = (prev_start + CANDIDATE_PAGE_SIZE).min(total);
+            let prev_len = prev_end - prev_start;
+            let prev_cols = prev_len.clamp(1, 3);
+            let last_row_start = prev_start + ((prev_len - 1) / prev_cols) * prev_cols;
+            (last_row_start + col).min(prev_end - 1)
+        };
+        return Some(target_idx);
+    }
+    if event.keyval == keysym::PAGE_DOWN || event.as_ascii_char() == Some('=') {
+        if cur_page + 1 < total_pages {
+            let target = ((cur_page + 1) * CANDIDATE_PAGE_SIZE).min(total - 1);
+            return Some(target);
+        }
+        return Some(cur_idx);
+    }
+    if event.keyval == keysym::PAGE_UP || event.as_ascii_char() == Some('-') {
+        if cur_page > 0 {
+            let target = (cur_page - 1) * CANDIDATE_PAGE_SIZE;
+            return Some(target);
+        }
+        return Some(cur_idx);
+    }
+    None
 }
 
 fn slice_candidate_page(

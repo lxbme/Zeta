@@ -543,8 +543,13 @@ impl ContextTracker {
     }
 }
 
+pub fn is_han(ch: char) -> bool {
+    matches!(ch as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF
+        | 0x20000..=0x2A6DF | 0x2A700..=0x2EE5F | 0x2F800..=0x2FA1F | 0x30000..=0x3347F)
+}
+
 pub fn is_cjk(ch: char) -> bool {
-    matches!(ch as u32, 0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0x3000..=0x303F | 0xFF00..=0xFFEF)
+    is_han(ch) || matches!(ch as u32, 0x3000..=0x303F | 0xFF00..=0xFFEF)
 }
 
 /// Classifies `AppCategory` purely from window class and title (standalone, no editor plugin).

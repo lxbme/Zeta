@@ -1,4 +1,7 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+
+/// The larger scan is reserved for explicit, single-syllable selection.
+pub const CHARACTER_SCAN_LIMIT: usize = 512;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PinyinCandidate {
@@ -11,10 +14,33 @@ pub struct PinyinCandidate {
 /// Platform-agnostic pinyin decoding backend (implemented by `zeta-rime` via `librime`).
 pub trait PinyinEngine: Send + Sync {
     fn query(&self, raw_pinyin: &str, limit: usize) -> Vec<PinyinCandidate>;
+    /// Character menu for one exact syllable. Never used during automatic decoding.
+    fn query_characters(&self, syllable: &str) -> Vec<char> {
+        if !crate::lexicon::is_pinyin_syllable(syllable) {
+            return Vec::new();
+        }
+        unique_characters(
+            self.query(syllable, CHARACTER_SCAN_LIMIT)
+                .into_iter()
+                .map(|c| c.text),
+        )
+    }
     fn name(&self) -> &'static str;
     fn bigrams(&self) -> Option<&PinyinBigrams> {
         None
     }
+}
+
+/// Preserve decoder order while excluding phrases, symbols and duplicate readings.
+pub fn unique_characters(texts: impl Iterator<Item = String>) -> Vec<char> {
+    let mut seen = HashSet::new();
+    texts
+        .filter_map(|text| {
+            let mut chars = text.chars();
+            let ch = chars.next()?;
+            (chars.next().is_none() && crate::context::is_han(ch) && seen.insert(ch)).then_some(ch)
+        })
+        .collect()
 }
 
 /// Compact, immutable syllable pair priors shared by all sessions.

@@ -5,7 +5,8 @@ use std::sync::Mutex;
 
 use anyhow::{Context, Result, bail};
 use libc::{c_char, c_int};
-use zeta_core::pinyin::PinyinBigrams;
+use zeta_core::context::is_han;
+use zeta_core::pinyin::{CHARACTER_SCAN_LIMIT, PinyinBigrams, unique_characters};
 use zeta_core::{PinyinCandidate, PinyinEngine};
 
 #[repr(C)]
@@ -22,23 +23,16 @@ struct RawRimeItem {
     remaining: Option<String>,
 }
 
-fn is_cjk(c: char) -> bool {
-    matches!(
-        c as u32,
-        0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF
-    )
-}
-
 fn has_cjk(s: &str) -> bool {
-    s.chars().any(is_cjk)
+    s.chars().any(is_han)
 }
 
 fn is_pure_cjk(s: &str) -> bool {
-    !s.is_empty() && s.chars().all(is_cjk)
+    !s.is_empty() && s.chars().all(is_han)
 }
 
 fn is_emoji_or_symbol_only(s: &str) -> bool {
-    !s.is_empty() && !s.chars().any(|c| is_cjk(c) || c.is_ascii_alphanumeric())
+    !s.is_empty() && !s.chars().any(|c| is_han(c) || c.is_ascii_alphanumeric())
 }
 
 fn query_raw(session: usize, raw_pinyin: &str, max: usize) -> Vec<RawRimeItem> {
@@ -48,7 +42,7 @@ fn query_raw(session: usize, raw_pinyin: &str, max: usize) -> Vec<RawRimeItem> {
     let Ok(c_input) = CString::new(raw_pinyin) else {
         return Vec::new();
     };
-    let clamped = max.min(48);
+    let clamped = max.min(CHARACTER_SCAN_LIMIT);
     let mut buf: Vec<ZetaRimeCandidate> = (0..clamped)
         .map(|_| ZetaRimeCandidate {
             text: std::ptr::null_mut(),
@@ -210,6 +204,24 @@ impl Drop for RimePinyinEngine {
 impl PinyinEngine for RimePinyinEngine {
     fn bigrams(&self) -> Option<&PinyinBigrams> {
         self.bigrams.as_ref()
+    }
+
+    fn query_characters(&self, syllable: &str) -> Vec<char> {
+        if !zeta_core::lexicon::is_pinyin_syllable(syllable) {
+            return Vec::new();
+        }
+        let Ok(session) = self.session.lock() else {
+            return Vec::new();
+        };
+        // Do not complete partial prefixes or mix in predicted phrases.
+        let items = query_raw(*session, syllable, CHARACTER_SCAN_LIMIT);
+        drop(session);
+        unique_characters(
+            items
+                .into_iter()
+                .filter(|item| item.remaining.is_none())
+                .map(|item| item.text),
+        )
     }
 
     fn query(&self, raw_pinyin: &str, limit: usize) -> Vec<PinyinCandidate> {
@@ -436,6 +448,15 @@ mod tests {
             "all candidates for `yijianchehui` must cover full 4-char input: {cands3:?}"
         );
 
+        let characters = engine.query_characters("yu");
+        assert!(characters.len() > 48, "expected deep character results");
+        assert_eq!(
+            characters.iter().collect::<HashSet<_>>().len(),
+            characters.len()
+        );
+        assert!(engine.query_characters("nihao").is_empty());
+
+        drop(engine);
         let _ = std::fs::remove_dir_all(&user);
     }
 }

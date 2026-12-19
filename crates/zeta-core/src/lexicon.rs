@@ -1296,6 +1296,10 @@ pub fn is_valid_full_pinyin_sequence(s: &str) -> bool {
     reachable[s.len() % 7]
 }
 
+pub fn is_pinyin_syllable(s: &str) -> bool {
+    SYLLABLES.binary_search(&s).is_ok()
+}
+
 pub(crate) const SYLLABLES: &[&str] = &[
         "a", "ai", "an", "ang", "ao",
         "ba", "bai", "ban", "bang", "bao", "bei", "ben", "beng", "bi", "bian", "biao", "bie", "bin", "bing", "bo", "bu",

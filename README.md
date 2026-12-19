@@ -249,15 +249,18 @@ makepkg -si
 
 ### Key Shortcuts
 
-All shortcuts are customizable in `~/.config/zeta/config.toml` (hot-reloaded automatically).
+Shortcut settings in `~/.config/zeta/config.toml` reload automatically.
 
 | Shortcut | Action |
 | :--- | :--- |
 | `Space` / Punctuation | In `stream_replace`, keeps English/code untouched and replaces Chinese/mixed spans in-place |
+| `Tab` before Space | In `stream_replace`, pick one character per syllable of the full lowercase pinyin you typed. Use `Shift+Tab` in `preedit_popup` or when the spelling is also an English word. |
 | `Tab` | Opens the 9-item homophone picker after replacement (`1`–`9` select, `-`/`=` paginate), or toggles candidate language in popup mode |
 | `Alt+Backspace` | **Undo & Flip**: reverts the last replacement back to raw ASCII English (or flips language) and records gentle feedback |
 | `Alt+Return` | Accepts an asynchronous L3 semantic correction suggestion in-place |
 | `Return` | Commits raw ASCII English immediately in `preedit_popup` mode |
+
+For names and rare characters, use `1`–`9` or `Space` to select each character, `-`/`=` to change pages, `Backspace` to go back one syllable, and `Esc` to return to the original pinyin. Use an apostrophe to separate syllables, as in `xi'an`. Zeta commits the whole word after the last selection and remembers it for 30 minutes in the current session.
 
 ### Useful CLI Commands
 
