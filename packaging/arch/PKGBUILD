@@ -21,7 +21,7 @@ makedepends=(
   'gtk3'
 )
 source=("${pkgbase}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
-sha256sums=('SKIP')
+sha256sums=('43eaad9fc00e9703ef5b358c3d87bba73d9d399959eb59b9c080b996889807df')
 
 prepare() {
   cd "Zeta-${pkgver}"
