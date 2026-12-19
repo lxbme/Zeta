@@ -24,6 +24,17 @@ impl Default for MockPinyinEngine {
     fn default() -> Self {
         let mut entries: HashMap<String, Vec<String>> = HashMap::new();
         let pairs: &[(&str, &[&str])] = &[
+            ("xi'an", &["西安"]),
+            ("meitian", &["每天"]),
+            ("you", &["有"]),
+            ("xiao", &["小"]),
+            ("qu", &["去"]),
+            ("chengdu", &["程度", "成都"]),
+            ("hunshu", &["混熟", "混输"]),
+            ("yong", &["用"]),
+            ("shiyong", &["使用"]),
+            ("shiyongjs", &["实用技术"]),
+            ("open", &["哦喷"]),
             ("dayin", &["打印", "大印"]),
             ("nihao", &["你好", "拟好"]),
             ("xiufu", &["修复", "修补"]),

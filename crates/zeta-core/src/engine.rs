@@ -32,6 +32,12 @@ pub struct LastCommit {
     pub timestamp: Instant,
 }
 
+#[derive(Default)]
+struct DottedPrefix {
+    raw: String,
+    visible: String,
+}
+
 #[derive(Debug, Clone)]
 struct DeletedCommit {
     raw_input: String,
@@ -92,6 +98,7 @@ pub struct ZetaEngine {
     last_commit_was_chinese: bool,
 
     last_commit: Option<LastCommit>,
+    dotted_prefix: Option<DottedPrefix>,
     /// True when the user opened the post-replace candidate picker via `Tab` in `StreamReplace`.
     stream_picker_active: bool,
     /// Highlighted candidate index inside the open `Tab` picker (browsed without mutating the editor
@@ -164,6 +171,7 @@ impl ZetaEngine {
             revision: 0,
             last_commit_was_chinese: false,
             last_commit: None,
+            dotted_prefix: None,
             stream_picker_active: false,
             stream_picker_cursor: 0,
             tab_picker_grid: false,
@@ -212,6 +220,7 @@ impl ZetaEngine {
     pub fn set_password_field(&mut self, is_password: bool) {
         self.is_password_field = is_password;
         if is_password {
+            self.dotted_prefix = None;
             self.clear_active_composition();
             self.semantic_window.clear();
             self.pending_suggestion = None;
@@ -251,6 +260,7 @@ impl ZetaEngine {
     }
 
     pub fn set_window(&mut self, window: WindowInfo) {
+        self.dotted_prefix = None;
         self.clear_active_composition();
         self.needs_stream_rehydrate = false;
         self.last_commit_was_chinese = false;
@@ -286,6 +296,7 @@ impl ZetaEngine {
     }
 
     pub fn reset(&mut self) {
+        self.dotted_prefix = None;
         self.clear_active_composition();
         self.needs_stream_rehydrate = true;
         self.last_commit_was_chinese = false;
@@ -349,8 +360,36 @@ impl ZetaEngine {
         }
 
         if let Some(before) = surrounding_before {
-            if self.preedit.is_empty() && self.stream_word.is_empty() {
+            // Clearing a text view programmatically can leave the old token
+            // active until the first key echo in the empty field. Only trim a
+            // confirmed suffix, never a lagging echo of the word's beginning.
+            if self.preedit.is_empty()
+                && before.len() >= 2
+                && self.stream_word.len() > before.len()
+                && self.stream_word.ends_with(before)
+                && !self.stream_word.starts_with(before)
+            {
+                self.stream_word = before.to_owned();
+                self.candidates.clear();
+                self.dotted_prefix = None;
+                self.last_commit = None;
+                self.last_commit_was_chinese = false;
+                self.semantic_window.clear();
                 self.ctx.reconcile_surrounding(Some(before));
+            }
+            if self.preedit.is_empty() && self.stream_word.is_empty() {
+                // Some clients echo the previous field for the first key after
+                // clearing. Recover the literal prefix once the fresh echo arrives.
+                let was_inline = self.ctx.sub_mode == SubMode::InlineCodePassThrough
+                    && !before.is_empty()
+                    && self.ctx.line_buf.current_line().ends_with(before);
+                self.ctx.reconcile_surrounding(Some(before));
+                if was_inline
+                    && !self.ctx.sub_mode.is_pass_through()
+                    && before.bytes().all(|b| b.is_ascii_alphabetic())
+                {
+                    self.needs_stream_rehydrate = true;
+                }
                 self.sync_last_commit_lang_from_surrounding(before);
             }
         }
@@ -425,9 +464,136 @@ impl ZetaEngine {
             };
         }
 
-        match self.effective_input_mode() {
+        let ch = event
+            .as_ascii_char()
+            .filter(|_| !self.stream_picker_active && !event.modifiers.has_non_shift());
+        if let Some(ch) = ch {
+            if let Some(action) = self.restore_literal(ch, surrounding_before) {
+                return action;
+            }
+        }
+        let dotted_label = (ch == Some('.') && !self.active_raw().is_empty())
+            .then(|| self.active_raw().to_owned());
+        // Backspace inside a label leaves the preceding converted dots intact.
+        // restore_literal checks the visible suffix again after the edit.
+        if event.keyval != keysym::BACKSPACE
+            && !ch.is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        {
+            self.dotted_prefix = None;
+        }
+        let action = match self.effective_input_mode() {
             InputMode::StreamReplace => self.process_key_stream_replace(event, surrounding_before),
             InputMode::PreeditPopup => self.process_key_preedit_popup(event),
+        };
+        if let (Some(label), EngineAction::Commit { text, .. }) = (dotted_label, &action)
+            && text.ends_with('。')
+        {
+            let mut prefix = self.dotted_prefix.take().unwrap_or_default();
+            let line = self.ctx.line_buf.current_line();
+            if !line
+                .strip_suffix(text)
+                .is_some_and(|s| s.ends_with(&prefix.visible))
+            {
+                prefix = DottedPrefix::default();
+            }
+            prefix.raw.push_str(&label);
+            prefix.raw.push('.');
+            prefix.visible.push_str(text);
+            if prefix.raw.len() <= 64 {
+                self.dotted_prefix = Some(prefix);
+            }
+        }
+        action
+    }
+
+    /// A period can end a sentence or separate labels in a domain or mailbox.
+    /// Only roll back conversions that are still immediately before the cursor.
+    fn restore_literal(&mut self, ch: char, before: Option<&str>) -> Option<EngineAction> {
+        let line = self.ctx.line_buf.current_line();
+        let (visible, text) = if let Some(prefix) = &self.dotted_prefix {
+            let (_, suffix) = line.rsplit_once(&prefix.visible)?;
+            if !suffix
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+            {
+                return None;
+            }
+            let label = format!("{suffix}{}", self.preedit);
+            let tail = format!("{label}{ch}");
+            // Wait for a boundary on ambiguous pinyin prefixes such as me(itian).
+            const COMMON_TLDS: &[&str] = &[
+                "com", "cn", "net", "org", "io", "tw", "hk", "jp", "co", "dev", "app", "edu",
+                "gov", "xyz", "info", "top", "tech", "cloud", "site", "online", "cc", "uk", "test",
+            ];
+            let domain = COMMON_TLDS.contains(&tail.to_ascii_lowercase().as_str())
+                || (matches!(ch, ' ' | '.' | ':' | '?' | '#')
+                    && matches!(
+                        label.to_ascii_lowercase().as_str(),
+                        "ai" | "me" | "de" | "us" | "in"
+                    ));
+            if !domain && !matches!(ch, '@' | '+' | '/' | '\\') {
+                return None;
+            }
+            (
+                format!("{}{suffix}", prefix.visible),
+                format!("{}{tail}", prefix.raw),
+            )
+        } else {
+            // A second word can disambiguate a sentence-initial homophone
+            // without changing the default single-word translation of "he".
+            let last = self.last_commit.as_ref()?;
+            if ch != ' '
+                || !last.from_stream_replace
+                || last.trailing_punct.is_some()
+                || last.chosen_lang != CandidateLang::Chinese
+                || last.alt_cursor != 0
+            {
+                return None;
+            }
+            let next = self.stream_word.as_str();
+            let phrase = self.lexicon.is_phrase_continuation(&last.raw_input, next);
+            let common_pair = self
+                .lexicon
+                .common_rank(&last.raw_input)
+                .is_some_and(|r| r <= 200)
+                && self.lexicon.contains_or_inflected(next)
+                && (!crate::lexicon::is_valid_full_pinyin_sequence(next)
+                    || self.lexicon.common_rank(next).is_some_and(|r| r <= 100));
+            if !phrase && !common_pair {
+                return None;
+            }
+            let visible = format!("{}{}", last.committed_text, self.stream_word);
+            if !line.strip_suffix(&visible)?.trim().is_empty() {
+                return None;
+            }
+            (visible, format!("{} {} ", last.raw_input, self.stream_word))
+        };
+        if before.is_some_and(|s| !s.ends_with(&visible)) {
+            return None;
+        }
+        let delete_before_chars = visible.chars().count();
+        self.ctx.observe_backspace(delete_before_chars);
+        Some(self.commit_literal(text, delete_before_chars))
+    }
+
+    fn commit_literal(&mut self, text: String, delete_before_chars: usize) -> EngineAction {
+        self.dotted_prefix = None;
+        self.clear_active_composition();
+        self.semantic_window.clear();
+        self.last_commit = None;
+        self.last_adapted_punct = None;
+        self.last_commit_was_chinese = false;
+        self.ctx.observe_committed(&text);
+        self.bump_revision();
+        EngineAction::Commit {
+            text,
+            delete_before_chars,
+            mode_badge: self.mode_badge(),
+            is_undo_flip: false,
+            hint: None,
+            candidates: Vec::new(),
+            selected_index: 0,
+            semantic_trigger: None,
         }
     }
 
@@ -461,7 +627,9 @@ impl ZetaEngine {
         // mid-word (prevents `hello` -> `hell 哦` while never gluing a previous line's English word across Enter!).
         if self.stream_word.is_empty() && self.needs_stream_rehydrate {
             self.needs_stream_rehydrate = false;
-            if let Some(before) = surrounding_before {
+            if let Some(before) = surrounding_before
+                && !self.ctx.sub_mode.is_pass_through()
+            {
                 let trailing = extract_trailing_ascii_word(before);
                 if !trailing.is_empty() && trailing.len() <= 48 {
                     self.stream_word = trailing.to_string();
@@ -527,7 +695,7 @@ impl ZetaEngine {
                 if !self.stream_word.is_empty() {
                     self.last_adapted_punct = None;
                     self.stream_word.pop();
-                    if self.stream_word.is_empty() {
+                    if self.stream_word.is_empty() || self.config.llm.active_profile == "disabled" {
                         self.candidates.clear();
                     } else {
                         let _ = self.recompute_stream_word();
@@ -560,7 +728,7 @@ impl ZetaEngine {
             keysym::SPACE => {
                 self.last_adapted_punct = None;
                 if !self.stream_word.is_empty() {
-                    return self.finalize_stream_word_on_boundary(None);
+                    return self.finalize_stream_word_on_boundary(None, surrounding_before);
                 }
                 self.ctx.observe_passthrough_char(' ');
                 // Keep `last_commit` in sync if the user pressed a single Space right after a commit
@@ -605,6 +773,8 @@ impl ZetaEngine {
         // Pass-through sub-modes (Code, Terminal, InlineCodeExpr like inside `print("aaa")`)
         if self.ctx.sub_mode.is_pass_through() {
             self.clear_active_composition();
+            self.last_commit = None;
+            self.semantic_window.clear();
             self.last_adapted_punct = None;
             self.ctx.observe_passthrough_char(ch);
             self.last_commit_was_chinese = false;
@@ -616,14 +786,21 @@ impl ZetaEngine {
         }
 
         // Letters & token-internal chars continue tracking `stream_word` while passing straight through!
-        if ch.is_ascii_alphabetic()
-            || (!self.stream_word.is_empty()
-                && (ch.is_ascii_digit() || matches!(ch, '\'' | '_' | '-')))
+        if ch.is_ascii_alphanumeric()
+            || (!self.stream_word.is_empty() && matches!(ch, '\'' | '_' | '-'))
         {
             self.last_adapted_punct = None;
             self.stream_word.push(ch);
             self.ctx.observe_passthrough_char(ch);
-            let llm_trigger = self.recompute_stream_word();
+            // Offline streaming shows the ASCII keys directly. Decode once at the
+            // boundary instead of running Rime and the mixed DP on every prefix.
+            let llm_trigger = if self.config.llm.active_profile == "disabled" {
+                self.candidates.clear();
+                self.bump_revision();
+                None
+            } else {
+                self.recompute_stream_word()
+            };
             return EngineAction::PassThrough {
                 mode_badge: self.mode_badge(),
                 llm_trigger,
@@ -631,11 +808,17 @@ impl ZetaEngine {
             };
         }
 
+        if !self.stream_word.is_empty() && self.candidates.is_empty() {
+            self.recompute_stream_word();
+        }
+
         // Code-expression openers immediately following an identifier (e.g. `print(`, `arr[`, `foo.`, `std::`):
         // keep the identifier untouched as English and let `ctx` enter `InlineCodePassThrough`!
         if !self.stream_word.is_empty() && is_code_expr_opener(ch, &self.stream_word, &self.candidates)
         {
             self.clear_active_composition();
+            self.last_commit = None;
+            self.semantic_window.clear();
             self.last_adapted_punct = None;
             self.ctx.observe_passthrough_char(ch);
             self.last_commit_was_chinese = false;
@@ -648,7 +831,7 @@ impl ZetaEngine {
 
         // Sentence punctuation after an active stream word -> replace Chinese/mixed + adapt punct
         if !self.stream_word.is_empty() && is_sentence_boundary_punct(ch) {
-            return self.finalize_stream_word_on_boundary(Some(ch));
+            return self.finalize_stream_word_on_boundary(Some(ch), surrounding_before);
         }
 
         // Idle punctuation adaptation (only when preceded by Chinese, with delete-retype & Alt+BS escape hatches)
@@ -723,7 +906,14 @@ impl ZetaEngine {
         }
     }
 
-    fn finalize_stream_word_on_boundary(&mut self, punct: Option<char>) -> EngineAction {
+    fn finalize_stream_word_on_boundary(
+        &mut self,
+        punct: Option<char>,
+        surrounding_before: Option<&str>,
+    ) -> EngineAction {
+        if self.candidates.is_empty() {
+            self.recompute_stream_word();
+        }
         let raw = std::mem::take(&mut self.stream_word);
         let alts = std::mem::take(&mut self.candidates);
         let top = alts.first().cloned().unwrap_or(Candidate {
@@ -735,15 +925,44 @@ impl ZetaEngine {
             comment: None,
         });
 
-        // Never auto-replace 1-letter ASCII words (`a`, `e`, `o`, `I`) in English-default stream mode,
-        // and never intervene when classified as English identical to what's already on screen.
+        // Keep ordinary ASCII untouched. For a lowercase technical word typed
+        // directly after a Chinese conversion, honor the same spacing option
+        // as the unspaced mixed decoder. Never rewrite code or address tokens.
         if raw.len() < 2 || (top.lang == CandidateLang::English && top.text == raw) {
             let boundary_ch = punct.unwrap_or(' ');
+            let add_space = punct.is_none()
+                && self.config.lexicon.auto_space_cjk_latin
+                && raw.len() >= 2
+                && raw.bytes().all(|b| b.is_ascii_lowercase())
+                && self.lexicon.is_strong_tech(&raw)
+                && self.last_commit.as_ref().is_some_and(|last| {
+                    last.chosen_lang == CandidateLang::Chinese
+                        && last.trailing_punct.is_none()
+                        && surrounding_before
+                            .unwrap_or_else(|| self.ctx.line_buf.current_line())
+                            .strip_suffix(&raw)
+                            .is_some_and(|prefix| prefix.ends_with(&last.committed_text))
+                });
+            if add_space {
+                self.ctx.observe_backspace(raw.len());
+                self.ctx.observe_committed(&format!(" {raw}"));
+            }
             self.ctx.observe_passthrough_char(boundary_ch);
             self.last_commit_was_chinese = false;
-            self.record_semantic_token(&raw, &raw, Some(boundary_ch), &alts, CandidateLang::English);
-            let mut committed_on_screen = raw.clone();
+            self.record_semantic_token(
+                &raw,
+                &raw,
+                Some(boundary_ch),
+                &alts,
+                CandidateLang::English,
+            );
+            let mut committed_on_screen = if add_space {
+                format!(" {raw}")
+            } else {
+                raw.clone()
+            };
             committed_on_screen.push(boundary_ch);
+            let replacement = add_space.then(|| (raw.len(), committed_on_screen.clone()));
             self.last_commit = Some(LastCommit {
                 committed_text: committed_on_screen,
                 raw_input: raw,
@@ -758,6 +977,18 @@ impl ZetaEngine {
             });
             self.bump_revision();
             let semantic_trigger = self.build_semantic_trigger();
+            if let Some((delete_before_chars, text)) = replacement {
+                return EngineAction::Commit {
+                    text,
+                    delete_before_chars,
+                    mode_badge: self.mode_badge(),
+                    is_undo_flip: false,
+                    hint: None,
+                    candidates: Vec::new(),
+                    selected_index: 0,
+                    semantic_trigger,
+                };
+            }
             return EngineAction::PassThrough {
                 mode_badge: self.mode_badge(),
                 llm_trigger: None,
@@ -1400,9 +1631,7 @@ impl ZetaEngine {
             if is_code_expr_opener(ch, &self.preedit, &self.candidates) {
                 let mut raw = self.preedit.clone();
                 raw.push(ch);
-                let orig = self.preedit.clone();
-                let alts = self.candidates.clone();
-                return self.finish_commit(raw, orig, CandidateLang::English, alts, false, false, false);
+                return self.commit_literal(raw, 0);
             }
 
             // Other punctuation commits current top candidate + adapted punctuation
@@ -2401,6 +2630,9 @@ fn slice_candidate_page(
 /// Checks if `ch` opens an inline code expression immediately after `word`
 /// (e.g. `print(`, `arr[`, `foo.`, `std:`, `path/`).
 fn is_code_expr_opener(ch: char, word: &str, candidates: &[Candidate]) -> bool {
+    if matches!(ch, '@' | '+') {
+        return true;
+    }
     if !matches!(ch, '(' | '[' | '/' | '\\' | '"') {
         // For `.` and `:`, only treat as code opener when the preceding token is clearly English/code
         if matches!(ch, '.' | ':') {
@@ -2543,6 +2775,193 @@ mod tests {
             }
         }
         output
+    }
+
+    fn writing_engine(mode: InputMode) -> ZetaEngine {
+        let mut cfg = ZetaConfig::default();
+        cfg.general.input_mode = mode;
+        static LEXICON: std::sync::LazyLock<Arc<EnglishLexicon>> =
+            std::sync::LazyLock::new(|| Arc::new(EnglishLexicon::new_builtin()));
+        ZetaEngine::new_with_lexicon(
+            cfg,
+            Arc::new(MockPinyinEngine::default()),
+            LEXICON.clone(),
+            Arc::new(MemoryStore::open_in_memory().unwrap()),
+        )
+    }
+
+    #[test]
+    fn field_cleared_during_a_numeric_token_discards_the_old_prefix() {
+        let mut e = writing_engine(InputMode::StreamReplace);
+        type_str(&mut e, "45");
+        for (ch, prefix) in [('2', "123.45"), ('0', "2"), ('2', "20"), ('6', "202")] {
+            e.process_key(&KeyEvent::from_char(ch), Some(prefix));
+        }
+        assert_eq!(e.stream_word(), "2026");
+        // An ordinary late prefix is not a field clear.
+        e.process_key(&KeyEvent::from_char('n'), Some("20"));
+        assert_eq!(e.stream_word(), "2026n");
+    }
+
+    #[test]
+    fn do_not_insert_a_space_if_the_editor_was_cleared() {
+        let mut e = writing_engine(InputMode::StreamReplace);
+        type_str(&mut e, "nihao ");
+        // At the first key the previous text is still echoed. By the time we
+        // reach the boundary, the application has reported the cleared field.
+        type_str(&mut e, "bug");
+        let action = e.process_key(&KeyEvent::from_char(' '), Some("bug"));
+        assert!(matches!(action, EngineAction::PassThrough { .. }));
+    }
+
+    #[test]
+    fn english_after_chinese_respects_auto_spacing_and_short_homophones() {
+        let mut e = writing_engine(InputMode::StreamReplace);
+        assert_eq!(type_str(&mut e, "nihao bug "), "你好 bug ");
+        let mut e = writing_engine(InputMode::StreamReplace);
+        e.config.lexicon.auto_space_cjk_latin = false;
+        assert_eq!(type_str(&mut e, "nihao bug "), "你好bug ");
+        let mut e = writing_engine(InputMode::StreamReplace);
+        assert_eq!(type_str(&mut e, "wo he nihao "), "我和你好");
+    }
+
+    #[test]
+    fn literal_addresses_and_paths_end_at_whitespace() {
+        for mode in [InputMode::StreamReplace, InputMode::PreeditPopup] {
+            for address in [
+                "nihao@gmail.com",
+                "wo.nihao+dayin@gmail.com",
+                "wo.nihao@gmail.com",
+                "nihao.123@gmail.com",
+                "nihao.xiao.bai@gmail.com",
+                "nihao.work@example.org",
+                "nihao.com",
+                "gmail.com/nihao?wo=dayin#nihao",
+                "http://nihao.cn/wo",
+                "/home/wo/nihao.txt",
+                "../nihao/dayin",
+                r"C:\Users\nihao\dayin.txt",
+                "wo+nihao@googlemail.com",
+            ] {
+                let mut e = writing_engine(mode);
+                let out = type_str(&mut e, &format!("{address} nihao "));
+                assert_eq!(out, format!("{address} 你好"), "{mode:?} {address}");
+            }
+        }
+    }
+
+    #[test]
+    fn editing_the_local_part_preserves_a_dotted_mailbox() {
+        for mode in [InputMode::StreamReplace, InputMode::PreeditPopup] {
+            let mut e = writing_engine(mode);
+            let mut out = type_str(&mut e, "wo.xiao.nihaox");
+            let action = e.process_key(
+                &KeyEvent::special(keysym::BACKSPACE, KeyModifiers::none()),
+                Some(&out),
+            );
+            if matches!(action, EngineAction::PassThrough { .. }) {
+                out.pop();
+            }
+            for ch in "@gmail.com ".chars() {
+                match e.process_key(&KeyEvent::from_char(ch), Some(&out)) {
+                    EngineAction::PassThrough { .. } => out.push(ch),
+                    EngineAction::Commit {
+                        text,
+                        delete_before_chars,
+                        ..
+                    } => {
+                        for _ in 0..delete_before_chars {
+                            out.pop();
+                        }
+                        out.push_str(&text);
+                    }
+                    EngineAction::UpdatePreedit { .. } => {}
+                }
+            }
+            assert_eq!(out, "wo.xiao.nihao@gmail.com ");
+        }
+    }
+
+    #[test]
+    fn numeric_host_owns_its_query() {
+        let mut e = writing_engine(InputMode::StreamReplace);
+        assert_eq!(
+            type_str(&mut e, "127.0.0.1:8080?q=nihao "),
+            "127.0.0.1:8080?q=nihao "
+        );
+    }
+
+    #[test]
+    fn stream_recovers_first_letter_after_stale_inline_surrounding() {
+        let mut e = writing_engine(InputMode::StreamReplace);
+        for (ch, prefix) in [('m', "mail.google.com"), ('a', "m")] {
+            e.process_key(&KeyEvent::from_char(ch), Some(prefix));
+        }
+        assert_eq!(e.stream_word(), "ma");
+        assert_eq!(type_str(&mut e, "il.google.com "), "il.google.com ");
+    }
+
+    #[test]
+    fn shorthand_and_near_misses_keep_identifiers_intact() {
+        for (raw, goal) in [
+            ("jttq ", "今天天气"),
+            ("jintain ", "今天"),
+            ("nihap ", "你好"),
+            ("shuurfa ", "输入法"),
+            ("main ", "main "),
+            ("GitHub ", "GitHub "),
+        ] {
+            assert_eq!(
+                type_str(&mut writing_engine(InputMode::StreamReplace), raw),
+                goal,
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn literal_boundaries_respect_chinese_and_cursor_changes() {
+        let mut e = writing_engine(InputMode::StreamReplace);
+        assert_eq!(type_str(&mut e, "nihao.nihao."), "你好。你好。");
+        let mut e = writing_engine(InputMode::StreamReplace);
+        assert_eq!(type_str(&mut e, "nihao.GitHub "), "你好。GitHub ");
+        let mut e = writing_engine(InputMode::StreamReplace);
+        assert_eq!(type_str(&mut e, "nihao.meitian "), "你好。每天");
+        let mut e = writing_engine(InputMode::StreamReplace);
+        assert_eq!(type_str(&mut e, "nihao@nihao.com "), "nihao@nihao.com ");
+        let mut e = writing_engine(InputMode::StreamReplace);
+        type_str(&mut e, "wo.");
+        e.process_key(&KeyEvent::from_char('c'), Some("别的内容"));
+        assert_eq!(type_str(&mut e, "om "), "om ");
+    }
+
+    #[test]
+    fn english_phrases_and_technical_mixed_words() {
+        for (raw, goal) in [
+            ("nihao  open ", "你好 open "),
+            ("he is here ", "he is here "),
+            ("make sure ", "make sure "),
+            ("you are welcome ", "you are welcome "),
+            ("you can do it ", "you can do it "),
+            ("can you help me ", "can you help me "),
+            ("wo he nihao ", "我和你好"),
+            ("yongPythonkaifa ", "用 Python 开发"),
+            ("shiyongk8s ", "使用 k8s"),
+            ("python3peizhi ", "python3 配置"),
+            ("shiyongjs ", "使用 js"),
+            ("2026nian ", "2026 年"),
+            ("10ms ", "10ms "),
+            ("xi'an ", "西安"),
+            ("don't ", "don't "),
+            ("hunshu ", "混输"),
+            ("qu chengdu.", "去成都。"),
+        ] {
+            assert_eq!(
+                type_str(&mut writing_engine(InputMode::StreamReplace), raw),
+                goal,
+                "{raw}"
+            );
+        }
     }
 
     #[test]

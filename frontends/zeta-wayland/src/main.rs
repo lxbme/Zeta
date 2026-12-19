@@ -113,6 +113,7 @@ fn main() -> Result<()> {
         .roundtrip(&mut state)
         .context("binding Wayland input-method-v2 and virtual-keyboard-v1")?;
 
+    state.dispatch_im(false);
     if state.should_exit {
         anyhow::bail!("Wayland seat already claimed by another IME (stop fcitx5 first)");
     }
@@ -143,6 +144,7 @@ fn main() -> Result<()> {
             Some(g) => g,
             None => {
                 event_queue.dispatch_pending(&mut state)?;
+                state.dispatch_im(false);
                 continue;
             }
         };
@@ -210,6 +212,7 @@ fn main() -> Result<()> {
         }
 
         event_queue.dispatch_pending(&mut state)?;
+        state.dispatch_im(false);
 
         if (fds[1].revents & libc::POLLIN) != 0 {
             for pushed in subscriber.drain() {

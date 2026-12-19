@@ -45,21 +45,26 @@ pub fn fuse_candidates(
 ) -> FusionResult {
     let mut candidates: Vec<Candidate> = Vec::new();
     let lower = raw_input.to_ascii_lowercase();
-    let valid_full_py = is_valid_full_pinyin_sequence(&lower);
+    let separated = lower.contains('\'') && lower.split('\'').all(is_valid_full_pinyin_sequence);
+    let valid_full_py = separated || is_valid_full_pinyin_sequence(&lower);
     let has_case_boundary = lexicon.has_pinyin_case_boundary(raw_input);
 
     // 1. Lookup gentle SQLite correction memory.
     //    For bilingual-ambiguous words (`make`/`马克`, `mini`/`迷你`, `he`/`和`, `can`/`餐`),
     //    NEVER hard-lock or skip L2 LLM arbitration (`strong_memory_override = false`).
     let is_bilingual_ambiguous = lexicon.is_ambiguous_with_pinyin(&lower) && valid_full_py;
-    let in_english_sentence = ctx.is_english_sentence_context_before(raw_input);
+    let previous = ctx.prev_ascii_word_before(raw_input);
+    let command = previous.is_some_and(|w| lexicon.is_cli_command(w));
     let in_chinese_prose = ctx.is_chinese_prose_context_before(raw_input);
+    let in_english_sentence = ctx.is_english_sentence_context_before(raw_input)
+        || (!in_chinese_prose
+            && previous.is_some_and(|w| lexicon.contains_or_inflected(w) || command));
     let mem_entry = memory.lookup(ctx.app_category, ctx.sub_mode, raw_input);
     let strong_memory_override =
         !is_bilingual_ambiguous && mem_entry.as_ref().is_some_and(|m| m.count >= 3);
 
     // 2. Context priors
-    let (zh_prior, mut en_prior) = match (ctx.app_category, ctx.sub_mode) {
+    let (zh_prior, en_prior) = match (ctx.app_category, ctx.sub_mode) {
         (AppCategory::CodeEditor, SubMode::CommentBilingual) => (0.04, 0.02),
         (AppCategory::Terminal, SubMode::BilingualSoft) => (0.02, 0.03),
         (AppCategory::ChatWriting | AppCategory::MarkdownDoc, SubMode::BilingualAuto) => {
@@ -67,17 +72,10 @@ pub fn fuse_candidates(
         }
         _ => (-0.10, 0.15),
     };
-    if in_english_sentence && is_bilingual_ambiguous {
-        // Continuous English sentence (`we should make`, `please mini`) naturally stays English
-        // without requiring manual corrections that would pollute SQLite memory.
-        en_prior += 0.42;
-    }
-
     // 3. Session hotword & Spaced Phrase Bigram lookup (works in both popup and stream modes)
     let session_match = ctx.session_lexicon.lookup(raw_input);
-    let phrase_bigram_hit = ctx
-        .prev_ascii_word_before(raw_input)
-        .is_some_and(|prev| lexicon.is_phrase_continuation(prev, raw_input));
+    let phrase_bigram_hit =
+        previous.is_some_and(|prev| lexicon.is_phrase_continuation(prev, raw_input));
 
     let mut eng_score = lexicon.english_shape_score(raw_input) + en_prior;
     let mut eng_text = if lex_cfg.preserve_case {
@@ -87,6 +85,32 @@ pub fn fuse_candidates(
     };
     let mut eng_source = CandidateSource::EnglishLexicon;
     let mut eng_comment: Option<String> = None;
+
+    // Preserve explicit spellings and common English words, while keeping short
+    // homophones (he / 和, you / 有) available for Chinese prose.
+    let known_english = lexicon.contains_or_inflected(&lower);
+    let prefer_literal = lexicon.is_user_word(&lower)
+        || (lexicon.is_strong_tech(&lower)
+            && !matches!(lower.as_str(), "make" | "feishu")
+            && (lower.len() >= 3 || raw_input != lower))
+        || (known_english && (in_english_sentence || raw_input != lower))
+        || (!in_chinese_prose && lower == "are")
+        || (matches!(
+            lower.as_str(),
+            "ms" | "kg" | "gb" | "mb" | "kb" | "hz" | "px"
+        ) && ctx
+            .line_before_active(raw_input)
+            .ends_with(|c: char| c.is_ascii_digit()))
+        || (lexicon.common_rank(&lower).is_some_and(|r| r <= 3000)
+            && ((!in_chinese_prose && matches!(lower.as_str(), "can" | "run" | "one" | "she"))
+                || (lower.len() >= 4
+                    && !matches!(
+                        lower.as_str(),
+                        "women" | "name" | "like" | "mini" | "make" | "long" | "song"
+                    ))));
+    if prefer_literal {
+        eng_score = eng_score.max(1.025);
+    }
 
     if phrase_bigram_hit {
         eng_score = eng_score.max(1.02);
@@ -109,7 +133,7 @@ pub fn fuse_candidates(
 
     // 3b. Whole-token compact phrase expansion (e.g. typing `codereview` -> `code review`)
     if let Some(expanded) = lexicon.expand_compact_phrase(raw_input, lex_cfg.preserve_case) {
-        if !valid_full_py || raw_input.len() >= 6 {
+        if !command && (!valid_full_py || raw_input.len() >= 6) {
             candidates.push(Candidate {
                 text: expanded,
                 raw_input: raw_input.to_string(),
@@ -121,8 +145,9 @@ pub fn fuse_candidates(
         }
     }
 
-    // 4. Chinese candidates from librime (only if input contains pure ASCII letters)
-    let rime_cands = if raw_input.bytes().all(|b| b.is_ascii_alphabetic()) {
+    // Explicit syllable separators must reach Rime unchanged. English contractions
+    // and incomplete segments never enter the decoder.
+    let rime_cands = if separated || raw_input.bytes().all(|b| b.is_ascii_alphabetic()) {
         pinyin.query(&lower, 27)
     } else {
         Vec::new()
@@ -153,8 +178,8 @@ pub fn fuse_candidates(
         } else {
             0.0
         };
-        let score = (rc.score + zh_prior + rime_penalty + repeat_discount - (idx as f32) * 0.012)
-            .max(0.02);
+        let score =
+            (rc.score + zh_prior + rime_penalty + repeat_discount - (idx as f32) * 0.012).max(0.02);
         candidates.push(Candidate {
             text: rc.text.clone(),
             raw_input: raw_input.to_string(),
@@ -163,6 +188,15 @@ pub fn fuse_candidates(
             source: CandidateSource::Rime,
             comment: rc.comment.clone(),
         });
+    }
+
+    let before = ctx.line_before_active(raw_input);
+    if valid_full_py && raw_input == lower {
+        add_chinese_terms(&mut candidates, raw_input, before, pinyin);
+    }
+
+    if let Some(c) = short_pinyin(raw_input, valid_full_py, known_english) {
+        candidates.push(c);
     }
 
     // 5. Add English candidate (always keep raw ASCII reachable!)
@@ -178,9 +212,16 @@ pub fn fuse_candidates(
     // 6. Unspaced bilingual mixed-split, case-boundary, numeric/version-prefix, and typo/OOV fallback candidates
     // IRONCLAD RULE: never split a word that is ALREADY a known (or inflected) English word (e.g. `replace`, `hello`, `installed`)
     // unless it has an explicit Chinese-pinyin -> Capitalized case boundary (e.g. `shangchuandaoGithub`).
-    let is_known_english = lexicon.contains_or_inflected(&lower) && !has_case_boundary;
+    let is_known_english = known_english && !has_case_boundary;
     let has_numeric_boundary = lexicon.has_numeric_pinyin_boundary(raw_input);
     let pure_alpha = raw_input.bytes().all(|b| b.is_ascii_alphabetic());
+    if !is_known_english
+        && raw_input.len() <= 48
+        && raw_input.bytes().all(|b| b.is_ascii_alphanumeric())
+        && let Some(mixed) = technical_mixed(raw_input, lexicon, lex_cfg)
+    {
+        candidates.push(mixed);
+    }
     if !is_known_english
         && raw_input.len() <= 48
         && ((pure_alpha && raw_input.len() >= 4) || (has_numeric_boundary && raw_input.len() >= 3))
@@ -304,6 +345,191 @@ pub fn fuse_candidates(
         candidates,
         needs_llm,
     }
+}
+
+/// Expand initials or a single typo in common phrases. Never reinterpret an
+/// existing English word, a full spelling, or a code identifier as a typo.
+fn short_pinyin(raw: &str, full: bool, known: bool) -> Option<Candidate> {
+    struct Entry {
+        spelling: String,
+        initials: String,
+        text: &'static str,
+    }
+    static TERMS: std::sync::LazyLock<Vec<Entry>> = std::sync::LazyLock::new(|| {
+        include_str!("../../../data/lexicon/short_pinyin.tsv")
+            .lines()
+            .filter(|s| !s.starts_with('#'))
+            .filter_map(|line| {
+                let (py, text) = line.split_once('\t')?;
+                Some(Entry {
+                    spelling: py.replace(' ', ""),
+                    initials: py
+                        .split_whitespace()
+                        .filter_map(|p| p.chars().next())
+                        .collect(),
+                    text,
+                })
+            })
+            .collect()
+    });
+    if full || !(2..=24).contains(&raw.len()) || !raw.bytes().all(|c| c.is_ascii_lowercase()) {
+        return None;
+    }
+    let initials = TERMS.iter().find(|e| e.initials == raw);
+    let entry = if let Some(e) = initials {
+        e
+    } else {
+        if known || raw.len() < 5 {
+            return None;
+        }
+        let mut matches = TERMS.iter().filter(|e| {
+            e.spelling.len() >= 5
+                && e.spelling.starts_with(&raw[..1])
+                && crate::lexicon::damerau_levenshtein_is_1(raw.as_bytes(), e.spelling.as_bytes())
+        });
+        let first = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        first
+    };
+    Some(Candidate {
+        raw_input: raw.into(),
+        text: entry.text.into(),
+        lang: CandidateLang::Chinese,
+        // Do not shadow technical abbreviations or the schema's time shortcut.
+        score: if known || raw == "sj" { 0.79 } else { 1.015 },
+        source: CandidateSource::RawFallback,
+        comment: Some(
+            if initials.is_some() {
+                "简拼"
+            } else {
+                "拼音纠错"
+            }
+            .into(),
+        ),
+    })
+}
+
+/// Domain terms, contextual homophones and optional lower-ranked characters.
+/// Apply only on complete syllables. A suffix must follow a decodable prefix.
+fn add_chinese_terms(
+    candidates: &mut Vec<Candidate>,
+    raw: &str,
+    before: &str,
+    pinyin: &dyn PinyinEngine,
+) {
+    // Prefer attested collocations. Only propose a substitution for a
+    // listed homophone in a matching phrase, never edit arbitrary prose.
+    let mut best = candidates
+        .first()
+        .map(|c| c.text.clone())
+        .unwrap_or_default();
+    for line in include_str!("../../../data/lexicon/chinese.tsv").lines() {
+        if line.starts_with('#') {
+            continue;
+        }
+        let Some((spelling, fields)) = line.split_once('\t') else {
+            continue;
+        };
+        let (term, context) = fields.split_once('\t').unwrap_or((fields, ""));
+        if let Some(variant) = context.strip_prefix('=') {
+            if raw.contains(spelling) {
+                if variant.is_empty() {
+                    for c in candidates
+                        .iter_mut()
+                        .take(9)
+                        .filter(|c| c.text.contains(term))
+                    {
+                        c.score += 0.14;
+                    }
+                } else if best.contains(variant) {
+                    best = best.replacen(variant, term, 1);
+                }
+            }
+            continue;
+        }
+        let Some(prefix) = raw.strip_suffix(spelling) else {
+            continue;
+        };
+        let optional = context == "+";
+        let short_suffix = !prefix.is_empty() && spelling.len() < 5;
+        let cues = || {
+            context
+                .split('|')
+                .filter(|s| !short_suffix || s.chars().count() >= 2)
+        };
+        let mut text = String::new();
+        if !prefix.is_empty() {
+            // A short homophone inside an unbroken word needs a strong
+            // context, e.g. "想去西安" but not "在西安" for "在线".
+            if optional
+                || (short_suffix && cues().next().is_none())
+                || !is_valid_full_pinyin_sequence(prefix)
+            {
+                continue;
+            }
+            let Some(first) = pinyin.query(prefix, 1).into_iter().next() else {
+                continue;
+            };
+            if !first.text.chars().all(is_cjk) {
+                continue;
+            }
+            text = first.text;
+        }
+        let left = if prefix.is_empty() { before } else { &text };
+        if !optional && !context.is_empty() && !cues().any(|s| left.ends_with(s)) {
+            continue;
+        }
+        text.push_str(term);
+        candidates.push(Candidate {
+            text,
+            raw_input: raw.into(),
+            lang: CandidateLang::Chinese,
+            score: if optional { 0.71 } else { 1.02 },
+            source: CandidateSource::RawFallback,
+            comment: Some("补充词库".into()),
+        });
+    }
+    if let Some(first) = candidates.first()
+        && !best.is_empty()
+        && best != first.text
+    {
+        candidates.push(Candidate {
+            text: best,
+            score: 1.025,
+            comment: Some("上下文".into()),
+            source: CandidateSource::RawFallback,
+            ..first.clone()
+        });
+    }
+}
+
+/// A registered product between common Chinese verbs and nouns is stronger
+/// evidence than abbreviation matches, especially for short names and digits.
+fn technical_mixed(raw: &str, lexicon: &EnglishLexicon, cfg: &LexiconConfig) -> Option<Candidate> {
+    let (left, word, right) = lexicon.technical_parts(raw)?;
+    let word = if cfg.preserve_case {
+        word.to_owned()
+    } else {
+        word.to_ascii_lowercase()
+    };
+    let mut tokens = Vec::new();
+    if !left.is_empty() {
+        tokens.push((left.to_owned(), true));
+    }
+    tokens.push((word, false));
+    if !right.is_empty() {
+        tokens.push((right.to_owned(), true));
+    }
+    Some(Candidate {
+        text: join_mixed_tokens(&tokens, cfg.auto_space_cjk_latin),
+        raw_input: raw.to_owned(),
+        lang: CandidateLang::Mixed,
+        score: 1.055,
+        source: CandidateSource::HybridSplit,
+        comment: Some("技术词混排".into()),
+    })
 }
 
 /// Multi-segment DP mixed-language decoder + case-boundary splitter.

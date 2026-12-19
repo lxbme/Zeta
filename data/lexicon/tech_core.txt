@@ -1161,3 +1161,27 @@ quantized
 subagent
 subagents
 antigravity
+
+# Input, browsers and online services
+gmail
+googlemail
+google
+outlook
+hotmail
+yahoo
+protonmail
+icloud
+zeta
+qt
+npmjs
+t3code
+thunderbird
+duckduckgo
+gtk
+pro
+tailwindcss
+webgpu
+webassembly
+sqlite3
+sudo
+tab

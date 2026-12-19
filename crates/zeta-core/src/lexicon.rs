@@ -510,6 +510,54 @@ impl EnglishLexicon {
             .contains(&word.to_ascii_lowercase())
     }
 
+    /// Split a registered product with explicit Chinese verb or noun boundaries.
+    pub(crate) fn technical_parts<'a>(
+        &self,
+        raw: &'a str,
+    ) -> Option<(&'static str, &'a str, &'static str)> {
+        const LEFT: &[(&str, &str)] = &[
+            ("shiyong", "使用"),
+            ("anzhuang", "安装"),
+            ("dakai", "打开"),
+            ("peizhi", "配置"),
+            ("gengxin", "更新"),
+            ("xiazai", "下载"),
+            ("shengji", "升级"),
+            ("yong", "用"),
+            ("", ""),
+        ];
+        const RIGHT: &[(&str, &str)] = &[
+            ("peizhi", "配置"),
+            ("kaifa", "开发"),
+            ("banben", "版本"),
+            ("chajian", "插件"),
+            ("mingling", "命令"),
+            ("fuwu", "服务"),
+            ("xiangmu", "项目"),
+            ("jiaoben", "脚本"),
+            ("jiekou", "接口"),
+            ("", ""),
+        ];
+        for &(prefix, left) in LEFT {
+            let Some(rest) = raw.strip_prefix(prefix) else {
+                continue;
+            };
+            for &(suffix, right) in RIGHT {
+                let Some(word) = rest.strip_suffix(suffix) else {
+                    continue;
+                };
+                if word.len() < 2
+                    || word == raw
+                    || !(self.is_strong_tech(word) || self.is_user_word(word))
+                {
+                    continue;
+                }
+                return Some((left, word, right));
+            }
+        }
+        None
+    }
+
     pub fn is_cli_command(&self, word: &str) -> bool {
         self.cli_commands.contains(&word.to_ascii_lowercase())
     }
@@ -803,7 +851,9 @@ impl EnglishLexicon {
             // Prefix must be pure lowercase full Mandarin pinyin and NOT a common English identifier prefix
             // (`get`, `set`, `use`, `is`, `my`, `on`, `to`, `do`, `go`).
             if is_valid_full_pinyin_sequence(prefix)
-                && !(self.contains(prefix) && prefix.len() <= 4)
+                && (matches!(prefix, "yong" | "zai" | "ba" | "ge")
+                    || prefix.len() > 4
+                    || !self.contains(prefix))
             {
                 return true;
             }
@@ -991,7 +1041,7 @@ fn is_symspell_eligible(word: &str) -> bool {
         && !is_valid_full_pinyin_sequence(word)
 }
 
-fn damerau_levenshtein_is_1(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn damerau_levenshtein_is_1(a: &[u8], b: &[u8]) -> bool {
     let la = a.len();
     let lb = b.len();
     if la == lb {

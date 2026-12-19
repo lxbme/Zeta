@@ -1,0 +1,84 @@
+# 全拼	词条	前文末尾（可选，| 分隔，+ 表示仅补充候选）
+hunshu	混输
+quanjiao	全角
+diaozi	掉字
+tunzi	吞字
+diuzi	丢字
+shijiyali	实机压力
+shijiceshi	实机测试
+shijiyaliceshi	实机压力测试
+fenshusuofang	分数缩放
+fanxing	泛型
+rechongzai	热重载
+rezhongzai	热重载
+moxingshangxiawenxieyi	模型上下文协议
+paiqi	排期
+jingdong	京东	上|在|用|打开|登录|去
+dingding	钉钉
+huawei	华为	买|买了|使用|用|是|台|部|去|在|打开
+lianjie	链接	把|发|发一下|发送|复制|打开|点击|网页|分享|下载|个
+daikuan	带宽	网络|上行|下行|可用|占用
+chengdu	成都	去|到|在|飞|回|来|往|离开|从|住|是
+qingdao	青岛	去|到|在|飞|回|来|往|离开|从|住|是
+xian	西安	去|到|在|飞|回|来|往|离开|从|住|想去|要去|前往|开往|飞往|到达
+luan	六安	去|到|在|飞|回|来|往|离开|从|住|想去|要去|前往|开往|飞往|到达
+taizhong	台中	去|到|在|飞|回|来|往|离开|从|住
+danshuixinyixian	淡水信义线
+yibei	一杯	来|要|喝|买|泡|倒|给我
+an	案	这个方|解决方|个方
+de	得	觉|记|值|懂|晓|舍
+ti	题	问|难|出|做|解
+shi	试	想|想试|试|尝
+youyiyi	有异议	决定|结果|判决|对此|方案|裁决|要求
+yinxingshu	银杏树
+xiexiansheng	解先生	+
+da	龘	+
+cu	麤	+
+xian	鱻	+
+xi	囍	+
+yan	焱	+
+yao	垚	+
+yu	昱	+
+yi	祎	+
+jing	璟	+
+xin	鑫	+
+miao	淼	+
+ben	犇	+
+min	旻	+
+yue	玥	+
+yun	赟	+
+zhe	喆	+
+meng	濛	+
+feishu	飞书
+qiyeweixin	企业微信
+gaodeditu	高德地图
+quanpin	全拼
+shuangpin	双拼
+yubianji	预编辑
+shangping	上屏
+houxuanci	候选词
+cipin	词频	调整|修改|提高|降低
+biancheng	编程	学习|学|开始|喜欢
+gongshi	公式	计算|数学|输入|这个
+huiyijiyao	会议纪要
+yuandaima	源代码
+qujianma	取件码
+youdiandu	有点堵
+duiqiyixia	对齐一下
+zhendefule	真的服了
+shijian	事件	触发|监听|点击
+jishi	即时	+
+luse	绿色	+
+lveguo	略过	+
+shurufa	输入法
+fang	方	这个|一个|解决
+# = 优先选择含此搭配的候选，若指定同音写法则补充一个候选
+zhejianshi	这件事	=
+najianshi	那件事	=
+naxiedifang	哪些地方	=
+shangwushidian	上午十点	=上午时点
+xiawushidian	下午十点	=下午时点
+zaoshangshidian	早上十点	=早上时点
+wanshangshidian	晚上十点	=晚上时点
+paoyibianceshi	跑一遍测试	=跑一边测试
+ceshizaihebing	测试再合并	=测试在合并

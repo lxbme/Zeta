@@ -34,15 +34,20 @@ impl SessionLexicon {
     /// preventing mistyped lowercase pinyin or English words from poisoning future Chinese input.
     pub fn observe_text_scoped(&mut self, text: &str, allow_plain_lowercase: bool) {
         let mut token = String::new();
-        for ch in text.chars() {
-            if ch.is_ascii_alphanumeric() || ch == '_' {
-                token.push(ch);
-            } else {
-                self.record_token(&token, allow_plain_lowercase);
-                token.clear();
+        // A client echoes every intermediate prefix of a URL. Learning those
+        // fragments as identifiers can later split "chakan" into "cha 看".
+        for word in text.split_whitespace().filter(|w| !is_address_or_path(w)) {
+            for ch in word.chars() {
+                if ch.is_ascii_alphanumeric() || ch == '_' {
+                    token.push(ch);
+                } else {
+                    self.record_token(&token, allow_plain_lowercase);
+                    token.clear();
+                }
             }
+            self.record_token(&token, allow_plain_lowercase);
+            token.clear();
         }
-        self.record_token(&token, allow_plain_lowercase);
     }
 
     fn record_token(&mut self, token: &str, allow_plain_lowercase: bool) {
@@ -390,6 +395,7 @@ impl ContextTracker {
             return matches!(
                 lower.as_str(),
                 "please"
+                    | "i"
                     | "should"
                     | "would"
                     | "could"
@@ -435,7 +441,7 @@ impl ContextTracker {
         trailing_en_words < 2
     }
 
-    fn line_before_active<'a>(&'a self, active_raw: &str) -> &'a str {
+    pub(crate) fn line_before_active<'a>(&'a self, active_raw: &str) -> &'a str {
         let line = self.line_buf.current_line();
         if !active_raw.is_empty() {
             line.strip_suffix(active_raw).unwrap_or(line)
@@ -469,7 +475,10 @@ impl ContextTracker {
         // camelCase / PascalCase with internal uppercase, UNLESS it is Chinese pinyin + Capitalized English
         // (e.g. `shangchuandaoGithub`, `dakaiVSCode`, `woxielegePythonjiaoben`).
         let has_upper_after_first = preedit.bytes().skip(1).any(|b| b.is_ascii_uppercase());
-        if has_upper_after_first && !lexicon.has_pinyin_case_boundary(preedit) {
+        if has_upper_after_first
+            && !lexicon.has_pinyin_case_boundary(preedit)
+            && lexicon.technical_parts(preedit).is_none()
+        {
             return true;
         }
         if self.app_category == AppCategory::Terminal && lexicon.is_cli_command(preedit) {
@@ -756,6 +765,25 @@ fn terminal_line_in_message_quote(line: &str) -> bool {
     in_double || in_single
 }
 
+/// Only the ASCII suffix belongs to the literal in e.g. 网址是example.com.
+fn is_address_or_path(word: &str) -> bool {
+    let token = word.rsplit(|c: char| !c.is_ascii()).next().unwrap_or("");
+    let host = token.split([':', '?', '#']).next().unwrap_or("");
+    token.contains('@')
+        || token.contains("://")
+        || token.contains('\\')
+        || (token.contains('/') && !token.starts_with("//") && !token.starts_with("/*"))
+        || (token.contains('+')
+            && token
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphanumeric))
+        || token.starts_with("localhost:")
+        || (host.as_bytes().first().is_some_and(u8::is_ascii_digit)
+            && host.parse::<std::net::Ipv4Addr>().is_ok())
+        || ((!token.starts_with('.') || token == word) && is_dot_code_or_filename(host))
+}
+
 /// Detects inline code contexts inside chat / markdown / comments so typing code snippets
 /// like `print("aaa")`, `foo.bar(1, 2)`, `std::vec::Vec`, `arr[0]`, `` `code` ``, or `https://...`
 /// stays uninterrupted half-width ASCII without full-width punctuation or spurious popups.
@@ -775,11 +803,9 @@ pub fn line_in_inline_code_expr(line: &str) -> bool {
     // 2. Active URL or member/path chain at end of line without trailing whitespace
     if !line.is_empty() && !line.ends_with(char::is_whitespace) {
         if let Some(last_word) = line.split_whitespace().last() {
-            if last_word.starts_with("http://")
-                || last_word.starts_with("https://")
-                || last_word.starts_with("file://")
-                || last_word.starts_with("ssh://")
-                || last_word.starts_with("git@")
+            if is_address_or_path(last_word)
+                || last_word.starts_with("--")
+                || (last_word.starts_with('-') && line.starts_with("sudo "))
             {
                 return true;
             }
@@ -791,11 +817,6 @@ pub fn line_in_inline_code_expr(line: &str) -> bool {
                     b.is_ascii_alphanumeric() || matches!(b, b'_' | b':' | b'-' | b'>' | b'.')
                 })
             {
-                return true;
-            }
-            // Dot-joined filename / domain / member chain or dotfile (`ZetaIME.app`, `zeta-ime.rs`, `foo.bar`, `.env`, `./`)
-            // Explicitly exclude semver / decimal numbers followed by pinyin or prose (`0.1.1banben`, `v0.1.1banben`, `2.0banben`).
-            if is_dot_code_or_filename(last_word) {
                 return true;
             }
         }
@@ -923,6 +944,18 @@ fn is_dot_code_or_filename(word: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn url_and_mail_prefixes_do_not_become_session_hotwords() {
+        let mut tracker = ContextTracker::default();
+        for text in ["https://cha", "nihao@gmail.com", "/home/user/ceshi"] {
+            tracker.reconcile_surrounding(Some(text));
+            tracker.observe_passthrough_char(' ');
+        }
+        for word in ["cha", "nihao", "gmail", "ceshi"] {
+            assert!(tracker.session_lexicon.lookup(word).is_none(), "{word}");
+        }
+    }
 
     #[test]
     fn print_aaa_comment_switches_mode_and_extracts_hotword() {
