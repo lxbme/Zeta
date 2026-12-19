@@ -67,7 +67,7 @@ Options:
   --core-only, --no-gui   Install core IME only (zero WebKit dependency)
   --with-gui              Require installing zeta-gui Desktop Control Center
   --prefix <dir>          Install prefix (default: ~/.local; use /usr/local for system-wide)
-  --version <tag>         Install a specific release tag (e.g. v0.2.0 or nightly; default: latest)
+  --version <tag>         Install a specific release tag (e.g. v0.2.1 or nightly; default: latest)
   --nightly               Install the latest daily nightly build from main (same as --version nightly)
   --mirror <url>          GitHub download mirror prefix (e.g. https://ghfast.top)
   --no-dict               Skip downloading rime-ice + wanxiang Chinese dictionaries
@@ -105,7 +105,7 @@ EOF
         shift 2
         ;;
       --version)
-        [[ $# -ge 2 ]] || die "--version requires a tag argument (e.g. v0.2.0)"
+        [[ $# -ge 2 ]] || die "--version requires a tag argument (e.g. v0.2.1)"
         ZETA_VERSION="$2"
         shift 2
         ;;
@@ -582,7 +582,7 @@ EOF
     fi
 
     if [[ -z "${tag}" || ! "${tag}" =~ ^v?[0-9A-Za-z._-]+$ ]]; then
-      die "Failed to resolve the latest Zeta release version. Specify one manually with --version v0.2.0 or configure --mirror."
+      die "Failed to resolve the latest Zeta release version. Specify one manually with --version v0.2.1 or configure --mirror."
     fi
     printf '%s' "${tag}"
   }
