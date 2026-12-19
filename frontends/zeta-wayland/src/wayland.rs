@@ -303,7 +303,7 @@ impl WaylandImeState {
                 } else {
                     self.show_popup(
                         &PopupContent::Candidates {
-                            preedit,
+                            composition: None,
                             candidates,
                             selected_index,
                             page_label: None,
@@ -742,6 +742,7 @@ impl WaylandImeState {
             EngineAction::UpdatePreedit {
                 revision,
                 preedit,
+                composition,
                 cursor,
                 candidates,
                 selected_index,
@@ -766,7 +767,7 @@ impl WaylandImeState {
                         && self.popup.theme.tab_picker_layout == TabPickerLayout::Grid;
                     self.show_popup(
                         &PopupContent::Candidates {
-                            preedit,
+                            composition,
                             candidates,
                             selected_index,
                             page_label,
@@ -800,7 +801,7 @@ impl WaylandImeState {
                     let (page_label, show_page_keys) = extract_page_info(hint.as_deref());
                     self.show_popup(
                         &PopupContent::Candidates {
-                            preedit: String::new(),
+                            composition: None,
                             candidates,
                             selected_index,
                             page_label,

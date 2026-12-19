@@ -14,6 +14,26 @@ pub struct PinyinCandidate {
 /// Platform-agnostic pinyin decoding backend (implemented by `zeta-rime` via `librime`).
 pub trait PinyinEngine: Send + Sync {
     fn query(&self, raw_pinyin: &str, limit: usize) -> Vec<PinyinCandidate>;
+    /// Full phrases and leading words for manual composition. Each Han character
+    /// consumes one syllable. Decoders with native prefix results can use one lookup.
+    fn query_words(&self, syllables: &[&str]) -> Vec<String> {
+        let mut words = Vec::new();
+        for count in (2..=syllables.len())
+            .rev()
+            .filter(|&n| n <= 4 || n == syllables.len())
+        {
+            words.extend(
+                self.query(&syllables[..count].concat(), 9)
+                    .into_iter()
+                    .map(|c| c.text)
+                    .filter(|text| {
+                        text.chars().count() == count && text.chars().all(crate::context::is_han)
+                    }),
+            );
+        }
+        words
+    }
+
     /// Character menu for one exact syllable. Never used during automatic decoding.
     fn query_characters(&self, syllable: &str) -> Vec<char> {
         if !crate::lexicon::is_pinyin_syllable(syllable) {

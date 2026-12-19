@@ -93,7 +93,7 @@ pub enum PopupContent {
         segments: Vec<CapsuleSegment>,
     },
     Candidates {
-        preedit: String,
+        composition: Option<String>,
         candidates: Vec<Candidate>,
         selected_index: usize,
         page_label: Option<String>,
@@ -1143,8 +1143,17 @@ pub fn render_capsule_argb(
     } else {
         base_pad_bottom
     };
+    // Manual composition is local to this popup. Keep the editor unchanged
+    // while moving through words, characters and pages.
+    let heading = match content {
+        PopupContent::Candidates { composition: Some(text), .. } =>
+            Some(make_layout(&mcr, &theme.font_family, theme.font_size, pango::Weight::Normal, text)),
+        _ => None,
+    };
+    let heading_h = if heading.is_some() { (ref_h + 9.0).ceil() } else { 0.0 };
+    let panel_w = heading.as_ref().map_or(panel_w, |lay| panel_w.max(lay.pixel_size().0 as f64 + 24.0));
     let logical_w = (panel_w + pad_x * 2.0).ceil() as i32;
-    let logical_h = (panel_h + pad_top + pad_bottom).ceil() as i32;
+    let logical_h = (panel_h + heading_h + pad_top + pad_bottom).ceil() as i32;
 
     // Render crisp 1:1 physical-pixel ARGB8888 surface at exact fractional scale
     let phys_w = ((logical_w as f64) * scale_f).ceil().max(1.0) as i32;
@@ -1162,7 +1171,15 @@ pub fn render_capsule_argb(
         let py = pad_top;
         let light = is_light_bg(theme.bg_rgba());
 
-        draw_macos_panel(&cr, px, py, panel_w, panel_h, theme, content)?;
+        draw_macos_panel(&cr, px, py, panel_w, panel_h + heading_h, theme, content)?;
+        if let Some(lay) = heading {
+            set_rgba(&cr, theme.text_rgba());
+            draw_text_on_baseline(&cr, &lay, px + 12.0, py + (heading_h - ref_h) / 2.0 + ref_baseline);
+            set_rgba(&cr, with_alpha(theme.muted_rgba(), 0.24));
+            cr.rectangle(px+1.0, py + heading_h - 1.0, panel_w - 2.0, 1.0);
+            cr.fill()?;
+        }
+        let py = py + heading_h;
 
         let row_cy = py + panel_h / 2.0;
         // Optical CJK + Latin shared baseline centered inside `pill_h`
@@ -1635,7 +1652,7 @@ mod tests {
         let (w2, h2, pw2, ph2, bytes2) = render_capsule_argb(
             &theme,
             &PopupContent::Candidates {
-                preedit: "huanyingnixiazaitiyan".into(),
+                composition: None,
                 candidates: vec![
                     Candidate {
                         text: "欢迎你下载体验".into(),
@@ -1696,7 +1713,7 @@ mod tests {
 
         for page_label in ["1/3", "12/25"] {
             let content = PopupContent::Candidates {
-                preedit: "fenyezhishiqi".into(),
+                composition: None,
                 candidates: candidates.clone(),
                 selected_index: 0,
                 page_label: Some(page_label.into()),
@@ -1819,7 +1836,7 @@ mod tests {
             .collect();
 
         let grid_content = PopupContent::Candidates {
-            preedit: String::new(),
+            composition: None,
             candidates: candidates.clone(),
             selected_index: 4,
             page_label: Some("1/2".into()),
@@ -1827,7 +1844,7 @@ mod tests {
             grid: true,
         };
         let row_content = PopupContent::Candidates {
-            preedit: "nihao".into(),
+            composition: None,
             candidates,
             selected_index: 4,
             page_label: Some("1/2".into()),
@@ -1840,6 +1857,13 @@ mod tests {
 
         assert_eq!(gbytes.len(), (gpw * gph * 4) as usize);
         assert!(gbytes.iter().any(|&b| b != 0));
+        for (mut content, height) in [(grid_content, gh), (row_content, rh)] {
+            if let PopupContent::Candidates { composition, .. } = &mut content {
+                *composition = Some("林  yu mo".into());
+            }
+            let (_, with_heading, _, _, _) = render_capsule_argb(&theme, &content, 120).unwrap();
+            assert!(with_heading > height);
+        }
         // 3×3 grid is much taller and narrower than a 9-item single-row horizontal bar.
         assert!(gh > rh * 2, "expected 3x3 grid height ({gh}) > 2x row height ({rh})");
         assert!(gw < rw, "expected 3x3 grid width ({gw}) < 9-item horizontal bar width ({rw})");
@@ -1898,7 +1922,7 @@ mod tests {
 
         let items = vec![
             PopupContent::Candidates {
-                preedit: "huan'ying'ni'xia'zai'ti'yan".into(),
+                composition: None,
                 candidates: ref_cands,
                 selected_index: 0,
                 page_label: Some("1/3".into()),

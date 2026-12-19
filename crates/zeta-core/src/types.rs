@@ -277,6 +277,9 @@ pub enum EngineAction {
     UpdatePreedit {
         revision: u64,
         preedit: String,
+        /// Only shown in the candidate panel. Never sent to the editor.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        composition: Option<String>,
         cursor: usize,
         candidates: Vec<Candidate>,
         selected_index: usize,

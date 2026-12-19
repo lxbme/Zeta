@@ -247,7 +247,7 @@ impl ZetaEngine {
     }
 
     pub fn is_stream_picker_active(&self) -> bool {
-        self.stream_picker_active || (self.syllable_picker.is_some() && !self.stream_word.is_empty())
+        self.stream_picker_active || (self.syllable_picker.is_some() && self.preedit.is_empty())
     }
 
     pub fn effective_input_mode(&self) -> InputMode {
@@ -681,7 +681,10 @@ impl ZetaEngine {
 
         // Post-replace Tab homophone cycling + visible candidate picker (within cycle window)
         if self.stream_word.is_empty() && self.toggle_lang_combo.matches(event) {
-            if let Some(action) = self.try_cycle_stream_alternative(1) {
+            if let Some(action) = self
+                .try_open_committed_picker()
+                .or_else(|| self.try_cycle_stream_alternative(1))
+            {
                 return action;
             }
             return EngineAction::PassThrough {
@@ -1125,6 +1128,7 @@ impl ZetaEngine {
 
         Some(EngineAction::UpdatePreedit {
             revision: rev,
+            composition: None,
             preedit: String::new(),
             cursor: 0,
             candidates: page_cands,
@@ -1218,7 +1222,7 @@ impl ZetaEngine {
     fn apply_stream_alternative_index(
         &mut self,
         target_idx: usize,
-        keep_picker_open: bool,
+        assembled: bool,
     ) -> Option<EngineAction> {
         let last = self.last_commit.as_mut()?;
         if target_idx >= last.alternatives.len() {
@@ -1259,10 +1263,6 @@ impl ZetaEngine {
         last.trailing_punct = new_trailing;
         last.timestamp = Instant::now();
 
-        let (page_cands, page_rel_idx, page_num, total_pages) =
-            slice_candidate_page(&last.alternatives, target_idx);
-        let total_alts = last.alternatives.len();
-
         // Update tail of semantic window & record instant 30-min session correction (`予以` -> `语义`)!
         if let Some(tok) = self.semantic_window.back_mut() {
             if tok.raw_input.eq_ignore_ascii_case(&raw_clone) {
@@ -1271,30 +1271,18 @@ impl ZetaEngine {
                 tok.trailing_punct = new_trailing;
             }
         }
-        self.record_session_correction(&raw_clone, &next_cand.text, next_cand.lang);
-        self.stream_picker_active = keep_picker_open;
+        self.remember_session_choice(&raw_clone, &next_cand.text, next_cand.lang, assembled);
+        self.stream_picker_active = false;
         self.bump_revision();
-
-        let hint = if keep_picker_open {
-            Some(format!(
-                "[选词 {}/{} · 第{}/{}页] 1-9直选 · -/=翻页 · Tab下一个",
-                target_idx + 1,
-                total_alts,
-                page_num,
-                total_pages
-            ))
-        } else {
-            Some(format!("已选 {} (本轮已记住)", next_cand.text))
-        };
 
         Some(EngineAction::Commit {
             text: next_text,
             delete_before_chars: prev_chars,
             mode_badge: self.mode_badge(),
             is_undo_flip: false,
-            hint,
-            candidates: if keep_picker_open { page_cands } else { Vec::new() },
-            selected_index: if keep_picker_open { page_rel_idx } else { 0 },
+            hint: Some(format!("已选 {} (本轮已记住)", next_cand.text)),
+            candidates: Vec::new(),
+            selected_index: 0,
             semantic_trigger: None,
         })
     }
@@ -1338,6 +1326,7 @@ impl ZetaEngine {
             }
             return Some(EngineAction::UpdatePreedit {
                 revision: self.bump_revision(),
+                composition: None,
                 preedit: String::new(),
                 cursor: 0,
                 candidates: Vec::new(),
@@ -1351,6 +1340,7 @@ impl ZetaEngine {
             self.stream_picker_active = false;
             return Some(EngineAction::UpdatePreedit {
                 revision: self.bump_revision(),
+                composition: None,
                 preedit: String::new(),
                 cursor: 0,
                 candidates: Vec::new(),
@@ -1502,6 +1492,7 @@ impl ZetaEngine {
                 self.clear_active_composition();
                 return EngineAction::UpdatePreedit {
                     revision: self.bump_revision(),
+                    composition: None,
                     preedit: String::new(),
                     cursor: 0,
                     candidates: Vec::new(),
@@ -1517,6 +1508,7 @@ impl ZetaEngine {
                     self.clear_active_composition();
                     return EngineAction::UpdatePreedit {
                         revision: self.bump_revision(),
+                        composition: None,
                         preedit: String::new(),
                         cursor: 0,
                         candidates: Vec::new(),
@@ -2203,7 +2195,11 @@ impl ZetaEngine {
 
     fn build_semantic_trigger(&self) -> Option<SemanticVerifyTrigger> {
         let sv = &self.config.llm.semantic_verifier;
-        if !sv.enabled || sv.profile == "disabled" || self.ctx.sub_mode.is_pass_through() {
+        if !sv.enabled || sv.profile == "disabled" || self.ctx.sub_mode.is_pass_through()
+            || self.semantic_window.back().is_some_and(|token| {
+                self.is_assembled_word(&token.raw_input, &token.committed_text)
+            })
+        {
             return None;
         }
         let max_edit = sv.max_editable_tokens.clamp(1, 5);
@@ -2253,7 +2249,11 @@ impl ZetaEngine {
         }
         let pos = self.semantic_window.iter().position(|t| t.id == token_id)?;
         let target = &self.semantic_window[pos];
-        if target.committed_text == clean || !target.candidates.iter().any(|c| c == &clean) {
+        if self.syllable_picker.is_some()
+            || self.is_assembled_word(&target.raw_input, &target.committed_text)
+            || target.committed_text == clean
+            || !target.candidates.iter().any(|c| c == &clean)
+        {
             return None;
         }
         // Hard safety guard: never allow pure-CJK length collapse (e.g. `一键撤回` -> `一键`)
@@ -2623,6 +2623,7 @@ impl ZetaEngine {
         };
         EngineAction::UpdatePreedit {
             revision: self.revision,
+            composition: None,
             preedit: self.preedit.clone(),
             cursor: self.preedit.len(),
             candidates: page_cands,

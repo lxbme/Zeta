@@ -121,6 +121,9 @@ pub struct RimePinyinEngine {
     session: Mutex<usize>,
     schema: String,
     bigrams: Option<PinyinBigrams>,
+    // This session only previews candidates. Cache the static character lists
+    // by valid syllable, never a user's composition or selected phrase.
+    character_cache: Mutex<HashMap<String, Vec<char>>>,
 }
 
 // librime session access is serialized through `self.session: Mutex<usize>`.
@@ -178,6 +181,7 @@ impl RimePinyinEngine {
         Ok(Self {
             session: Mutex::new(session),
             schema: schema_id.to_string(),
+            character_cache: Mutex::default(),
             bigrams: std::fs::read_to_string(shared_data_dir.join("cn_dicts/base.dict.yaml"))
                 .ok()
                 .map(|data| PinyinBigrams::from_dictionary(&data)),
@@ -206,9 +210,36 @@ impl PinyinEngine for RimePinyinEngine {
         self.bigrams.as_ref()
     }
 
+    fn query_words(&self, syllables: &[&str]) -> Vec<String> {
+        let Ok(session) = self.session.lock() else {
+            return Vec::new();
+        };
+        // Respect explicit boundaries (xi'an vs xian). Keep partial candidates
+        // intact instead of synthesizing a completion as automatic decoding does.
+        query_raw(*session, &syllables.join("'"), 36)
+            .into_iter()
+            .filter(|item| {
+                let count = item.text.chars().count();
+                if !(2..=syllables.len()).contains(&count) || !is_pure_cjk(&item.text) {
+                    return false;
+                }
+                let tail = item.remaining.as_deref().unwrap_or_default();
+                tail.chars()
+                    .filter(char::is_ascii_alphabetic)
+                    .eq(syllables[count..].iter().flat_map(|s| s.chars()))
+            })
+            .map(|item| item.text)
+            .collect()
+    }
+
     fn query_characters(&self, syllable: &str) -> Vec<char> {
         if !zeta_core::lexicon::is_pinyin_syllable(syllable) {
             return Vec::new();
+        }
+        if let Ok(cache) = self.character_cache.lock()
+            && let Some(chars) = cache.get(syllable)
+        {
+            return chars.clone();
         }
         let Ok(session) = self.session.lock() else {
             return Vec::new();
@@ -216,12 +247,18 @@ impl PinyinEngine for RimePinyinEngine {
         // Do not complete partial prefixes or mix in predicted phrases.
         let items = query_raw(*session, syllable, CHARACTER_SCAN_LIMIT);
         drop(session);
-        unique_characters(
+        let chars = unique_characters(
             items
                 .into_iter()
                 .filter(|item| item.remaining.is_none())
                 .map(|item| item.text),
-        )
+        );
+        if !chars.is_empty()
+            && let Ok(mut cache) = self.character_cache.lock()
+        {
+            cache.insert(syllable.to_owned(), chars.clone());
+        }
+        chars
     }
 
     fn query(&self, raw_pinyin: &str, limit: usize) -> Vec<PinyinCandidate> {
@@ -448,6 +485,9 @@ mod tests {
             "all candidates for `yijianchehui` must cover full 4-char input: {cands3:?}"
         );
 
+        let words = engine.query_words(&["ni", "hao", "ma"]);
+        assert!(words.iter().any(|word| word == "你好"), "{words:?}");
+        assert!(words.iter().any(|word| word == "你好吗"), "{words:?}");
         let characters = engine.query_characters("yu");
         assert!(characters.len() > 48, "expected deep character results");
         assert_eq!(
@@ -455,6 +495,8 @@ mod tests {
             characters.len()
         );
         assert!(engine.query_characters("nihao").is_empty());
+        assert_eq!(engine.query_characters("yu"), characters);
+        assert_eq!(engine.character_cache.lock().unwrap().len(), 1);
 
         drop(engine);
         let _ = std::fs::remove_dir_all(&user);

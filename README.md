@@ -254,8 +254,9 @@ Shortcut settings in `~/.config/zeta/config.toml` reload automatically.
 | Shortcut | Action |
 | :--- | :--- |
 | `Space` / Punctuation | In `stream_replace`, keeps English/code untouched and replaces Chinese/mixed spans in-place |
-| `Tab` before Space | In `stream_replace`, pick one character per syllable of the full lowercase pinyin you typed. Use `Shift+Tab` in `preedit_popup` or when the spelling is also an English word. |
-| `Tab` | Opens the 9-item homophone picker after replacement (`1`–`9` select, `-`/`=` paginate), or toggles candidate language in popup mode |
+| `Tab` | In `stream_replace`, open local phrase, word and character choices while typing full lowercase pinyin or just after conversion. Selecting a prefix keeps the remaining syllables available. In `preedit_popup`, Tab switches languages. |
+| `Shift+Tab` | Open the same manual picker in `preedit_popup` or when the spelling matches an English word. |
+| In the picker | Select with `1`–`9` or `Space`, page with `-` / `=`, undo one selection with `Backspace`, or cancel with `Esc`. Only the completed text reaches the editor. |
 | `Alt+Backspace` | **Undo & Flip**: reverts the last replacement back to raw ASCII English (or flips language) and records gentle feedback |
 | `Alt+Return` | Accepts an asynchronous L3 semantic correction suggestion in-place |
 | `Return` | Commits raw ASCII English immediately in `preedit_popup` mode |
