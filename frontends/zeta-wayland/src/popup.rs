@@ -678,6 +678,17 @@ fn draw_text_on_baseline(cr: &Context, lay: &pango::Layout, x: f64, baseline_y: 
     pangocairo::functions::show_layout(cr, lay);
 }
 
+// Index digits are smaller than the Han characters. Align their visible
+// ink with the middle of the selection pill, regardless of font ascenders.
+fn draw_optically_centered(cr: &Context, layout: &pango::Layout, x: f64, cy: f64) {
+    let ink = layout.pixel_extents().0;
+    cr.move_to(
+        x - ink.x() as f64,
+        cy - ink.y() as f64 - ink.height() as f64 / 2.0,
+    );
+    pangocairo::functions::show_layout(cr, layout);
+}
+
 /// Draws an SF-Symbol-inspired crisp vector icon inside a uniform `20x20` optical squircle slot.
 fn draw_icon_badge(cr: &Context, x: f64, center_y: f64, icon: BadgeIcon, color: Rgba, light: bool) {
     let top = center_y - ICON_BOX / 2.0;
@@ -950,8 +961,62 @@ pub fn render_capsule_argb(
     let pill_h = (ref_h + 6.0).max(28.0).round();
     let seg_gap = theme.item_gap.clamp(5.0, 12.0);
     let cell_pad_x = 9.0;
-    let cell_num_gap = 4.0;
+    let cell_num_gap = 5.0;
     let cell_gap = 3.0;
+    let gutter = inset + cell_pad_x;
+
+    // Measure once and draw the same layouts. A common number slot keeps
+    // the text column aligned even when the font has proportional digits.
+    let mut cells = Vec::new();
+    let mut heading = None;
+    let mut heading_page = None;
+    let mut index_w = 0.0_f64;
+    let mut cols = 1;
+    let mut min_col_w = 64.0;
+    if let PopupContent::Candidates {
+        composition,
+        candidates,
+        page_label,
+        grid,
+        ..
+    } = content
+    {
+        let layout = |text: &str, size| {
+            make_layout(&mcr, &theme.font_family, size, pango::Weight::Normal, text)
+        };
+        cols = candidates.len().clamp(1, 3);
+        for (i, c) in candidates.iter().enumerate() {
+            let number = layout(&(i + 1).to_string(), theme.badge_font_size);
+            index_w = index_w.max(number.pixel_size().0 as f64);
+            cells.push((number, layout(&c.text, theme.font_size)));
+        }
+        if let Some(text) = composition {
+            heading = Some(layout(text, theme.font_size));
+            let (_, pages) = parse_page_fraction(page_label.as_deref());
+            if pages > 1 {
+                heading_page = page_label.as_ref().map(|label| {
+                    let page = layout(label, theme.badge_font_size);
+                    let digits = "8".repeat(pages.to_string().len());
+                    let reference = layout(&format!("{digits}/{digits}"), theme.badge_font_size);
+                    let width = reference.pixel_size().0.max(page.pixel_size().0) as f64;
+                    (page, width)
+                });
+                if *grid {
+                    // The last page may have only one or two entries. Keep
+                    // their positions instead of stretching them across the row.
+                    cols = 3;
+                    min_col_w = (2.0 * gutter
+                        + index_w
+                        + cell_num_gap
+                        + layout("汉汉汉", theme.font_size).pixel_size().0 as f64)
+                        .ceil();
+                }
+            }
+        }
+    }
+    let cell_width = |text: &pango::Layout, pad: f64| {
+        pad * 2.0 + index_w + cell_num_gap + text.pixel_size().0 as f64
+    };
 
     let (panel_w, panel_h) = match content {
         PopupContent::Voice(voice) => voice.measure(&mcr, theme),
@@ -1029,70 +1094,28 @@ pub fn render_capsule_argb(
         } => {
             if *grid {
                 // 3×3 nine-grid (`九宫格`) for StreamReplace Tab candidate picker
-                let cols = candidates.len().clamp(1, 3);
                 let rows = candidates.len().div_ceil(cols).max(1);
-                let grid_pad_x = 10.0;
                 let row_h = (ref_h + 10.0).max(32.0).round();
-                let mut max_cell_w = 64.0f64;
-                for (idx, c) in candidates.iter().enumerate() {
-                    let num_str = format!("{}", idx + 1);
-                    let num_lay = make_layout(
-                        &mcr,
-                        &theme.font_family,
-                        theme.badge_font_size,
-                        pango::Weight::Normal,
-                        &num_str,
-                    );
-                    let txt_lay = make_layout(
-                        &mcr,
-                        &theme.font_family,
-                        theme.font_size,
-                        pango::Weight::Normal,
-                        &c.text,
-                    );
-                    let cw = grid_pad_x * 2.0
-                        + num_lay.pixel_size().0 as f64
-                        + cell_num_gap
-                        + txt_lay.pixel_size().0 as f64;
-                    max_cell_w = max_cell_w.max(cw);
-                }
-                let col_w = max_cell_w.ceil();
+                let col_w = cells
+                    .iter()
+                    .map(|(_, text)| cell_width(text, gutter))
+                    .fold(min_col_w, f64::max)
+                    .ceil();
                 let pw = (col_w * cols as f64).clamp(96.0, 2400.0).ceil();
                 let ph = (row_h * rows as f64).ceil();
                 (pw, ph)
             } else {
                 // 1:1 macOS Native Horizontal Candidate Bar:
                 // Starts directly at `inset` (4px) so candidate #1's blue pill nests concentrically!
-                let mut inner_w = 0.0;
-                for (idx, c) in candidates.iter().enumerate() {
-                    let num_str = format!("{}", idx + 1);
-                    let num_lay = make_layout(
-                        &mcr,
-                        &theme.font_family,
-                        theme.badge_font_size,
-                        pango::Weight::Normal,
-                        &num_str,
-                    );
-                    let txt_lay = make_layout(
-                        &mcr,
-                        &theme.font_family,
-                        theme.font_size,
-                        pango::Weight::Normal,
-                        &c.text,
-                    );
-                    let cell_w = cell_pad_x * 2.0
-                        + num_lay.pixel_size().0 as f64
-                        + cell_num_gap
-                        + txt_lay.pixel_size().0 as f64;
-                    if idx > 0 {
-                        inner_w += cell_gap;
-                    }
-                    inner_w += cell_w;
-                }
+                let mut inner_w = cells
+                    .iter()
+                    .map(|(_, text)| cell_width(text, cell_pad_x))
+                    .sum::<f64>()
+                    + cell_gap * cells.len().saturating_sub(1) as f64;
                 // Only render the functional multi-page indicator (`‹ 1/3 ›`) when there are >1 pages;
                 // on single-page bars keep clean symmetric concentric inset with zero dead icons.
                 let (_, total_pages) = parse_page_fraction(page_label.as_deref());
-                let show_pager = *show_page_keys || total_pages > 1;
+                let show_pager = heading_page.is_none() && (*show_page_keys || total_pages > 1);
                 if show_pager {
                     let lbl = page_label.as_deref().unwrap_or("1/2");
                     let p_lay = make_layout(
@@ -1120,15 +1143,16 @@ pub fn render_capsule_argb(
         }
     };
 
-    let has_floating_dots = matches!(
-        content,
-        PopupContent::Candidates {
-            page_label,
-            show_page_keys,
-            grid: true,
-            ..
-        } if *show_page_keys || parse_page_fraction(page_label.as_deref()).1 > 1
-    );
+    let has_floating_dots = heading_page.is_none()
+        && matches!(
+            content,
+            PopupContent::Candidates {
+                page_label,
+                show_page_keys,
+                grid: true,
+                ..
+            } if *show_page_keys || parse_page_fraction(page_label.as_deref()).1 > 1
+        );
     let (pad_x, pad_top, base_pad_bottom) = if theme.shadow {
         (SHADOW_PAD_X, SHADOW_PAD_TOP, SHADOW_PAD_BOTTOM)
     } else {
@@ -1145,13 +1169,19 @@ pub fn render_capsule_argb(
     };
     // Manual composition is local to this popup. Keep the editor unchanged
     // while moving through words, characters and pages.
-    let heading = match content {
-        PopupContent::Candidates { composition: Some(text), .. } =>
-            Some(make_layout(&mcr, &theme.font_family, theme.font_size, pango::Weight::Normal, text)),
-        _ => None,
+    let heading_h = if heading.is_some() {
+        (ref_h + 9.0).ceil()
+    } else {
+        0.0
     };
-    let heading_h = if heading.is_some() { (ref_h + 9.0).ceil() } else { 0.0 };
-    let panel_w = heading.as_ref().map_or(panel_w, |lay| panel_w.max(lay.pixel_size().0 as f64 + 24.0));
+    let panel_w = heading.as_ref().map_or(panel_w, |lay| {
+        // Reserve both digits even on page one, so crossing 9 -> 10
+        // cannot change the width of the panel.
+        let page_space = heading_page
+            .as_ref()
+            .map_or(0.0, |(_, width)| width + 2.0 * CHEVRON_W + 24.0);
+        panel_w.max((lay.pixel_size().0 as f64 + 2.0 * gutter + page_space).ceil())
+    });
     let logical_w = (panel_w + pad_x * 2.0).ceil() as i32;
     let logical_h = (panel_h + heading_h + pad_top + pad_bottom).ceil() as i32;
 
@@ -1173,10 +1203,21 @@ pub fn render_capsule_argb(
 
         draw_macos_panel(&cr, px, py, panel_w, panel_h + heading_h, theme, content)?;
         if let Some(lay) = heading {
+            let cy = py + heading_h / 2.0;
             set_rgba(&cr, theme.text_rgba());
-            draw_text_on_baseline(&cr, &lay, px + 12.0, py + (heading_h - ref_h) / 2.0 + ref_baseline);
+            draw_optically_centered(&cr, &lay, px + gutter, cy);
+            if let Some((page, width)) = &heading_page {
+                let x = px + panel_w - gutter - CHEVRON_W;
+                let left = x - 4.0 - width;
+                let label_x = left + (width - page.pixel_extents().0.width() as f64) / 2.0;
+                let color = theme.muted_rgba();
+                draw_page_chevron(&cr, left - CHEVRON_W - 4.0, cy, false, color);
+                set_rgba(&cr, color);
+                draw_optically_centered(&cr, page, label_x, cy);
+                draw_page_chevron(&cr, x, cy, true, color);
+            }
             set_rgba(&cr, with_alpha(theme.muted_rgba(), 0.24));
-            cr.rectangle(px+1.0, py + heading_h - 1.0, panel_w - 2.0, 1.0);
+            cr.rectangle(px + 1.0, py + heading_h - 1.0, panel_w - 2.0, 1.0);
             cr.fill()?;
         }
         let py = py + heading_h;
@@ -1324,11 +1365,9 @@ pub fn render_capsule_argb(
                 ..
             } => {
                 let (cur_page, total_pages) = parse_page_fraction(page_label.as_deref());
-                let show_pager = *show_page_keys || total_pages > 1;
+                let show_pager = heading_page.is_none() && (*show_page_keys || total_pages > 1);
                 if *grid {
-                    let cols = candidates.len().clamp(1, 3);
                     let rows = candidates.len().div_ceil(cols).max(1);
-                    let grid_pad_x = 10.0;
                     let row_h = (ref_h + 10.0).max(32.0).round();
                     let col_w = panel_w / (cols as f64);
                     let grid_h = row_h * (rows as f64);
@@ -1387,7 +1426,7 @@ pub fn render_capsule_argb(
                     cr.restore()?;
 
                     // Draw candidate number + word in each grid cell
-                    for (idx, cand) in candidates.iter().enumerate() {
+                    for (idx, (num_lay, txt_lay)) in cells.iter().enumerate() {
                         let selected = idx == *selected_index;
                         let r = idx / cols;
                         let c = idx % cols;
@@ -1396,30 +1435,13 @@ pub fn render_capsule_argb(
                         let cell_cy = cell_y + row_h / 2.0;
                         let cell_baseline_y = cell_cy - ref_h / 2.0 + ref_baseline - 0.8;
 
-                        let num_str = format!("{}", idx + 1);
-                        let num_lay = make_layout(
-                            &cr,
-                            &theme.font_family,
-                            theme.badge_font_size,
-                            pango::Weight::Normal,
-                            &num_str,
-                        );
-                        let txt_lay = make_layout(
-                            &cr,
-                            &theme.font_family,
-                            theme.font_size,
-                            pango::Weight::Normal,
-                            &cand.text,
-                        );
-                        let nw = num_lay.pixel_size().0 as f64;
-
                         let num_col = if selected {
                             with_alpha(theme.accent_text_rgba(), 0.88)
                         } else {
                             theme.muted_rgba()
                         };
                         set_rgba(&cr, num_col);
-                        draw_text_on_baseline(&cr, &num_lay, cell_x + grid_pad_x, cell_baseline_y);
+                        draw_optically_centered(&cr, num_lay, cell_x + gutter, cell_cy);
 
                         let txt_col = if selected {
                             theme.accent_text_rgba()
@@ -1429,8 +1451,8 @@ pub fn render_capsule_argb(
                         set_rgba(&cr, txt_col);
                         draw_text_on_baseline(
                             &cr,
-                            &txt_lay,
-                            cell_x + grid_pad_x + nw + cell_num_gap,
+                            txt_lay,
+                            cell_x + gutter + index_w + cell_num_gap,
                             cell_baseline_y,
                         );
                     }
@@ -1453,48 +1475,23 @@ pub fn render_capsule_argb(
                     // Exact concentric starting x = px + inset (matches top/bottom inset = 4px!)
                     let mut x = px + inset;
 
-                    for (idx, cand) in candidates.iter().enumerate() {
+                    for (idx, (num_lay, txt_lay)) in cells.iter().enumerate() {
                         let selected = idx == *selected_index;
-                        let num_str = format!("{}", idx + 1);
-                        let num_lay = make_layout(
-                            &cr,
-                            &theme.font_family,
-                            theme.badge_font_size,
-                            pango::Weight::Normal,
-                            &num_str,
-                        );
-                        let txt_lay = make_layout(
-                            &cr,
-                            &theme.font_family,
-                            theme.font_size,
-                            pango::Weight::Normal,
-                            &cand.text,
-                        );
-                        let nw = num_lay.pixel_size().0 as f64;
-                        let tw = txt_lay.pixel_size().0 as f64;
-                        let cell_w = cell_pad_x * 2.0 + nw + cell_num_gap + tw;
+                        let cell_w = cell_width(txt_lay, cell_pad_x);
 
                         if selected {
-                            draw_rounded_rect(
-                                &cr,
-                                x,
-                                py + inset,
-                                cell_w,
-                                pill_h,
-                                inner_radius,
-                            );
+                            draw_rounded_rect(&cr, x, py + inset, cell_w, pill_h, inner_radius);
                             set_rgba(&cr, theme.accent_rgba());
                             cr.fill()?;
                         }
 
-                        // Candidate index & text on the exact same optical baseline
                         let num_col = if selected {
                             with_alpha(theme.accent_text_rgba(), 0.88)
                         } else {
                             theme.muted_rgba()
                         };
                         set_rgba(&cr, num_col);
-                        draw_text_on_baseline(&cr, &num_lay, x + cell_pad_x, baseline_y);
+                        draw_optically_centered(&cr, num_lay, x + cell_pad_x, row_cy);
 
                         let txt_col = if selected {
                             theme.accent_text_rgba()
@@ -1504,8 +1501,8 @@ pub fn render_capsule_argb(
                         set_rgba(&cr, txt_col);
                         draw_text_on_baseline(
                             &cr,
-                            &txt_lay,
-                            x + cell_pad_x + nw + cell_num_gap,
+                            txt_lay,
+                            x + cell_pad_x + index_w + cell_num_gap,
                             baseline_y,
                         );
 
@@ -1817,23 +1814,69 @@ mod tests {
     }
 
     #[test]
+    fn manual_pages_keep_columns_and_page_numbers_aligned() {
+        let mut theme = ThemeConfig::preset("macos-light");
+        theme.font_family = "DejaVu Sans".into();
+        let render = |grid, label: &str, words: &[&str], scale| {
+            let content = PopupContent::Candidates {
+                composition: Some("林  yu mo".into()),
+                candidates: words
+                    .iter()
+                    .map(|word| Candidate {
+                        text: (*word).into(),
+                        raw_input: "yu".into(),
+                        lang: CandidateLang::Chinese,
+                        score: 1.0,
+                        source: CandidateSource::Rime,
+                        comment: None,
+                    })
+                    .collect(),
+                selected_index: 0,
+                page_label: Some(label.into()),
+                show_page_keys: true,
+                grid,
+            };
+            let (w, h, _, _, _) = render_capsule_argb(&theme, &content, scale).unwrap();
+            (w, h)
+        };
+        let chars = ["于", "雨", "与", "玉", "语", "予", "余", "育", "域"];
+        for scale in [120, 150, 160, 180, 240] {
+            for grid in [false, true] {
+                assert_eq!(
+                    render(grid, "1/14", &chars, scale),
+                    render(grid, "10/14", &chars, scale)
+                );
+            }
+            let first = render(
+                true,
+                "1/14",
+                &["雨墨", "玉墨", "语", "予", "余", "育", "域", "于", "雨"],
+                scale,
+            );
+            assert_eq!(first.0, render(true, "14/14", &["钰", "裕"], scale).0);
+        }
+    }
+
+    #[test]
     fn renders_nine_grid_picker_for_stream_tab_candidates() {
         let mut theme = ThemeConfig::preset("macos-light");
         theme.shadow = false;
         theme.border_radius = 5.0;
 
-        let candidates: Vec<Candidate> = ["你好", "拟好", "泥好", "妮好", "尼好", "逆好", "匿好", "腻好", "nihao"]
-            .iter()
-            .enumerate()
-            .map(|(i, w)| Candidate {
-                text: (*w).into(),
-                raw_input: "nihao".into(),
-                lang: CandidateLang::Chinese,
-                score: 1.0 - (i as f32) * 0.05,
-                source: CandidateSource::Rime,
-                comment: None,
-            })
-            .collect();
+        let candidates: Vec<Candidate> = [
+            "你好", "拟好", "泥好", "妮好", "尼好", "逆好", "匿好", "腻好", "nihao",
+        ]
+        .iter()
+        .enumerate()
+        .map(|(i, w)| Candidate {
+            text: (*w).into(),
+            raw_input: "nihao".into(),
+            lang: CandidateLang::Chinese,
+            score: 1.0 - (i as f32) * 0.05,
+            source: CandidateSource::Rime,
+            comment: None,
+        })
+        .collect();
 
         let grid_content = PopupContent::Candidates {
             composition: None,
