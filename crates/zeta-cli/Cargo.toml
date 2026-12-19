@@ -19,3 +19,7 @@ zeta-core = { path = "../zeta-core" }
 zeta-protocol = { path = "../zeta-protocol", features = ["tokio-ipc"] }
 zeta-rime = { path = "../zeta-rime", optional = true }
 zeta-llm = { path = "../zeta-llm" }
+
+[[example]]
+name = "long_pinyin"
+required-features = ["rime"]
