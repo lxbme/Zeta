@@ -7,6 +7,7 @@ pub mod lexicon;
 pub mod memory;
 pub mod models;
 pub mod pinyin;
+mod spelling;
 pub mod telemetry;
 pub mod theme;
 pub mod types;

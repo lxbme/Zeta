@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use crate::config::{InputMode, KeyCombo, ZetaConfig};
 use crate::context::{ContextTracker, is_cjk};
-use crate::hybrid::fuse_candidates;
+use crate::hybrid::{fuse_candidates, fuse_with_search};
 use crate::lexicon::EnglishLexicon;
 use crate::memory::MemoryStore;
 use crate::pinyin::PinyinEngine;
@@ -89,6 +89,7 @@ pub struct ZetaEngine {
     preedit: String,
     /// Active on-screen ASCII word being silently tracked (used in `StreamReplace` mode).
     stream_word: String,
+    spelling: crate::spelling::SpellingSearch,
     /// Only true immediately after a client `reset()` so we rehydrate mid-word resets
     /// (Electron/Wayland) WITHOUT ever gluing a previous line's trailing ASCII word across Return/Commit!
     needs_stream_rehydrate: bool,
@@ -165,6 +166,7 @@ impl ZetaEngine {
             last_adapted_punct: None,
             preedit: String::new(),
             stream_word: String::new(),
+            spelling: Default::default(),
             needs_stream_rehydrate: false,
             candidates: Vec::new(),
             selected_index: 0,
@@ -322,6 +324,7 @@ impl ZetaEngine {
     }
 
     fn clear_active_composition(&mut self) {
+        self.spelling.reset();
         self.preedit.clear();
         self.stream_word.clear();
         self.candidates.clear();
@@ -868,7 +871,7 @@ impl ZetaEngine {
         }
 
         let forced_lang = self.check_retype_forced_lang(&raw);
-        let mut fusion = fuse_candidates(
+        let mut fusion = fuse_with_search(
             &raw,
             &self.ctx,
             self.pinyin.as_ref(),
@@ -876,6 +879,7 @@ impl ZetaEngine {
             &self.memory,
             &self.config.lexicon,
             forced_lang,
+            &mut self.spelling,
         );
         self.apply_deleted_text_demotion(&raw, &mut fusion.candidates);
         self.apply_session_correction_boost(&raw, &mut fusion.candidates);
@@ -1687,7 +1691,7 @@ impl ZetaEngine {
             return self.make_update_action(None);
         }
 
-        let mut fusion = fuse_candidates(
+        let mut fusion = fuse_with_search(
             &raw,
             &self.ctx,
             self.pinyin.as_ref(),
@@ -1695,6 +1699,7 @@ impl ZetaEngine {
             &self.memory,
             &self.config.lexicon,
             forced_lang,
+            &mut self.spelling,
         );
         self.apply_deleted_text_demotion(&raw, &mut fusion.candidates);
         self.apply_session_correction_boost(&raw, &mut fusion.candidates);
@@ -1856,6 +1861,9 @@ impl ZetaEngine {
     ) {
         if raw_input.is_empty() || preferred_text.is_empty() {
             return;
+        }
+        if preferred_lang == CandidateLang::Chinese {
+            self.spelling.learn(raw_input, preferred_text);
         }
         let key = raw_input.to_ascii_lowercase();
         let in_chinese_prose = self.ctx.is_chinese_prose_context_before(preferred_text);
@@ -2390,7 +2398,11 @@ impl ZetaEngine {
         is_rewrite: bool,
     ) -> Option<EngineAction> {
         let active = self.active_raw().to_string();
-        if revision != self.revision || active.is_empty() || chosen_text.trim().is_empty() {
+        if revision != self.revision
+            || self.selected_index != 0
+            || active.is_empty()
+            || chosen_text.trim().is_empty()
+        {
             return None;
         }
         let clean = chosen_text.trim().to_string();
@@ -4162,5 +4174,75 @@ mod tests {
         assert_eq!(e2.stream_picker_cursor, 0);
         let _ = e2.handle_stream_picker_key(&up);
         assert_eq!(e2.stream_picker_cursor, 1);
+    }
+
+    struct SentencePinyin;
+    impl PinyinEngine for SentencePinyin {
+        fn name(&self) -> &'static str {
+            "sentence-fixture"
+        }
+        fn query(&self, raw: &str, _: usize) -> Vec<crate::PinyinCandidate> {
+            let text = match raw {
+                "woxiangmingtianxiawuquchaoshi" => "我想明天下午去超市",
+                "woxiangmingtianxaiwuquchaoshi" => "我想明天西爱五去超市",
+                _ => return vec![],
+            };
+            vec![crate::PinyinCandidate {
+                text: text.into(),
+                comment: None,
+                score: 0.95,
+            }]
+        }
+    }
+
+    #[test]
+    fn long_typo_survives_fusion_and_triggers_chinese_reranking() {
+        for mode in [InputMode::PreeditPopup, InputMode::StreamReplace] {
+            let mut e = writing_engine(mode);
+            e.pinyin = Arc::new(SentencePinyin);
+            e.config.llm.active_profile = "local_llamacpp".into();
+            e.set_window(WindowInfo {
+                app_class: "obsidian".into(),
+                app_title: "note".into(),
+            });
+            let raw = "woxiangmingtianxaiwuquchaoshi";
+            type_str(&mut e, &raw[..raw.len() - 1]);
+            let action = e.process_key(&KeyEvent::from_char('i'), None);
+            let want = "我想明天下午去超市";
+            assert!(
+                e.candidates()
+                    .iter()
+                    .any(|c| c.text == want && c.raw_input == raw)
+            );
+            assert!(e.candidates().iter().any(|c| c.text == raw));
+            let trigger = match action {
+                EngineAction::PassThrough { llm_trigger, .. }
+                | EngineAction::UpdatePreedit { llm_trigger, .. } => llm_trigger.unwrap(),
+                _ => panic!("unexpected commit"),
+            };
+            assert!(trigger.candidates.iter().any(|c| c.text == want));
+            type_str(&mut e, "a");
+            assert!(
+                e.apply_llm_result(trigger.revision, want.into(), false)
+                    .is_none()
+            );
+            assert!(!e.candidates().iter().any(|c| c.text == want));
+        }
+    }
+
+    #[test]
+    fn late_sentence_choice_cannot_override_manual_navigation() {
+        let mut e = writing_engine(InputMode::PreeditPopup);
+        e.pinyin = Arc::new(SentencePinyin);
+        e.set_window(WindowInfo {
+            app_class: "obsidian".into(),
+            app_title: "note".into(),
+        });
+        type_str(&mut e, "woxiangmingtianxaiwuquchaoshi");
+        let revision = e.revision();
+        e.process_key(&KeyEvent::special(keysym::DOWN, KeyModifiers::none()), None);
+        assert_eq!(e.selected_index, 1);
+        e.apply_llm_result(revision, "我想明天下午去超市".into(), false);
+        assert_eq!(e.selected_index, 1);
     }
 }

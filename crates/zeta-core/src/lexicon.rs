@@ -1251,25 +1251,52 @@ pub fn is_valid_full_pinyin_sequence(s: &str) -> bool {
     if s.is_empty() || !s.bytes().all(|b| b.is_ascii_lowercase()) {
         return false;
     }
-    let n = s.len();
-    let mut dp = vec![false; n + 1];
-    dp[0] = true;
-    for i in 0..n {
-        if !dp[i] {
+    // Embedded English scoring checks hundreds of overlapping spans per key.
+    // Walk one trie instead of binary-searching every possible substring.
+    #[derive(Default)]
+    struct Node {
+        children: [usize; 26],
+        terminal: bool,
+    }
+    static TRIE: std::sync::LazyLock<Vec<Node>> = std::sync::LazyLock::new(|| {
+        let mut nodes = vec![Node::default()];
+        for syllable in SYLLABLES {
+            let mut pos = 0;
+            for b in syllable.bytes() {
+                let i = (b - b'a') as usize;
+                if nodes[pos].children[i] == 0 {
+                    nodes[pos].children[i] = nodes.len();
+                    nodes.push(Node::default());
+                }
+                pos = nodes[pos].children[i];
+            }
+            nodes[pos].terminal = true;
+        }
+        nodes
+    });
+    let nodes = &*TRIE;
+    // No syllable exceeds six letters, so seven rolling positions suffice.
+    let mut reachable = [false; 7];
+    reachable[0] = true;
+    for start in 0..s.len() {
+        if !std::mem::take(&mut reachable[start % 7]) {
             continue;
         }
-        let max_len = (n - i).min(6);
-        for len in 1..=max_len {
-            if is_valid_pinyin_syllable(&s[i..i + len]) {
-                dp[i + len] = true;
+        let mut pos = 0;
+        for (offset, &b) in s.as_bytes()[start..].iter().enumerate() {
+            pos = nodes[pos].children[(b - b'a') as usize];
+            if pos == 0 {
+                break;
+            }
+            if nodes[pos].terminal {
+                reachable[(start + offset + 1) % 7] = true;
             }
         }
     }
-    dp[n]
+    reachable[s.len() % 7]
 }
 
-fn is_valid_pinyin_syllable(syl: &str) -> bool {
-    const SYLLABLES: &[&str] = &[
+pub(crate) const SYLLABLES: &[&str] = &[
         "a", "ai", "an", "ang", "ao",
         "ba", "bai", "ban", "bang", "bao", "bei", "ben", "beng", "bi", "bian", "biao", "bie", "bin", "bing", "bo", "bu",
         "ca", "cai", "can", "cang", "cao", "ce", "cei", "cen", "ceng", "cha", "chai", "chan", "chang", "chao", "che", "chen", "cheng", "chi", "chong", "chou", "chu", "chua", "chuai", "chuan", "chuang", "chui", "chun", "chuo", "ci", "cong", "cou", "cu", "cuan", "cui", "cun", "cuo",
@@ -1293,9 +1320,7 @@ fn is_valid_pinyin_syllable(syl: &str) -> bool {
         "xi", "xia", "xian", "xiang", "xiao", "xie", "xin", "xing", "xiong", "xiu", "xu", "xuan", "xue", "xun",
         "ya", "yan", "yang", "yao", "ye", "yi", "yin", "ying", "yo", "yong", "you", "yu", "yuan", "yue", "yun",
         "za", "zai", "zan", "zang", "zao", "ze", "zei", "zen", "zeng", "zha", "zhai", "zhan", "zhang", "zhao", "zhe", "zhei", "zhen", "zheng", "zhi", "zhong", "zhou", "zhu", "zhua", "zhuai", "zhuan", "zhuang", "zhui", "zhun", "zhuo", "zi", "zong", "zou", "zu", "zuan", "zui", "zun", "zuo",
-    ];
-    SYLLABLES.binary_search(&syl).is_ok()
-}
+];
 
 /// Rough fast check for letter patterns that cannot appear in standard Mandarin Pinyin.
 pub fn looks_like_valid_pinyin_chars(s: &str) -> bool {
@@ -1454,6 +1479,17 @@ mod tests {
                 !lex.has_pinyin_case_boundary(english),
                 "expected `{english}` NOT to trigger pinyin case boundary"
             );
+        }
+    }
+
+    #[test]
+    fn all_syllables_and_joined_pairs_are_reachable() {
+        for s in SYLLABLES {
+            assert!(is_valid_full_pinyin_sequence(s), "{s}");
+            assert!(is_valid_full_pinyin_sequence(&format!("wo{s}ni")));
+        }
+        for s in ["", "quZhong", "woqu123", "q", "中", "xiangzz"] {
+            assert!(!is_valid_full_pinyin_sequence(s));
         }
     }
 }

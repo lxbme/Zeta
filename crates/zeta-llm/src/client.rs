@@ -10,9 +10,9 @@ use zeta_core::{
 use crate::privacy::{PrivacyDecision, PrivacyGuard};
 use crate::prompt::{
     RERANK_SYSTEM_PROMPT, REWRITE_SYSTEM_PROMPT, SEMANTIC_VERIFY_SYSTEM_PROMPT,
-    build_rerank_prompt, build_rewrite_prompt, build_semantic_verify_prompt,
-    parse_rerank_response, parse_rewrite_response, parse_semantic_verify_response,
-    select_rerank_options,
+    build_rerank_prompt, build_rewrite_prompt, build_semantic_verify_prompt, parse_rerank_response,
+    parse_rewrite_response, parse_semantic_verify_response, select_rerank_options,
+    sentence_system_prompt,
 };
 
 #[derive(Debug, Error)]
@@ -217,7 +217,7 @@ impl LlmClient {
                     .await?
             }
             LlmProviderKind::Ollama => {
-                self.call_ollama(profile, SEMANTIC_VERIFY_SYSTEM_PROMPT, &user_prompt, 32)
+                self.call_ollama(profile, SEMANTIC_VERIFY_SYSTEM_PROMPT, &user_prompt, 32, 0)
                     .await?
             }
         };
@@ -270,16 +270,19 @@ impl LlmClient {
             Vec::new()
         };
         if strategy == LlmStrategy::Rerank && rerank_options.len() < 2 {
-            return Err(LlmError::BadResponse(
-                "fewer than 2 distinct-language rerank options".into(),
-            ));
+            return Err(LlmError::BadResponse("fewer than 2 rerank options".into()));
         }
 
+        let sentence = zeta_core::hybrid::sentence_options(&trigger.candidates);
         let (system_prompt, user_prompt, max_tokens) = match strategy {
             LlmStrategy::Rerank => (
-                RERANK_SYSTEM_PROMPT,
+                if sentence {
+                    sentence_system_prompt(&rerank_options)
+                } else {
+                    RERANK_SYSTEM_PROMPT
+                },
                 build_rerank_prompt(trigger, &rerank_options),
-                4u32,
+                if sentence { 8u32 } else { 4u32 },
             ),
             LlmStrategy::Rewrite => (REWRITE_SYSTEM_PROMPT, build_rewrite_prompt(trigger), 32u32),
         };
@@ -296,8 +299,14 @@ impl LlmClient {
                     .await?
             }
             LlmProviderKind::Ollama => {
-                self.call_ollama(profile, system_prompt, &user_prompt, max_tokens)
-                    .await?
+                self.call_ollama(
+                    profile,
+                    system_prompt,
+                    &user_prompt,
+                    max_tokens,
+                    rerank_options.len(),
+                )
+                .await?
             }
         };
         let latency_ms = start.elapsed().as_millis() as u64;
@@ -395,11 +404,12 @@ impl LlmClient {
         system_prompt: &str,
         user_prompt: &str,
         max_tokens: u32,
+        option_count: usize,
     ) -> Result<RawCallReply, LlmError> {
         let base = profile.base_url.trim_end_matches('/');
         let url = format!("{base}/api/chat");
 
-        let body = json!({
+        let mut body = json!({
             "model": profile.model,
             "messages": [
                 { "role": "system", "content": system_prompt },
@@ -413,6 +423,12 @@ impl LlmClient {
             }
         });
 
+        if option_count > 0 {
+            // Constrain the local decoder so a small model cannot spend the
+            // entire output budget echoing the prompt instead of an index.
+            body["format"] =
+                json!({"type":"integer","enum":(1..=option_count).collect::<Vec<_>>()});
+        }
         let timeout = Duration::from_millis(profile.timeout_ms.max(self.config.timeout_ms));
         let mut req = self.http.post(&url).timeout(timeout).json(&body);
         if let Some(key) = resolve_api_key(profile)? {

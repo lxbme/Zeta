@@ -62,6 +62,17 @@ struct Args {
     mock_pinyin: bool,
 }
 
+// On a local model, start earlier if a long composition has slowed down.
+// Rapid bursts and cloud profiles retain the user's normal request rate.
+fn typing_debounce(ms: u64, gap: Duration, cloud: bool, typo: bool) -> Duration {
+    let configured = Duration::from_millis(ms);
+    if !cloud && typo && gap >= configured {
+        configured.min(Duration::from_millis(35))
+    } else {
+        configured
+    }
+}
+
 struct SessionEntry {
     engine: ZetaEngine,
     pending_llm: Option<AbortHandle>,
@@ -69,6 +80,7 @@ struct SessionEntry {
     async_update: Option<DaemonResponse>,
     push_tx: Option<mpsc::UnboundedSender<DaemonResponse>>,
     last_active: Instant,
+    last_key: Instant,
 }
 
 impl SessionEntry {
@@ -124,6 +136,7 @@ impl DaemonState {
             async_update: None,
             push_tx: None,
             last_active: Instant::now(),
+            last_key: Instant::now(),
         }
     }
 
@@ -1532,6 +1545,9 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
                     .or_insert_with(|| state.create_session_entry(&cfg, &lex));
                 entry.last_active = Instant::now();
 
+                let key_gap = entry.last_active.duration_since(entry.last_key);
+                entry.last_key = entry.last_active;
+
                 // Hard L0 privacy bypass for native password fields
                 if is_password {
                     if let Some(handle) = entry.pending_llm.take() {
@@ -1636,10 +1652,15 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
                         let st = state.clone();
                         let llm_c = llm.clone();
                         let sid = session_id.clone();
-                        let debounce = Duration::from_millis(cfg.llm.debounce_ms);
                         let sv_max_req = cfg.llm.semantic_verifier.daily_max_requests;
                         let sv_max_cost = cfg.llm.semantic_verifier.daily_max_cost_usd;
                         let is_cloud = llm_c.is_profile_cloud(&cfg.llm.active_profile);
+                        let correcting = trig
+                            .candidates
+                            .iter()
+                            .any(|c| c.source == zeta_core::CandidateSource::PinyinCorrection);
+                        let debounce =
+                            typing_debounce(cfg.llm.debounce_ms, key_gap, is_cloud, correcting);
                         let is_managed = cfg.llm.active_profile == "managed_local";
                         let join = tokio::spawn(async move {
                             tokio::time::sleep(debounce).await;
@@ -1818,5 +1839,22 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
 
             DaemonResponse::Action { action }
         }
+    }
+}
+
+#[cfg(test)]
+mod typing_tests {
+    use super::*;
+
+    #[test]
+    fn correction_debounce_waits_during_bursts_and_respects_configured_cap() {
+        let delay = |ms, gap, cloud, typo| {
+            typing_debounce(ms, Duration::from_millis(gap), cloud, typo).as_millis()
+        };
+        assert_eq!(delay(90, 35, false, true), 90);
+        assert!(delay(90, 160, false, true) < 90);
+        assert_eq!(delay(90, 160, true, true), 90);
+        assert_eq!(delay(90, 160, false, false), 90);
+        assert_eq!(delay(0, 160, false, true), 0);
     }
 }

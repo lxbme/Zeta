@@ -43,6 +43,29 @@ pub fn fuse_candidates(
     lex_cfg: &LexiconConfig,
     forced_lang: Option<CandidateLang>,
 ) -> FusionResult {
+    fuse_with_search(
+        raw_input,
+        ctx,
+        pinyin,
+        lexicon,
+        memory,
+        lex_cfg,
+        forced_lang,
+        &mut Default::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fuse_with_search(
+    raw_input: &str,
+    ctx: &ContextTracker,
+    pinyin: &dyn PinyinEngine,
+    lexicon: &EnglishLexicon,
+    memory: &MemoryStore,
+    lex_cfg: &LexiconConfig,
+    forced_lang: Option<CandidateLang>,
+    search: &mut crate::spelling::SpellingSearch,
+) -> FusionResult {
     let mut candidates: Vec<Candidate> = Vec::new();
     let lower = raw_input.to_ascii_lowercase();
     let separated = lower.contains('\'') && lower.split('\'').all(is_valid_full_pinyin_sequence);
@@ -148,7 +171,14 @@ pub fn fuse_candidates(
     // Explicit syllable separators must reach Rime unchanged. English contractions
     // and incomplete segments never enter the decoder.
     let rime_cands = if separated || raw_input.bytes().all(|b| b.is_ascii_alphabetic()) {
-        pinyin.query(&lower, 27)
+        // For an incomplete long spelling, one page of literal readings leaves
+        // time for full-sentence corrections. Complete input keeps all pages.
+        let limit = if !valid_full_py && raw_input.len() >= 12 {
+            9
+        } else {
+            27
+        };
+        pinyin.query(&lower, limit)
     } else {
         Vec::new()
     };
@@ -234,6 +264,28 @@ pub fn fuse_candidates(
             );
         }
         candidates.extend(mixed_cands);
+    }
+
+    if (12..=96).contains(&raw_input.len())
+        && raw_input.bytes().all(|b| b.is_ascii_lowercase())
+        && !is_known_english
+        && !prefer_literal
+        && !in_english_sentence
+        && !strong_memory_override
+        && session_match.is_none()
+        && forced_lang != Some(CandidateLang::English)
+        && !candidates.iter().any(|c| {
+            c.lang == CandidateLang::Mixed
+                && c.text
+                    .split(|ch: char| !ch.is_ascii_alphabetic())
+                    .any(|word| {
+                        word.len() >= 3
+                            && raw_input.contains(word)
+                            && (lexicon.is_strong_tech(word) || lexicon.is_user_word(word))
+                    })
+        })
+    {
+        search.add_candidates(raw_input, pinyin, &mut candidates, valid_full_py);
     }
 
     // 6b. Apply gentle, recency-decayed SQLite memory bias without blocking L2 until reinforced (count >= 3).
@@ -1313,6 +1365,29 @@ pub fn join_mixed_tokens(tokens: &[(String, bool)], auto_space_cjk_latin: bool) 
     result
 }
 
+/// A genuine sentence choice can also arise from Rime abbreviations without
+/// a spelling edit. Ignore the common page of first-character variants.
+pub fn sentence_options(candidates: &[Candidate]) -> bool {
+    if candidates
+        .iter()
+        .any(|c| c.source == CandidateSource::PinyinCorrection)
+    {
+        return true;
+    }
+    let Some(first) = candidates.first() else {
+        return false;
+    };
+    first.raw_input.len() >= 10
+        && first.raw_input.bytes().all(|b| b.is_ascii_lowercase())
+        && first.lang == CandidateLang::Chinese
+        && first.text.chars().count() >= 5
+        && candidates.iter().skip(1).take(4).any(|c| {
+            c.lang == CandidateLang::Chinese
+                && c.text.chars().count() == first.text.chars().count()
+                && !c.text.chars().skip(1).eq(first.text.chars().skip(1))
+        })
+}
+
 fn should_trigger_llm(
     raw_input: &str,
     candidates: &[Candidate],
@@ -1327,6 +1402,9 @@ fn should_trigger_llm(
     // Only skip L2 for memory when the user reinforced the same correction >= 3 times
     if strong_memory_override || phrase_bigram_hit {
         return false;
+    }
+    if sentence_options(candidates) {
+        return true;
     }
     // 1. Input is genuinely ambiguous (valid full pinyin AND in English lexicon, e.g. `he`, `ai`, `can`)
     let lower = raw_input.to_ascii_lowercase();
@@ -1850,5 +1928,77 @@ mod tests {
         let r_make_en = fuse_candidates("make", &ctx, &pinyin, &lexicon, &memory, &lex_cfg, None);
         assert_eq!(r_make_en.candidates[0].text, "make");
         assert_eq!(r_make_en.candidates[0].lang, CandidateLang::English);
+    }
+
+    #[test]
+    fn typo_recovery_preserves_known_technical_islands() {
+        let cfg = crate::ZetaConfig::default();
+        let lex = EnglishLexicon::new_builtin();
+        struct TechPinyin;
+        impl PinyinEngine for TechPinyin {
+            fn name(&self) -> &'static str {
+                "tech-fixture"
+            }
+            fn query(&self, raw: &str, _: usize) -> Vec<crate::PinyinCandidate> {
+                let text = match raw {
+                    "chakan" => "查看",
+                    "rizhi" => "日志",
+                    "chakanlongrizhi" => "查看龙日志",
+                    _ => return vec![],
+                };
+                vec![crate::PinyinCandidate {
+                    text: text.into(),
+                    comment: None,
+                    score: 0.95,
+                }]
+            }
+        }
+        let pinyin = TechPinyin;
+        let result = fuse_candidates(
+            "chakanlogrizhi",
+            &ContextTracker::default(),
+            &pinyin,
+            &lex,
+            &MemoryStore::open_in_memory().unwrap(),
+            &cfg.lexicon,
+            None,
+        );
+        assert_eq!(result.candidates[0].text, "查看 log 日志");
+        assert!(
+            !result
+                .candidates
+                .iter()
+                .any(|c| c.source == CandidateSource::PinyinCorrection)
+        );
+    }
+
+    #[test]
+    fn mixed_initials_trigger_semantic_choice_between_sentences() {
+        let lex = EnglishLexicon::new_builtin();
+        let raw = "wojtyaoqubj";
+        let candidates = ["我具体要去北京", "我今天要去北京"].map(|text| Candidate {
+            raw_input: raw.into(),
+            text: text.into(),
+            lang: CandidateLang::Chinese,
+            score: 0.95,
+            source: CandidateSource::Rime,
+            comment: None,
+        });
+        assert!(should_trigger_llm(
+            raw,
+            &candidates,
+            &lex,
+            false,
+            false,
+            false
+        ));
+        assert!(!should_trigger_llm(
+            raw,
+            &candidates,
+            &lex,
+            false,
+            false,
+            true
+        ));
     }
 }

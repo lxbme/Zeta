@@ -1,3 +1,4 @@
+use zeta_core::hybrid::sentence_options;
 use zeta_core::{Candidate, CandidateLang, LlmTrigger, SemanticVerifyTrigger};
 
 pub const RERANK_SYSTEM_PROMPT: &str = "\
@@ -16,9 +17,58 @@ Context: \"ask if \" | Keys: \"he\" => he
 Context: \"我\" | Keys: \"he\" => 和
 Context: \"\" | Keys: \"chakanlogrizhi\" => 查看 log 日志";
 
-/// Selects at most 1 representative top candidate per distinct language intent (Mixed, Chinese, English)
-/// so small 0.5B-4B models decide cross-language intent cleanly instead of picking among Chinese homophones.
+pub fn sentence_system_prompt(options: &[Candidate]) -> &'static str {
+    use zeta_core::CandidateSource::PinyinCorrection;
+    let confident = options
+        .first()
+        .is_some_and(|c| c.source == PinyinCorrection && c.score > 1.01)
+        || options
+            .iter()
+            .all(|c| c.source != PinyinCorrection || c.score < 0.9);
+    if confident {
+        CAUTIOUS_SENTENCE_PROMPT
+    } else {
+        "你是中文输入法。输入可能有拼音笔误。根据前文和整句语义，选择最通顺、最符合日常表达的候选句。不要选夹有无意义字母的句子。只输出一个候选编号数字。"
+    }
+}
+
+const CAUTIOUS_SENTENCE_PROMPT: &str = "你是中文输入法。输入可能有拼音笔误。根据前文和整句语义，选择最通顺、最符合日常表达的候选句。不要选夹有无意义字母的句子。若多个选项同样合理，选排在前面的。只输出一个候选编号数字。";
+
 pub fn select_rerank_options(candidates: &[Candidate]) -> Vec<Candidate> {
+    if sentence_options(candidates) {
+        // Rime often fills a whole page by varying only the first character.
+        // Keep distinct sentence endings and leave room for genuine mixed input.
+        let mut selected = Vec::<Candidate>::new();
+        let confident_len = candidates
+            .first()
+            .filter(|c| c.source == zeta_core::CandidateSource::PinyinCorrection && c.score > 1.01)
+            .map(|c| c.text.chars().count());
+        for c in candidates {
+            if c.lang == CandidateLang::Chinese
+                && confident_len.is_some_and(|n| c.text.chars().count() > n + 1)
+            {
+                continue;
+            }
+            if c.lang == CandidateLang::English || c.text.chars().count() < 4 {
+                continue;
+            }
+            if selected.iter().any(|prev| {
+                prev.lang == c.lang
+                    && (c.lang == CandidateLang::Mixed
+                        || prev.text.chars().skip(1).eq(c.text.chars().skip(1)))
+            }) {
+                continue;
+            }
+            selected.push(c.clone());
+            if selected.len() == 6 {
+                break;
+            }
+        }
+        if selected.len() >= 2 {
+            return selected;
+        }
+    }
+    // Short bilingual tokens benefit from one representative per language.
     let mut selected: Vec<Candidate> = Vec::new();
     let mut has_mixed = false;
     let mut has_zh = false;
@@ -48,6 +98,14 @@ pub fn select_rerank_options(candidates: &[Candidate]) -> Vec<Candidate> {
 }
 
 pub fn build_rerank_prompt(trigger: &LlmTrigger, options: &[Candidate]) -> String {
+    if sentence_options(&trigger.candidates) {
+        let mut out = format!("前文：{}\n候选句：\n", trigger.prefix_context);
+        for (i, c) in options.iter().enumerate() {
+            out.push_str(&format!("{}. {}\n", i + 1, c.text));
+        }
+        out.push_str("只回复一个数字。");
+        return out;
+    }
     let mut out = String::new();
     out.push_str("示例1:\nContext: \"ask if \"\nKeys: he\n1. 和\n2. he\n答案: 2\n\n");
     out.push_str("示例2:\nContext: \"我\"\nKeys: he\n1. 和\n2. he\n答案: 1\n\n");
@@ -254,5 +312,29 @@ mod tests {
         // Must reject candidate not in pool or unchanged text
         assert_eq!(parse_semantic_verify_response("3:予以", &trigger), None);
         assert_eq!(parse_semantic_verify_response("3:胡说八道", &trigger), None);
+    }
+
+    #[test]
+    fn long_typo_keeps_chinese_alternatives_and_filters_prefix_noise() {
+        let options: Vec<_> = [
+            "我明天要去背进开会",
+            "握明天要去背进开会",
+            "我明天要去北京开会",
+        ]
+        .into_iter()
+        .map(|text| Candidate {
+            text: text.into(),
+            raw_input: "womingtianyaoqubeijinkaihui".into(),
+            lang: CandidateLang::Chinese,
+            score: 0.95,
+            source: CandidateSource::Rime,
+            comment: None,
+        })
+        .collect();
+        let selected = select_rerank_options(&options);
+        assert_eq!(
+            selected.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(),
+            ["我明天要去背进开会", "我明天要去北京开会"]
+        );
     }
 }

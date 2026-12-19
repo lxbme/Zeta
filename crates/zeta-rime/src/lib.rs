@@ -5,6 +5,7 @@ use std::sync::Mutex;
 
 use anyhow::{Context, Result, bail};
 use libc::{c_char, c_int};
+use zeta_core::pinyin::PinyinBigrams;
 use zeta_core::{PinyinCandidate, PinyinEngine};
 
 #[repr(C)]
@@ -125,6 +126,7 @@ unsafe extern "C" {
 pub struct RimePinyinEngine {
     session: Mutex<usize>,
     schema: String,
+    bigrams: Option<PinyinBigrams>,
 }
 
 // librime session access is serialized through `self.session: Mutex<usize>`.
@@ -182,6 +184,9 @@ impl RimePinyinEngine {
         Ok(Self {
             session: Mutex::new(session),
             schema: schema_id.to_string(),
+            bigrams: std::fs::read_to_string(shared_data_dir.join("cn_dicts/base.dict.yaml"))
+                .ok()
+                .map(|data| PinyinBigrams::from_dictionary(&data)),
         })
     }
 
@@ -203,6 +208,10 @@ impl Drop for RimePinyinEngine {
 }
 
 impl PinyinEngine for RimePinyinEngine {
+    fn bigrams(&self) -> Option<&PinyinBigrams> {
+        self.bigrams.as_ref()
+    }
+
     fn query(&self, raw_pinyin: &str, limit: usize) -> Vec<PinyinCandidate> {
         if raw_pinyin.is_empty() || limit == 0 {
             return Vec::new();
@@ -215,8 +224,15 @@ impl PinyinEngine for RimePinyinEngine {
             return Vec::new();
         }
 
+        // On incomplete long compositions each unconsumed tail otherwise
+        // causes another full decode, even before the next key arrives.
+        let short_scan = raw_pinyin.len() >= 12
+            && limit == 9
+            && !zeta_core::lexicon::is_valid_full_pinyin_sequence(raw_pinyin);
         let scan_limit = if limit <= 1 {
             1
+        } else if short_scan {
+            limit + 2
         } else {
             (limit + 14).min(48)
         };
@@ -256,7 +272,7 @@ impl PinyinEngine for RimePinyinEngine {
             if let Some(ref rem) = item.remaining {
                 if !unique_tails.contains(rem) {
                     unique_tails.push(rem.clone());
-                    if unique_tails.len() >= 4 {
+                    if short_scan || unique_tails.len() >= 4 {
                         break;
                     }
                 }

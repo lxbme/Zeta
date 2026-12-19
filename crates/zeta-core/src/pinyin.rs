@@ -12,6 +12,49 @@ pub struct PinyinCandidate {
 pub trait PinyinEngine: Send + Sync {
     fn query(&self, raw_pinyin: &str, limit: usize) -> Vec<PinyinCandidate>;
     fn name(&self) -> &'static str;
+    fn bigrams(&self) -> Option<&PinyinBigrams> {
+        None
+    }
+}
+
+/// Compact, immutable syllable pair priors shared by all sessions.
+/// Keep only the highest frequency for homophones in the Rime base dictionary.
+pub struct PinyinBigrams(Vec<u8>);
+
+impl PinyinBigrams {
+    pub fn from_dictionary(data: &str) -> Self {
+        use crate::lexicon::SYLLABLES;
+        let mut values = vec![0; SYLLABLES.len().pow(2)];
+        for line in data.lines().filter(|s| !s.starts_with('#')) {
+            let mut cols = line.split('\t').skip(1);
+            let Some((a, b)) = cols.next().and_then(|s| s.split_once(' ')) else {
+                continue;
+            };
+            if b.contains(' ') {
+                continue;
+            }
+            let Some(freq) = cols.next().and_then(|s| s.parse::<u32>().ok()) else {
+                continue;
+            };
+            let (Ok(i), Ok(j)) = (SYLLABLES.binary_search(&a), SYLLABLES.binary_search(&b)) else {
+                continue;
+            };
+            let slot = &mut values[i * SYLLABLES.len() + j];
+            *slot = (*slot).max(match freq {
+                400_000.. => 38,
+                100_000.. => 30,
+                30_000.. => 21,
+                10_000.. => 13,
+                3_000.. => 7,
+                _ => 0,
+            });
+        }
+        Self(values)
+    }
+
+    pub(crate) fn score(&self, a: usize, b: usize) -> i32 {
+        self.0[a * crate::lexicon::SYLLABLES.len() + b] as i32
+    }
 }
 
 /// Deterministic lightweight pinyin engine for unit tests & offline fallback.

@@ -102,6 +102,7 @@ impl CandidateLang {
 pub enum CandidateSource {
     Memory,
     Rime,
+    PinyinCorrection,
     EnglishLexicon,
     SessionHotword,
     HybridSplit,
