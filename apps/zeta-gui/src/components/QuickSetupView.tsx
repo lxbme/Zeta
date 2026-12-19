@@ -38,7 +38,10 @@ export function QuickSetupView({
   onNavigate,
 }: Props) {
   const inputMode: InputMode = status?.input_mode ?? "stream_replace";
-  const semanticMode: "off" | SemanticApplyMode = !status?.semantic_enabled
+  const profiles = (models?.available_profiles ?? []).filter((p) => p !== "disabled");
+  const selectedProfile = models?.semantic_profile ?? config?.semantic_profile ?? "";
+  const hasProfile = profiles.includes(selectedProfile);
+  const semanticMode: "off" | SemanticApplyMode = !status?.semantic_enabled || !hasProfile
     ? "off"
     : status.semantic_apply_mode === "auto_apply"
       ? "auto_apply"
@@ -53,7 +56,6 @@ export function QuickSetupView({
           ? "offline"
           : "custom";
 
-  const profiles = (models?.available_profiles ?? []).filter((p) => p !== "disabled");
   const okChecks = doctor?.checks.filter((c) => c.status === "ok").length ?? 0;
   const totalChecks = doctor?.checks.length ?? 0;
 
@@ -89,8 +91,8 @@ export function QuickSetupView({
               }}
             >
               <TabsList>
-                <TabsTrigger value="smart">智能无感</TabsTrigger>
-                <TabsTrigger value="classic">传统习惯</TabsTrigger>
+                <TabsTrigger value="smart" disabled={!hasProfile}>智能无感</TabsTrigger>
+                <TabsTrigger value="classic" disabled={!hasProfile}>传统习惯</TabsTrigger>
                 <TabsTrigger value="offline">纯离线</TabsTrigger>
               </TabsList>
             </Tabs>
@@ -125,40 +127,30 @@ export function QuickSetupView({
             </Tabs>
           </SettingsRow>
 
-          <SettingsRow
-            title="停顿语境纠错"
-            description={
-              semanticMode === "suggest"
-                ? "停顿 0.7 秒后后台复核同音错字，仅在光标旁轻提示，按 Alt+↵ 采纳。"
-                : semanticMode === "auto_apply"
-                  ? "高置信度同音错字自动回退修正，不满意可按 Alt+⌫ 秒撤回。"
-                  : "已关闭异步语境复核，仅使用本地词库与快路径引擎。"
-            }
-          >
+          <SettingsRow title="停顿语境纠错">
             <Tabs
               value={semanticMode}
               onValueChange={(v) => onSemanticChange(v as "off" | SemanticApplyMode)}
             >
               <TabsList>
-                <TabsTrigger value="suggest">轻提示</TabsTrigger>
-                <TabsTrigger value="auto_apply">自动回改</TabsTrigger>
+                <TabsTrigger value="suggest" disabled={!hasProfile}>轻提示</TabsTrigger>
+                <TabsTrigger value="auto_apply" disabled={!hasProfile}>自动回改</TabsTrigger>
                 <TabsTrigger value="off">关闭</TabsTrigger>
               </TabsList>
             </Tabs>
           </SettingsRow>
 
-          {semanticMode !== "off" && (
-            <SettingsRow
-              title="语境纠错模型节点"
-              description="负责停顿后的整句同音错字校验（可在「AI 模型」页配置云端 Endpoint / Model / API Key）"
-            >
+          {(semanticMode !== "off" || !hasProfile) && (
+            <SettingsRow title="L3 语境纠错节点">
               <div className="flex items-center gap-2">
                 {profiles.length > 0 && (
                   <select
-                    value={config?.semantic_profile || profiles[0]}
+                    aria-label="L3 语境纠错节点"
+                    value={hasProfile ? selectedProfile : ""}
                     onChange={(e) => onSemanticProfileChange(e.target.value)}
                     className="h-8 max-w-[200px] rounded-[7px] border border-white/[0.1] bg-[#121214] px-2.5 font-mono text-[12px] text-[#ececee] focus:border-[#3b82f6] focus:outline-none cursor-pointer"
                   >
+                    {!hasProfile && <option value="" disabled>请选择节点</option>}
                     {profiles.map((p) => (
                       <option key={p} value={p} className="bg-[#19191c] text-[#ececee]">
                         {p}

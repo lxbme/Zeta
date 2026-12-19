@@ -471,6 +471,10 @@ export const api = {
     if (isTauriRuntime()) {
       return invoke<ModelsOverviewDto>("delete_llm_profile", { name, persist });
     }
+    if (mockStatus.llm_profile === name || (mockStatus.semantic_enabled && mockSemanticProfile === name)) {
+      throw new Error("节点正在使用");
+    }
+    if (mockSemanticProfile === name) mockSemanticProfile = "disabled";
     mockProfiles = mockProfiles.filter((p) => p.name !== name);
     return this.getModels();
   },

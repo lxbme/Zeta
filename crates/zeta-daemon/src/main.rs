@@ -370,13 +370,8 @@ impl DaemonState {
             anyhow::bail!("未找到节点 '{name}'");
         }
         if next_cfg.llm.semantic_verifier.profile == name {
-            next_cfg.llm.semantic_verifier.profile = next_cfg
-                .llm
-                .profiles
-                .keys()
-                .next()
-                .cloned()
-                .unwrap_or_else(|| "disabled".to_string());
+            // Never redirect a disabled verifier to an arbitrary remaining endpoint.
+            next_cfg.llm.semantic_verifier.profile = "disabled".to_string();
         }
         next_cfg.validate()?;
         if persist {
@@ -436,8 +431,12 @@ impl DaemonState {
                 next_cfg.llm.active_profile = "managed_local".to_string();
             }
             LocalBackendMode::ExternalOllama => {
+                if let Some(name) = &ollama_profile {
+                    if !next_cfg.llm.profiles.contains_key(name) {
+                        anyhow::bail!("未找到节点 '{name}'");
+                    }
+                }
                 let target_prof = ollama_profile
-                    .filter(|p| next_cfg.llm.profiles.contains_key(p))
                     .or_else(|| {
                         next_cfg
                             .llm

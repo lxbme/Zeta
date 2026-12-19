@@ -44,10 +44,10 @@ interface Props {
   onInstallLlamaRuntime: (backend: RuntimeBackend) => Promise<void>;
   onDownloadModel: (modelId: string) => Promise<void>;
   onSelectBackend: (mode: LocalBackendMode, modelId?: string, ollamaProfile?: string) => Promise<void>;
-  onUpsertProfile: (profile: LlmProfileUpsert, bindTarget?: "semantic" | "fast") => Promise<boolean>;
+  onUpsertProfile: (profile: LlmProfileUpsert) => Promise<void>;
   onProbeProfile: (name: string) => Promise<ProfileProbeResult | null>;
   onApplyThemePreset: (presetKey: string) => Promise<void>;
-  onComplete: () => Promise<void>;
+  onComplete: (assignModels?: boolean) => Promise<void>;
 }
 
 type AiChoice = "managed" | "api" | "offline";
@@ -55,14 +55,13 @@ type AiChoice = "managed" | "api" | "offline";
 const QUICK_API_PRESETS = [
   {
     id: "openrouter",
-    label: "OpenRouter (推荐 L3 语境)",
+    label: "OpenRouter",
     name: "openrouter_qwen3_235b",
     kind: "openai_compat" as const,
     base_url: "https://openrouter.ai/api/v1",
     model: "qwen/qwen3-235b-a22b-2507",
     is_local: false,
     timeout_ms: 3500,
-    bind: "semantic" as const,
   },
   {
     id: "deepseek",
@@ -73,7 +72,6 @@ const QUICK_API_PRESETS = [
     model: "deepseek-chat",
     is_local: false,
     timeout_ms: 3500,
-    bind: "semantic" as const,
   },
   {
     id: "ollama",
@@ -84,7 +82,6 @@ const QUICK_API_PRESETS = [
     model: "qwen3:1.7b",
     is_local: true,
     timeout_ms: 800,
-    bind: "fast" as const,
   },
 ];
 
@@ -158,26 +155,23 @@ export function OnboardingWizard({
     setSavingApi(true);
     setProbeMsg(null);
     try {
-      const ok = await onUpsertProfile(
-        {
-          name: currentPreset.name,
-          kind: currentPreset.kind,
-          base_url: apiBaseUrl.trim(),
-          model: apiModel.trim(),
-          api_key: currentPreset.is_local ? undefined : apiKey.trim() || undefined,
-          is_local: currentPreset.is_local,
-          timeout_ms: currentPreset.timeout_ms,
-        },
-        currentPreset.bind
+      await onUpsertProfile({
+        name: currentPreset.name,
+        kind: currentPreset.kind,
+        base_url: apiBaseUrl.trim(),
+        model: apiModel.trim(),
+        api_key: currentPreset.is_local ? undefined : apiKey.trim() || undefined,
+        is_local: currentPreset.is_local,
+        timeout_ms: currentPreset.timeout_ms,
+      });
+      const res = await onProbeProfile(currentPreset.name);
+      setProbeMsg(
+        res?.ok
+          ? `连接成功 (${res.latency_ms}ms)`
+          : `节点已保存，测试失败：${res?.detail ?? "请检查网络或 API Key"}`
       );
-      if (ok) {
-        const res = await onProbeProfile(currentPreset.name);
-        setProbeMsg(
-          res?.ok
-            ? `连接成功 (${res.latency_ms}ms)`
-            : `已保存，但连通性测试失败：${res?.detail ?? "请检查网络或 API Key"}`
-        );
-      }
+    } catch (e) {
+      setProbeMsg(`保存失败：${String(e)}`);
     } finally {
       setSavingApi(false);
     }
@@ -189,7 +183,7 @@ export function OnboardingWizard({
       if (aiChoice === "offline") {
         await onSelectBackend("disabled");
       }
-      await onComplete();
+      await onComplete(aiChoice === "api");
     } finally {
       setFinishing(false);
     }
@@ -238,7 +232,7 @@ export function OnboardingWizard({
               {isDark ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
               {isDark ? "浅色" : "深色"}
             </Button>
-            <Button size="xs" variant="ghost" onClick={onComplete}>
+            <Button size="xs" variant="ghost" onClick={() => onComplete()}>
               <X className="h-3.5 w-3.5" />
               跳过引导
             </Button>
@@ -706,7 +700,7 @@ export function OnboardingWizard({
                 ) : (
                   <Check className="h-3.5 w-3.5" />
                 )}
-                完成并开始使用
+                {aiChoice === "api" ? "完成并分配模型" : "完成并开始使用"}
               </Button>
             )}
           </div>

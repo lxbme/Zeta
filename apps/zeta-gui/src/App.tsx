@@ -96,7 +96,7 @@ const NAV_ITEMS: NavItem[] = [
     group: "settings",
     label: "AI 模型",
     title: "AI 模型与推理引擎",
-    subtitle: "配置 L3 云端语境纠错、L2 本地小模型与自定义 API 节点",
+    subtitle: "模型节点 Endpoint API Key L2 实时选词 L3 语境纠错",
     icon: Cpu,
   },
   {
@@ -344,7 +344,8 @@ export function App() {
     await handleSaveTheme(preset);
   };
 
-  const handleCompleteOnboarding = async () => {
+  const handleCompleteOnboarding = async (assignModels = false) => {
+    if (assignModels) setNav("models");
     setShowOnboarding(false);
     try {
       await api.updateRuntimeConfig({ onboarding_completed: true }, true);
@@ -443,7 +444,7 @@ export function App() {
       const ov = await api.selectLocalBackend(mode, modelId, ollamaProfile, true);
       setModels(ov);
       await refreshCore();
-      flash(`已切换引擎：${ov.active_profile}`);
+      flash("L2 已更新");
     } catch (e) {
       flash(`切换失败: ${String(e)}`, "error");
     }
@@ -470,53 +471,21 @@ export function App() {
     }
   };
 
-  const handleUpsertProfile = async (
-    profile: LlmProfileUpsert,
-    bindTarget?: "semantic" | "fast"
-  ): Promise<boolean> => {
-    try {
-      const ov = await api.upsertLlmProfile(profile, true);
-      setModels(ov);
-      if (bindTarget === "semantic") {
-        await api.updateRuntimeConfig(
-          { semantic_profile: profile.name, semantic_enabled: true },
-          true
-        );
-      } else if (bindTarget === "fast") {
-        await api.selectLocalBackend("external_ollama", undefined, profile.name, true);
-      }
-      await refreshCore();
-      flash(
-        bindTarget === "semantic"
-          ? `节点 ${profile.name} 已保存并设为 L3 语境模型`
-          : `节点 ${profile.name} 已保存并热生效`
-      );
-      return true;
-    } catch (e) {
-      flash(`保存节点失败: ${String(e)}`, "error");
-      return false;
-    }
+  const handleUpsertProfile = async (profile: LlmProfileUpsert) => {
+    setModels(await api.upsertLlmProfile(profile, true));
+    await refreshCore();
+    flash("节点已保存");
   };
 
   const handleDeleteProfile = async (name: string) => {
-    try {
-      const ov = await api.deleteLlmProfile(name, true);
-      setModels(ov);
-      await refreshCore();
-      flash(`已删除节点 ${name}`);
-    } catch (e) {
-      flash(`删除失败: ${String(e)}`, "error");
-    }
+    setModels(await api.deleteLlmProfile(name, true));
+    await refreshCore();
+    flash("节点已删除");
   };
 
   const handleProbeProfile = async (name: string): Promise<ProfileProbeResult | null> => {
     try {
-      const res = await api.probeLlmProfile(name);
-      flash(
-        res.ok ? `${name} 连通正常 (${res.latency_ms}ms)` : `${name} 探测失败: ${res.detail}`,
-        res.ok ? "ok" : "error"
-      );
-      return res;
+      return await api.probeLlmProfile(name);
     } catch (e) {
       flash(`探测失败: ${String(e)}`, "error");
       return null;
