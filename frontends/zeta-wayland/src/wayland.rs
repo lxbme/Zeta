@@ -41,6 +41,7 @@ use crate::client::DaemonClient;
 use crate::popup::{PopupContent, PopupRenderer};
 
 const EVDEV_KEY_BACKSPACE: u32 = 14;
+const EVDEV_KEY_LEFT_ALT: u32 = 56;
 
 #[derive(Debug, Default, Clone)]
 struct PendingImState {
@@ -103,6 +104,7 @@ pub struct WaylandImeState {
     // Double-buffered input-method-v2 state
     im_queue: Option<wayland_client::EventQueue<Self>>,
     focus_epoch: u64,
+    chromium_client: bool,
     strict_serial: bool,
     serial_before_commit: Option<u32>,
     pending: PendingImState,
@@ -121,6 +123,7 @@ pub struct WaylandImeState {
     xkb_ctx: xkb::Context,
     xkb_state: Option<xkb::State>,
     vk_mods: (u32, u32, u32, u32),
+    deferred_left_alt: Option<(u32, u32, u32, u32)>,
     grabbed_keys: HashSet<u32>,
     repeat_rate: i32,
     repeat_delay_ms: i32,
@@ -156,6 +159,7 @@ impl WaylandImeState {
             vk: None,
             im_queue: None,
             focus_epoch: 0,
+            chromium_client: false,
             strict_serial: std::env::var_os("SWAYSOCK").is_some()
                 && std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_none(),
             serial_before_commit: None,
@@ -173,6 +177,7 @@ impl WaylandImeState {
             xkb_ctx: xkb::Context::new(xkb::CONTEXT_NO_FLAGS),
             xkb_state: None,
             vk_mods: (0, 0, 0, 0),
+            deferred_left_alt: None,
             grabbed_keys: HashSet::new(),
             repeat_rate: 25,
             repeat_delay_ms: 400,
@@ -452,6 +457,24 @@ impl WaylandImeState {
         st.get_keymap().key_repeats(xkb::Keycode::new(evdev_key + 8))
     }
 
+    // Only real pass-through presses resolve a pending Alt. Synthetic
+    // Backspaces used to replace text must never reveal it to the editor.
+    fn forward_app_press(&mut self, time: u32, key: u32) {
+        if let Some(mods) = self.deferred_left_alt.take() {
+            self.forward_key(time, EVDEV_KEY_LEFT_ALT, true);
+            self.vk_mods = mods;
+            self.forward_modifiers();
+        }
+        self.forward_key(time, key, true);
+    }
+
+    fn forward_modifiers(&self) {
+        if let Some(vk) = &self.vk {
+            let (down, latched, locked, group) = self.vk_mods;
+            vk.modifiers(down, latched, locked, group);
+        }
+    }
+
     fn forward_key(&self, time: u32, evdev_key: u32, pressed: bool) {
         if let Some(ref vk) = self.vk {
             vk.key(
@@ -464,6 +487,16 @@ impl WaylandImeState {
                 },
             );
         }
+    }
+
+    fn atomic_delete_bytes(&self, before: Option<&str>, chars: usize) -> Option<u32> {
+        // Chromium can report the prefix *before* its last insertion, even
+        // when it matches our cache. It then rejects the delete but accepts
+        // commit_string in the same transaction, duplicating the old word.
+        if self.chromium_client {
+            return None;
+        }
+        self.pending.delete_bytes(before, chars)
     }
 
     fn apply_delete_and_commit(&mut self, delete_before_chars: usize, text: &str) {
@@ -482,10 +515,9 @@ impl WaylandImeState {
         let Some(im) = self.im.clone() else { return };
 
         let (depressed, latched, locked, group) = self.vk_mods;
-        let mut delete_bytes = self
-            .pending
-            .delete_bytes(expected.as_deref(), delete_before_chars);
+        let mut delete_bytes = self.atomic_delete_bytes(expected.as_deref(), delete_before_chars);
         if delete_before_chars > 0
+            && !self.chromium_client
             && expected.is_some()
             && self.pending.has_surrounding
             && delete_bytes.is_none()
@@ -529,15 +561,17 @@ impl WaylandImeState {
             // Chromium/Electron's `zwp_text_input_v3` silently rejects `delete_surrounding_text`
             // whenever its asynchronous SurroundingTextTracker lags wl_keyboard input or CJK byte offsets,
             // and terminals like Kitty do not implement surrounding_text at all.
-            // Temporarily clear depressed/latched modifiers (e.g. Alt during Alt+Backspace / Alt+Return)
-            // and FLUSH + settle BEFORE sending Backspaces, and restore modifiers ONLY AFTER the
-            // client has finished processing all Backspaces and `im.commit_string`.
+            // Clear shortcuts before Backspace. Chromium queues keyboard edits
+            // and commits in order. Use the Wayland roundtrip below instead of
+            // sleeping while the editor displays a partially erased word.
             if cleared_mods {
                 if let Some(ref vk) = self.vk {
                     vk.modifiers(0, 0, locked, group);
                 }
                 let _ = self.conn.flush();
-                std::thread::sleep(Duration::from_millis(3));
+                if !self.chromium_client {
+                    std::thread::sleep(Duration::from_millis(3));
+                }
             }
 
             let ts = self.started_at.elapsed().as_millis() as u32;
@@ -548,7 +582,7 @@ impl WaylandImeState {
             }
 
             let _ = self.conn.flush();
-            if !text.is_empty() || cleared_mods {
+            if !self.chromium_client && (!text.is_empty() || cleared_mods) {
                 let pace_ms = if cleared_mods {
                     (18 + (delete_before_chars as u64) * 2).min(40)
                 } else {
@@ -610,22 +644,18 @@ impl WaylandImeState {
         }
         let _ = self.conn.flush();
 
-        // In the fallback path the post-Backspace roundtrip may have
-        // already confirmed the deletion. Never subtract it a second time.
-        let confirmed = self.surrounding_before != expected && delete_bytes.is_none();
-        // The roundtrip may already have delivered one or both echoes of
-        // the atomic edit. Apply the replacement to its original base once.
-        if delete_bytes.is_some() {
-            self.surrounding_before.clone_from(&expected);
-        }
+        // A roundtrip can deliver a partial deletion. Predict from the
+        // original prefix exactly once, regardless of intermediate echoes.
         self.before_edit = expected;
-        if let Some(ref mut cur_sb) = self.surrounding_before {
-            if !confirmed {
-                for _ in 0..delete_before_chars {
-                    cur_sb.pop();
+        if let Some(before) = &self.before_edit {
+            let mut prefix = before.clone();
+            for _ in 0..delete_before_chars {
+                if prefix.pop().is_none() {
+                    break;
                 }
             }
-            cur_sb.push_str(text);
+            prefix.push_str(text);
+            self.surrounding_before = Some(prefix);
             self.predicted_at = Some(Instant::now());
         }
 
@@ -646,19 +676,14 @@ impl WaylandImeState {
     ) {
         // When no text input field is focused, or compositor hasn't activated us, pass straight through
         if !self.active || self.is_address {
-            self.forward_key(time, evdev_key, true);
+            self.forward_app_press(time, evdev_key);
             return;
         }
 
         let keyval = self.keyval_for_evdev(evdev_key);
-        if keyval == 0 {
-            self.forward_key(time, evdev_key, true);
-            return;
-        }
-
-        // Bare modifier keydowns: ALWAYS forward to virtual keyboard, never dismiss popups or hints!
-        if keysym::is_modifier(keyval) {
-            self.forward_key(time, evdev_key, true);
+        // Modifiers must never dismiss popups or hints.
+        if keyval == 0 || keysym::is_modifier(keyval) {
+            self.forward_app_press(time, evdev_key);
             return;
         }
 
@@ -679,11 +704,17 @@ impl WaylandImeState {
             is_password: self.is_password,
         };
 
-        let Some(DaemonResponse::Action { action }) = self.client.request(&req) else {
+        let Some(DaemonResponse::Action {
+            action,
+            chromium_client,
+        }) = self.client.request(&req)
+        else {
             // Daemon unreachable -> fail open cleanly!
-            self.forward_key(time, evdev_key, true);
+            self.forward_app_press(time, evdev_key);
             return;
         };
+
+        self.chromium_client = chromium_client;
 
         match action {
             EngineAction::PassThrough {
@@ -730,6 +761,12 @@ impl WaylandImeState {
                         self.surrounding_before = None;
                     } else if (0x20..=0x7e).contains(&keyval) {
                         if let Some(ch) = char::from_u32(keyval) {
+                            // Electron may omit surrounding text until the first
+                            // commit. Track the suffix we actually forwarded so
+                            // its first empty echo cannot clear the new word.
+                            if self.chromium_client && self.surrounding_before.is_none() {
+                                self.surrounding_before = Some(String::new());
+                            }
                             if let Some(ref mut sb) = self.surrounding_before {
                                 sb.push(ch);
                                 self.predicted_at = Some(Instant::now());
@@ -737,7 +774,7 @@ impl WaylandImeState {
                         }
                     }
                 }
-                self.forward_key(time, evdev_key, true);
+                self.forward_app_press(time, evdev_key);
             }
             EngineAction::UpdatePreedit {
                 revision,
@@ -829,8 +866,23 @@ impl WaylandImeState {
         self.dispatch_im(false);
         match state {
             WEnum::Value(KeyState::Pressed) => {
+                // Electron treats a lone Alt as a menu toggle. Keep it private
+                // until we know whether Zeta or the application owns the chord.
+                if evdev_key == EVDEV_KEY_LEFT_ALT
+                    && self.active
+                    && self.chromium_client
+                    && !self.is_password
+                    && !self.is_address
+                    && self.keyval_for_evdev(evdev_key) == xkb::keysyms::KEY_Alt_L
+                    && self.current_modifiers() == KeyModifiers::none()
+                {
+                    self.deferred_left_alt = Some(self.vk_mods);
+                }
                 if self.voice_keys.contains(&evdev_key) || self.voice_press(evdev_key, time, qh) {
                     self.voice_keys.insert(evdev_key);
+                    return;
+                }
+                if evdev_key == EVDEV_KEY_LEFT_ALT && self.deferred_left_alt.is_some() {
                     return;
                 }
                 self.process_key_press(evdev_key, time, false, qh);
@@ -849,7 +901,9 @@ impl WaylandImeState {
             }
             WEnum::Value(KeyState::Released) => {
                 self.voice_release(evdev_key, qh);
-                if self.voice_keys.remove(&evdev_key) {
+                let hidden_alt =
+                    evdev_key == EVDEV_KEY_LEFT_ALT && self.deferred_left_alt.take().is_some();
+                if self.voice_keys.remove(&evdev_key) || hidden_alt {
                     return;
                 }
                 if self
@@ -940,8 +994,8 @@ fn is_partial_echo(
 ) -> bool {
     matches!((local, echo, predicted), (Some(local), Some(echo), Some(at))
         if at.elapsed() < Duration::from_millis(25)
-            && (before_edit == Some(echo)
-                || (local.starts_with(echo) && (local != echo || before_edit.is_some_and(|s| s.starts_with(local))))))
+            && (before_edit.is_some_and(|s| s.starts_with(echo))
+                || (local != echo && local.starts_with(echo))))
 }
 
 fn extract_utf8_prefix(text: &str, byte_pos: usize) -> String {
@@ -1129,12 +1183,16 @@ impl Dispatch<ZwpInputMethodV2, ()> for WaylandImeState {
                 if state.active && !was_active {
                     state.has_active_preedit = false;
                     state.prepare_voice_popup();
-                    let _ = state.client.request(&DaemonRequest::FocusIn {
+                    let focus = state.client.request(&DaemonRequest::FocusIn {
                         session_id: state.session_id.clone(),
                         app_class: String::new(),
                         app_title: String::new(),
                         is_password: state.is_password,
                     });
+                    state.chromium_client = matches!(
+                        focus,
+                        Some(DaemonResponse::Ok { chromium_client: true })
+                    );
                 } else if !state.active && was_active {
                     state.has_active_preedit = false;
                     state.active_repeat = None;
@@ -1200,14 +1258,19 @@ impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for WaylandImeState {
                 group,
                 ..
             } => {
-                // Keep the actual XKB state for shortcut matching. Only defer
-                // forwarding to the application while a lone modifier is armed.
-                state.vk_mods = (mods_depressed, mods_latched, mods_locked, group);
+                // XKB sees the physical chord. Keep the modifier snapshot used
+                // by replacement and voice commits free of any deferred Alt.
                 if let Some(ref mut xkb_st) = state.xkb_state {
                     xkb_st.update_mask(mods_depressed, mods_latched, mods_locked, 0, 0, group);
                 }
-                if state.voice.modifier.is_none() && let Some(ref vk) = state.vk {
-                    vk.modifiers(mods_depressed, mods_latched, mods_locked, group);
+                let mods = (mods_depressed, mods_latched, mods_locked, group);
+                if let Some(pending) = &mut state.deferred_left_alt {
+                    *pending = mods;
+                } else {
+                    state.vk_mods = mods;
+                    if state.voice.modifier.is_none() {
+                        state.forward_modifiers();
+                    }
                 }
             }
             zwp_input_method_keyboard_grab_v2::Event::RepeatInfo { rate, delay } => {
@@ -1298,6 +1361,38 @@ mod replacement_tests {
         ));
         assert!(!is_partial_echo(Some("gmail."), Some("别的"), recent, None));
         assert!(!is_partial_echo(Some("gmail."), Some("gmail"), None, None));
+    }
+
+    #[test]
+    fn chromium_must_not_delete_against_a_matching_but_stale_echo() {
+        let (client, _server) = std::os::unix::net::UnixStream::pair().unwrap();
+        let conn = Connection::from_socket(client).unwrap();
+        let mut ime = WaylandImeState::new(conn, "test".into(), PathBuf::new(), None);
+        // Electron reports the prefix preceding the most recent commit.
+        // The editor already contains 你好你好 when the picker replaces the last word.
+        ime.pending.has_surrounding = true;
+        ime.pending.surrounding_text = "你好".into();
+        ime.pending.surrounding_cursor = 6;
+        ime.pending.surrounding_anchor = 6;
+        assert_eq!(ime.atomic_delete_bytes(Some("你好"), 2), Some(6));
+        ime.chromium_client = true;
+        assert_eq!(ime.atomic_delete_bytes(Some("你好"), 2), None);
+    }
+
+    #[test]
+    fn partial_backspaces_do_not_erase_the_first_committed_word() {
+        for echo in ["", "ni", "nihao", "你好ni"] {
+            let (local, before) = if echo.starts_with("你好") {
+                ("你好你好", "你好nihao")
+            } else {
+                ("你好", "nihao")
+            };
+            assert!(
+                is_partial_echo(Some(local), Some(echo), Some(Instant::now()), Some(before)),
+                "{echo}"
+            );
+        }
+        assert!(!is_partial_echo(Some("你好"), Some("n"), None, Some("nihao")));
     }
 
     #[test]

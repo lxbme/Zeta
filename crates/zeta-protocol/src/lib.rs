@@ -444,6 +444,8 @@ pub enum DaemonResponse {
     },
     Action {
         action: EngineAction,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        chromium_client: bool,
     },
     AsyncUpdate {
         revision: u64,
@@ -515,15 +517,40 @@ pub enum DaemonResponse {
         detail: String,
     },
     NoUpdate,
-    Ok,
+    Ok {
+        /// FocusIn can return a delivery hint without exposing the window title.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        chromium_client: bool,
+    },
     Error {
         message: String,
     },
 }
 
+impl DaemonResponse {
+    pub const OK: Self = Self::Ok { chromium_client: false };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn older_daemons_default_to_normal_wayland_delivery() {
+        let ok = r#"{"op":"ok"}"#;
+        let response = serde_json::from_str::<DaemonResponse>(ok).unwrap();
+        assert!(matches!(
+            response,
+            DaemonResponse::Ok { chromium_client: false }
+        ));
+        assert_eq!(serde_json::to_string(&response).unwrap(), ok);
+
+        let action = r#"{"op":"action","action":{"type":"pass_through","mode_badge":""}}"#;
+        assert!(matches!(
+            serde_json::from_str::<DaemonResponse>(action).unwrap(),
+            DaemonResponse::Action { chromium_client: false, .. }
+        ));
+    }
 
     #[test]
     fn backwards_compatible_key_event_without_is_password_deserializes() {

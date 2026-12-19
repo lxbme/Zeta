@@ -1131,7 +1131,7 @@ async fn handle_connection(stream: AsyncIpcStream, state: Arc<DaemonState>) -> R
                     let _ = tx.send(DaemonResponse::VoiceSettings { config: cfg.voice });
                     entry.push_tx = Some(tx);
                 }
-                let mut ok_line = serde_json::to_string(&DaemonResponse::Ok)?;
+                let mut ok_line = serde_json::to_string(&DaemonResponse::OK)?;
                 ok_line.push('\n');
                 writer.write_all(ok_line.as_bytes()).await?;
                 writer.flush().await?;
@@ -1217,7 +1217,7 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
         }
         DaemonRequest::ResetStats => {
             state.telemetry.reset();
-            DaemonResponse::Ok
+            DaemonResponse::OK
         }
         DaemonRequest::ReloadConfig => {
             let (ok, reload_count, error) = state.reload_from_disk().await;
@@ -1419,7 +1419,7 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
                     h.abort();
                 }
             }
-            DaemonResponse::Ok
+            DaemonResponse::OK
         }
         DaemonRequest::FocusIn {
             session_id,
@@ -1452,7 +1452,9 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
             entry.async_update = None;
             entry.engine.set_window(win);
             entry.engine.set_password_field(is_password);
-            DaemonResponse::Ok
+            DaemonResponse::Ok {
+                chromium_client: window::is_chromium_client(&entry.engine.ctx.window.app_class),
+            }
         }
         DaemonRequest::Reset { ref session_id } | DaemonRequest::VoiceCommitted { ref session_id } => {
             let mut sessions = state.sessions.lock().await;
@@ -1471,9 +1473,9 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
                     entry.engine.reset();
                 }
             }
-            DaemonResponse::Ok
+            DaemonResponse::OK
         }
-        DaemonRequest::VoiceStart { .. } | DaemonRequest::Subscribe { .. } => DaemonResponse::Ok,
+        DaemonRequest::VoiceStart { .. } | DaemonRequest::Subscribe { .. } => DaemonResponse::OK,
         DaemonRequest::PollAsync {
             session_id,
             revision,
@@ -1507,6 +1509,7 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
             // async tasks or clear staged semantic suggestions/hints.
             if keysym::is_modifier(keyval) {
                 return DaemonResponse::Action {
+                    chromium_client: false,
                     action: EngineAction::PassThrough {
                         mode_badge: String::new(),
                         llm_trigger: None,
@@ -1538,7 +1541,7 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
                 (rt.config.clone(), rt.lexicon.clone(), rt.llm.clone())
             };
 
-            let action = {
+            let (action, chromium_client) = {
                 let mut sessions = state.sessions.lock().await;
                 let entry = sessions
                     .entry(session_id.clone())
@@ -1560,6 +1563,7 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
                     entry.engine.set_password_field(true);
                     state.telemetry.record_password_bypass();
                     return DaemonResponse::Action {
+                        chromium_client: false,
                         action: EngineAction::PassThrough {
                             mode_badge: "隐私直通".to_string(),
                             llm_trigger: None,
@@ -1834,10 +1838,11 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
                     }
                 }
 
-                action
+                let chromium_client = window::is_chromium_client(&entry.engine.ctx.window.app_class);
+                (action, chromium_client)
             };
 
-            DaemonResponse::Action { action }
+            DaemonResponse::Action { action, chromium_client }
         }
     }
 }

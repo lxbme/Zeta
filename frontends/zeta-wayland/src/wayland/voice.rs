@@ -321,10 +321,10 @@ impl WaylandImeState {
             {
                 self.cancel_voice();
             }
-            self.forward_key(time, modifier, true);
-            if let Some(vk) = &self.vk {
-                let (down, latched, locked, group) = self.vk_mods;
-                vk.modifiers(down, latched, locked, group);
+            // A LeftAlt voice binding may be giving way to a Zeta chord.
+            if modifier != EVDEV_KEY_LEFT_ALT || self.deferred_left_alt.is_none() {
+                self.forward_key(time, modifier, true);
+                self.forward_modifiers();
             }
         }
 
@@ -384,6 +384,9 @@ impl WaylandImeState {
         }
     }
 }
+
+#[cfg(test)]
+mod alt_tests;
 
 #[cfg(test)]
 mod tests {

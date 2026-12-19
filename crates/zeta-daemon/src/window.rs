@@ -107,3 +107,66 @@ pub fn detect_window_tracker() -> Arc<dyn WindowTracker> {
     }
     Arc::new(NoopWindowTracker)
 }
+
+/// Match the final app-id component, including reverse-DNS desktop IDs.
+/// Window titles can contain arbitrary page content and are never a signal.
+pub fn is_chromium_client(app_id: &str) -> bool {
+    // Web app IDs include a URL or app key and profile, possibly with dots.
+    if app_id.starts_with("chrome-")
+        && (app_id.ends_with("-Default") || app_id.contains("-Profile_"))
+    {
+        return true;
+    }
+    let id = app_id.rsplit('.').next().unwrap_or_default().to_ascii_lowercase();
+    matches!(
+        id.as_str(),
+        "t3code"
+            | "t3-code"
+            | "t3 code"
+            | "chrome"
+            | "chromium"
+            | "chromium-browser"
+            | "google-chrome"
+            | "google-chrome-stable"
+            | "google-chrome-beta"
+            | "google-chrome-unstable"
+            | "brave-browser"
+            | "microsoft-edge"
+            | "code"
+            | "code-oss"
+            | "codium"
+            | "discord"
+            | "slack"
+            | "obsidian"
+    ) || id
+        .strip_prefix("electron")
+        .is_some_and(|suffix| suffix.bytes().all(|b| b.is_ascii_digit()))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn chromium_clients_are_identified_by_app_id() {
+        for id in [
+            "com.t3tools.T3Code",
+            "t3-code",
+            "electron",
+            "electron42",
+            "google-chrome",
+            "org.chromium.Chromium",
+            "com.google.Chrome",
+            "chrome-__tmp_example.html-Default",
+        ] {
+            assert!(super::is_chromium_client(id), "{id}");
+        }
+        for id in [
+            "",
+            "org.gnome.TextEditor",
+            "my-chrome-notes",
+            "electronica",
+            "firefox",
+        ] {
+            assert!(!super::is_chromium_client(id), "{id}");
+        }
+    }
+}
