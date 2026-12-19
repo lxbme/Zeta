@@ -1,7 +1,7 @@
 # Maintainer: lxbme <18108274905@163.com>
 pkgbase=zeta-ime-bin
 pkgname=('zeta-ime-bin' 'zeta-ime-gui-bin')
-pkgver=0.2.0
+pkgver=0.2.1
 pkgrel=1
 arch=('x86_64')
 url="https://github.com/lxbme/Zeta"
@@ -12,8 +12,8 @@ source=(
   "zeta-gui-v${pkgver}-linux-x86_64.tar.gz::${url}/releases/download/v${pkgver}/zeta-gui-v${pkgver}-linux-x86_64.tar.gz"
 )
 sha256sums=(
-  '383f5b858fe8864d73be6f3ab7e15d35ff26f656add3e3fff75e0f5393576730'
-  '6e0fd4e849e182db2820ae9374ea3b938eb69a4911da50d54df117955f28ea24'
+  'd4d59a33476e219096058911562514ee1759133ebfa66dbfbb4d47659fd0ed2e'
+  '93ca4b771a086545b2eed1fa519e8561ba9a0e99d7ccf5ef63c6cb2f7f92e56d'
 )
 
 package_zeta-ime-bin() {
