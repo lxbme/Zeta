@@ -1823,7 +1823,20 @@ impl ZetaEngine {
             if ('1'..='9').contains(&ch) {
                 let page_start = (self.selected_index / CANDIDATE_PAGE_SIZE) * CANDIDATE_PAGE_SIZE;
                 let idx = page_start + ((ch as usize) - ('1' as usize));
-                if idx < self.candidates.len() {
+                // In a version prefix like v1, selecting slot 1 would just
+                // echo the raw prefix and swallow the digit. Keep composing
+                // unless the user navigated to a different candidate.
+                let raw = self.preedit();
+                let continues_version = idx == 0
+                    && self.selected_index == 0
+                    && raw
+                        .strip_prefix(['v', 'V'])
+                        .is_some_and(|rest| rest.bytes().all(|b| b.is_ascii_digit()))
+                    && self
+                        .candidates
+                        .first()
+                        .is_some_and(|c| c.lang == CandidateLang::English && c.text == raw);
+                if idx < self.candidates.len() && !continues_version {
                     self.selected_index = idx;
                     let cross_lang = idx != 0
                         && self
@@ -3186,6 +3199,32 @@ mod tests {
             LEXICON.clone(),
             Arc::new(MemoryStore::open_in_memory().unwrap()),
         )
+    }
+
+    #[test]
+    fn native_preedit_digit_shortcuts_keep_real_candidates_and_pages() {
+        for (keys, expected) in [("2", "词1"), ("=1", "词9"), ("=2", "词10"), ("1", "v")] {
+            let mut e = writing_engine(InputMode::PreeditPopup);
+            assert_eq!(type_str(&mut e, "v"), "");
+            let raw = e.candidates[0].clone();
+            assert_eq!(raw.text, "v");
+            assert_eq!(raw.lang, CandidateLang::English);
+            e.candidates.truncate(1);
+            e.candidates.extend((1..=10).map(|i| Candidate {
+                text: format!("词{i}"),
+                lang: CandidateLang::Chinese,
+                ..raw.clone()
+            }));
+            if keys == "1" {
+                e.process_key(&KeyEvent::special(keysym::DOWN, KeyModifiers::none()), None);
+                assert_eq!(e.selected_index, 1);
+            }
+            assert_eq!(type_str(&mut e, keys), expected);
+        }
+        for (keys, expected) in [("x1", "x"), ("v ", "v"), ("v\n", "v")] {
+            let mut e = writing_engine(InputMode::PreeditPopup);
+            assert_eq!(type_str(&mut e, keys), expected);
+        }
     }
 
     #[test]

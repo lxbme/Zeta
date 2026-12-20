@@ -58,6 +58,10 @@ fn commit(engine: &mut ZetaEngine, raw: &str) -> EditId {
         panic!("missing commit")
     };
     assert_eq!(delete_before_chars, echo.chars().count());
+    bind_current(engine)
+}
+
+fn bind_current(engine: &mut ZetaEngine) -> EditId {
     let id = EditId {
         daemon_epoch: 7,
         session_id: "test".into(),
@@ -68,6 +72,85 @@ fn commit(engine: &mut ZetaEngine, raw: &str) -> EditId {
     };
     engine.bind_edit(&id);
     id
+}
+
+#[test]
+fn native_preedit_version_digits() {
+    let package = fixture::bundle("发布\tfa bu\t60\n");
+    for mode in [InputMode::PreeditPopup, InputMode::StreamReplace] {
+        for (input, expected, expected_words) in [
+            ("v1.2.3 ", "v1.2.3 ", &[][..]),
+            ("V10.12.3 ", "V10.12.3 ", &[]),
+            ("v21.0 ", "v21.0 ", &[]),
+            ("v11.1.1 ", "v11.1.1 ", &[]),
+            ("v0.1.1 ", "v0.1.1 ", &[]),
+            ("v1.2.3 fabu ", "v1.2.3 发布", &["发布"]),
+        ] {
+            let mut e = engine(mode);
+            e.set_native(package.clone(), Arc::new(EmptyView));
+            let mut body = String::new();
+            let mut words = Vec::new();
+            for c in input.chars() {
+                match e.process_verified_key(&KeyEvent::from_char(c), 1, Some(&body)) {
+                    EngineAction::PassThrough { .. } => body.push(c),
+                    EngineAction::UpdatePreedit { .. } => {}
+                    EngineAction::Commit {
+                        text,
+                        delete_before_chars,
+                        ..
+                    } => {
+                        for _ in 0..delete_before_chars {
+                            body.pop().unwrap();
+                        }
+                        body.push_str(&text);
+                        let id = bind_current(&mut e);
+                        if let Some(choice) = e.confirm_edit(&id, Outcome::Applied)
+                            && let Some(path) = choice.chosen
+                        {
+                            for segment in path.segments {
+                                if let Some(key) = segment.key {
+                                    words.push(key.text().to_owned());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            assert_eq!(body, expected, "{mode:?} {input:?}");
+            assert_eq!(words, expected_words, "{mode:?} {input:?}");
+        }
+    }
+}
+
+#[test]
+fn native_preedit_version_backspace_and_escape() {
+    use zeta_core::keysym;
+    let mut e = engine(InputMode::PreeditPopup);
+    type_raw(&mut e, "v");
+    let action = e.process_verified_key(&KeyEvent::from_char('1'), 1, Some(""));
+    assert!(
+        matches!(action, EngineAction::UpdatePreedit { .. }),
+        "{action:?}"
+    );
+    assert_eq!(e.preedit(), "v1");
+    for (key, expected) in [(keysym::BACKSPACE, "v"), (keysym::ESCAPE, "")] {
+        e.process_verified_key(&KeyEvent::special(key, Default::default()), 1, Some(""));
+        assert_eq!(e.preedit(), expected);
+    }
+}
+
+#[test]
+fn native_preedit_digit_shortcuts() {
+    for (digit, expected) in [('1', "你好"), ('2', "拟好")] {
+        let mut e = engine(InputMode::PreeditPopup);
+        type_raw(&mut e, "nihao");
+        let action = e.process_verified_key(&KeyEvent::from_char(digit), 1, Some(""));
+        assert!(
+            matches!(&action, EngineAction::Commit { text, .. } if text == expected),
+            "{action:?}"
+        );
+        assert_eq!(e.preedit(), "");
+    }
 }
 
 #[test]
