@@ -30,7 +30,7 @@ pub struct MiningJob {
 pub struct MiningResult {
     pub(crate) id: EventId,
     pub(crate) ticket: SnapshotId,
-    pub(crate) observations: BTreeMap<LexemeKey, Boundary>,
+    pub(crate) observations: Vec<(LexemeKey, Boundary)>,
 }
 
 // Compare the adjacent syllable and character, independent of how the
@@ -48,7 +48,7 @@ pub(crate) struct Boundary {
 impl MiningJob {
     pub fn run(self) -> MiningResult {
         let mut observations = BTreeMap::new();
-        'runs: for words in self.runs {
+        'runs: for words in &self.runs {
             for start in 0..words.len() {
                 let mut text = String::new();
                 let mut reading = Vec::new();
@@ -90,6 +90,38 @@ impl MiningJob {
                 }
             }
         }
+        // An AB in ABAB cannot supply either set of boundaries reliably.
+        // Check every occurrence, including ineligible predictions and words
+        // beyond the candidate budget. Tokenization may also have changed.
+        let runs = self
+            .runs
+            .iter()
+            .map(|words| {
+                words
+                    .iter()
+                    .flat_map(|t| t.key.reading().iter().copied().zip(t.key.text().chars()))
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        let mut observations = observations
+            .into_iter()
+            .filter(|(key, _)| {
+                let span = key
+                    .reading()
+                    .iter()
+                    .copied()
+                    .zip(key.text().chars())
+                    .collect::<Vec<_>>();
+                runs.iter()
+                    .flat_map(|run| run.windows(span.len()))
+                    .filter(|window| *window == span.as_slice())
+                    .nth(1)
+                    .is_none()
+            })
+            .collect::<Vec<_>>();
+        // Compare against this observation's shorter cuts on both sides,
+        // independent of the canonical sort order of the keys.
+        observations.sort_by_key(|(key, _)| key.reading().len());
         MiningResult {
             id: self.id,
             ticket: self.ticket,
@@ -163,12 +195,64 @@ impl Miner {
         self.take(key);
     }
 
+    // Discard speculation from a deleted source while keeping the proof
+    // for an already promoted, separately undoable lexical contribution.
+    pub fn cancel_pending(&mut self, id: EventId, key: &Arc<LexemeKey>) -> bool {
+        let Some(current) = self.pending.get(key) else {
+            return false;
+        };
+        if !Arc::ptr_eq(&current.key, key) {
+            return false;
+        }
+        if current.promoted {
+            return true;
+        }
+        let mut c = self.take(key).unwrap();
+        c.support.remove_mut(&id);
+        if !c.support.is_empty() {
+            self.insert(c);
+        }
+        false
+    }
+
+    fn stronger_shorter_cut(
+        &self,
+        candidate: &Candidate,
+        direct: impl Fn(&LexemeKey) -> usize,
+    ) -> bool {
+        let k = &candidate.key;
+        let reading = k.reading();
+        let dominates = |syllables: &[&str], text: &str| {
+            if syllables.len() < 2 {
+                return false;
+            }
+            let Ok(short) = LexemeKey::new(Lang::Chinese, syllables, text) else {
+                return false;
+            };
+            // Prefer an already established shorter word or one observed
+            // at least as often outside this extension as inside it.
+            let pending = self.pending.get(&short);
+            pending.is_some_and(|s| s.promoted)
+                || direct(&short) + pending.map_or(0, |s| s.support.size())
+                    >= 2 * candidate.support.size()
+        };
+        k.text()
+            .char_indices()
+            .enumerate()
+            .skip(1)
+            .any(|(i, (byte, _))| {
+                dominates(&reading[..i], &k.text()[..byte])
+                    || dominates(&reading[i..], &k.text()[byte..])
+            })
+    }
+
     // None means this key was already promoted or lost the capacity tie.
     pub fn add(
         &mut self,
         id: EventId,
         key: &LexemeKey,
         boundary: Boundary,
+        direct: impl Fn(&LexemeKey) -> usize,
     ) -> Option<(bool, Weak<LexemeKey>)> {
         if self.pending.get(key).is_some_and(|c| c.promoted) {
             return None;
@@ -179,7 +263,7 @@ impl Miner {
             promoted: false,
         });
         c.support.insert_mut(id, boundary);
-        c.promoted = c.stable();
+        c.promoted = c.stable() && !self.stronger_shorter_cut(&c, direct);
         if self.pending.size() >= MAX_PENDING {
             let (lowest, _) = self.ranks.first().unwrap();
             if lowest >= &c.rank() {

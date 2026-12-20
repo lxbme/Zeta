@@ -47,7 +47,8 @@ fn bundle() -> Arc<Bundle> {
             let words = concat!(
                 include_str!("../../zeta-engine/tests/data/lexicon.tsv"),
                 "\n和\the\t20\n去\tqu\t20\n上班\tshang ban\t23\n",
-                "吕\tlv\t20\n林\tlin\t8\n榆\tyu\t3\n蘑\tmo\t1\n",
+                "吕\tlv\t20\n林\tlin\t8\n榆\tyu\t3\n蘑\tmo\t3\n",
+                "钰\tyu\t1\n墨\tmo\t1\n",
                 "来了\tlai le\t20\n开会\tkai hui\t20\n明天\tming tian\t20\n",
             );
             let pairs = include_str!("../../zeta-engine/tests/data/pairs.tsv");
@@ -731,4 +732,226 @@ fn changing_prediction_attribution_is_not_a_new_sentence_context() {
         mine(&mut l, job);
     }
     assert_eq!(l.snapshot().count(&name()), 0);
+}
+
+#[test]
+fn repeated_ambiguous_occurrences_cannot_become_diverse_by_prediction() {
+    let mut l = Learner::new(empty());
+    let [a, b, _]: [LexemeKey; 3] = parts().try_into().unwrap();
+    let ab = key("林钰", "lin yu");
+    let row = [a.clone(), b.clone(), a.clone(), b.clone()];
+    defaults(&mut l, 1, &row);
+    defaults(&mut l, 2, &row);
+    let job = observe(
+        &mut l,
+        3,
+        vec![
+            Predicted(a.clone()),
+            Default(b.clone()),
+            Default(a),
+            Default(b),
+        ],
+    )
+    .unwrap();
+    mine(&mut l, job);
+    assert_eq!(l.snapshot().count(&ab), 0);
+}
+
+#[test]
+fn stronger_shorter_cuts_prevent_promotion_of_accidental_extensions() {
+    for short in [0..2, 1..3] {
+        let mut l = Learner::new(empty());
+        let parts = parts();
+        let shorter = &parts[short];
+        // One common two-syllable sequence has far more independent
+        // support than the three-syllable extension in either direction.
+        for i in 0..9 {
+            defaults(&mut l, i, shorter);
+        }
+        for (i, row) in contexts().iter().enumerate() {
+            defaults(&mut l, 9 + i as u64, row);
+        }
+        assert_eq!(l.snapshot().count(&name()), 0);
+    }
+}
+
+#[test]
+fn forget_one_word_preserves_undo_of_other_contributions() {
+    let a = key("我", "wo");
+    let b = key("李想", "li xiang");
+    let c = key("来了", "lai le");
+    for replace in [false, true] {
+        let mut l = Learner::new(empty());
+        observe(&mut l, 1, vec![Selected(vec![b.clone()])]);
+        observe(
+            &mut l,
+            2,
+            vec![
+                Default(a.clone()),
+                Selected(vec![b.clone()]),
+                Default(c.clone()),
+            ],
+        );
+        let d = l.forget(a.clone());
+        step(&mut l, d);
+        assert_eq!(l.snapshot().count(&a), 0);
+        assert_eq!(l.snapshot().pair_entry(&b, &c).unwrap().count, 1);
+        // Re-teaching the deleted key does not revive the deleted contribution.
+        observe(&mut l, 3, vec![Selected(vec![a.clone()])]);
+        let d = if replace {
+            let e = LearningEvent::new(EventId(4), l.view(), vec![Selected(parts())]);
+            l.replace(EventId(2), &e)
+        } else {
+            l.undo(EventId(2))
+        };
+        step(&mut l, d);
+        assert_eq!(l.snapshot().count(&a), 1);
+        assert_eq!(l.snapshot().count(&b), 1);
+        assert_eq!(l.snapshot().count(&c), 0);
+        assert_eq!(l.snapshot().pair(&b, &c), 0.);
+        assert_eq!(l.snapshot().count(&name()), u64::from(replace));
+    }
+}
+
+#[test]
+fn old_word_and_pair_recency_restored_after_undo_and_sqlite_reopen() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("undo.db");
+    let mut store = SqliteStore::open(&file).unwrap();
+    let clock = Arc::new(AtomicU64::new(86_400));
+    let now = clock.clone();
+    let mut l = Learner::with_clock(Arc::new(store.load().unwrap()), move || {
+        now.load(Ordering::SeqCst)
+    });
+    let left = key("叫", "jiao");
+    let right = key("李想", "li xiang");
+    let spans = vec![Default(left.clone()), Selected(vec![right.clone()])];
+    let commit = |l: &mut Learner, store: &mut SqliteStore, d: Delta| {
+        let batch = l.accept(d).unwrap().0.unwrap();
+        let receipt = store.apply(&batch).unwrap();
+        assert_eq!(store.apply(&batch).unwrap(), receipt);
+    };
+    let d = l.observe(&LearningEvent::new(EventId(1), l.view(), spans.clone()));
+    commit(&mut l, &mut store, d);
+    clock.store(91 * 86_400, Ordering::SeqCst);
+    let old = l.view();
+    assert_eq!(evidence(&*old, &right), 2.);
+    assert_eq!(old.pair(&left, &right), 0.125);
+    for i in 2..=3 {
+        let d = l.observe(&LearningEvent::new(EventId(i), l.view(), spans.clone()));
+        commit(&mut l, &mut store, d);
+    }
+    let d = l.undo(EventId(2));
+    commit(&mut l, &mut store, d);
+    assert_eq!(l.snapshot().entry(&right).unwrap().last_day, 91);
+    assert_eq!(l.snapshot().pair_entry(&left, &right).unwrap().last_day, 91);
+    let d = l.undo(EventId(3));
+    commit(&mut l, &mut store, d);
+    assert_eq!(evidence(&*l.view(), &right), evidence(&*old, &right));
+    assert_eq!(l.view().pair(&left, &right), old.pair(&left, &right));
+    store.flush().unwrap();
+    drop(store);
+    let reopened = SqliteStore::open(&file).unwrap().load().unwrap().at_day(91);
+    assert_eq!(evidence(&reopened, &right), evidence(&*old, &right));
+    assert_eq!(reopened.pair(&left, &right), old.pair(&left, &right));
+    assert_eq!(reopened.entry(&left).unwrap().last_day, 1);
+}
+
+#[test]
+fn partial_suffix_reranks_locally_in_the_decoder_without_global_promotion() {
+    let mut l = Learner::new(empty());
+    let p = parts();
+    let before = l.view();
+    assert_eq!(top("wojiaolinyumo", &*before), "我叫林榆蘑");
+    let job = observe(
+        &mut l,
+        1,
+        vec![
+            Default(p[0].clone()),
+            Partial(p[1].clone()),
+            Partial(p[2].clone()),
+        ],
+    )
+    .unwrap();
+    mine(&mut l, job);
+    assert_eq!(top("wojiaolinyumo", &*l.view()), "我叫林钰墨");
+    assert_eq!(top("wodeyumo", &*l.view()), top("wodeyumo", &*before));
+    assert_eq!(top("yumo", &*l.view()), top("yumo", &*before));
+    assert_eq!(l.snapshot().count(&name()), 0);
+    assert_eq!(l.snapshot().count(&key("钰墨", "yu mo")), 0);
+    let d = l.undo(EventId(1));
+    step(&mut l, d);
+    assert_eq!(top("wojiaolinyumo", &*l.view()), "我叫林榆蘑");
+}
+
+#[test]
+fn cross_midnight_replacement_preserves_and_reverses_the_latest_word_and_link_day() {
+    let clock = Arc::new(AtomicU64::new(86_400));
+    let now = clock.clone();
+    let mut l = Learner::with_clock(empty(), move || now.load(Ordering::SeqCst));
+    let left = key("叫", "jiao");
+    let right = key("李想", "li xiang");
+    let spans = vec![Default(left.clone()), Selected(vec![right.clone()])];
+    observe(&mut l, 1, spans.clone());
+    clock.store(91 * 86_400 - 1, Ordering::SeqCst);
+    observe(&mut l, 2, spans.clone());
+    let check = |l: &Learner, expected| {
+        let view = l.snapshot();
+        assert_eq!(view.entry(&left).unwrap().last_day, expected);
+        assert_eq!(view.entry(&right).unwrap().last_day, expected);
+        assert_eq!(view.pair_entry(&left, &right).unwrap().last_day, expected);
+    };
+    check(&l, 90);
+    clock.fetch_add(2, Ordering::SeqCst);
+    observe(&mut l, 3, spans.clone());
+    check(&l, 91);
+    let d = l.undo(EventId(3));
+    step(&mut l, d);
+    check(&l, 90);
+    let mut replacement = spans;
+    replacement.push(Selected(vec![key("来了", "lai le")]));
+    let e = LearningEvent::new(EventId(4), l.view(), replacement);
+    let d = l.replace(EventId(2), &e);
+    step(&mut l, d);
+    check(&l, 91);
+    let d = l.undo(EventId(4));
+    step(&mut l, d);
+    check(&l, 1);
+}
+
+#[test]
+fn expired_contribution_survives_later_undo() {
+    let clock = Arc::new(AtomicU64::new(86_400));
+    let now = clock.clone();
+    let mut l = Learner::with_clock(empty(), move || now.load(Ordering::SeqCst));
+    let left = key("叫", "jiao");
+    let right = key("李想", "li xiang");
+    let spans = vec![Default(left.clone()), Selected(vec![right.clone()])];
+    observe(&mut l, 1, spans.clone());
+    clock.store(91 * 86_400 - 90, Ordering::SeqCst);
+    observe(&mut l, 2, spans.clone());
+    clock.store(91 * 86_400 + 1, Ordering::SeqCst);
+    observe(&mut l, 3, spans);
+    clock.fetch_add(1750, Ordering::SeqCst);
+    let d = l.undo(EventId(3));
+    step(&mut l, d);
+    assert!(l.undo(EventId(2)).is_ignored());
+    let snapshot = l.snapshot();
+    assert_eq!(snapshot.count(&right), 2);
+    assert_eq!(snapshot.entry(&right).unwrap().last_day, 90);
+    assert_eq!(snapshot.pair_entry(&left, &right).unwrap().last_day, 90);
+}
+
+#[test]
+fn known_shorter_lexemes_compete_on_recent_independent_usage() {
+    for shorter in [key("林钰", "lin yu"), key("钰墨", "yu mo")] {
+        let mut l = Learner::new(empty());
+        for i in 0..9 {
+            observe(&mut l, i, vec![Default(shorter.clone())]);
+        }
+        for (i, row) in contexts().iter().enumerate() {
+            defaults(&mut l, 9 + i as u64, row);
+        }
+        assert_eq!(l.snapshot().count(&name()), 0);
+    }
 }

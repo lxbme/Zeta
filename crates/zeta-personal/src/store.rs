@@ -148,7 +148,8 @@ pub struct Batch {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Mutation {
     /// Signed counter deltas. Zero deltas can mark a retained key or refresh
-    /// the day of an existing entry. Subtraction never advances recency.
+    /// the day of an existing entry. For subtraction, supply the last
+    /// remaining usage day. Subtraction can rewind but never advance it.
     Word {
         key: LexemeKey,
         explicit: i64,
@@ -157,6 +158,8 @@ pub enum Mutation {
         flags: Flags,
     },
     /// Insert endpoints first. Undo links before removing their endpoints.
+    /// Zero refreshes an existing link. Negative counts use the last
+    /// remaining usage day, as for Word.
     Pair {
         left: LexemeKey,
         right: LexemeKey,

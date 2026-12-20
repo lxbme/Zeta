@@ -480,6 +480,8 @@ impl Snapshot {
                     e.flags.retained |= flags.retained;
                     e.flags.legacy |= flags.legacy;
                     e.flags.mined |= flags.mined;
+                } else {
+                    e.last_day = e.last_day.min(*last_day);
                 }
                 e.version = e.version.checked_add(1).ok_or(StoreError::InvalidBatch)?;
                 changes.entries.insert(key.clone());
@@ -506,10 +508,10 @@ impl Snapshot {
                 }
                 let old = self.pair_entry(left, right);
                 let day = old.map_or(*last_day, |p| {
-                    if *count > 0 {
+                    if *count >= 0 {
                         p.last_day.max(*last_day)
                     } else {
-                        p.last_day
+                        p.last_day.min(*last_day)
                     }
                 });
                 let count = adjust(old.map_or(0, |p| p.count), *count)?;

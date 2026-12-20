@@ -88,10 +88,32 @@ impl LearningEvent {
 type Link = (LexemeKey, LexemeKey);
 type Times = Map<EventId, u64>;
 
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Target {
+    Word(LexemeKey),
+    Pair(Link),
+}
+
+// A single before-image per event would resurrect timestamps on out-of-order
+// undo. Keep the older aggregate and a count per UTC day in the live window.
+#[derive(Clone, Default)]
+struct UsageDays {
+    historical: u32,
+    live: BTreeMap<u32, usize>,
+}
+
+impl UsageDays {
+    fn last_day(&self) -> u32 {
+        self.live
+            .last_key_value()
+            .map_or(self.historical, |(&last, _)| self.historical.max(last))
+    }
+}
+
 #[derive(Clone, Default)]
 struct Recent {
     times: Times,
-    next: Map<LexemeKey, Times>,
+    next: Map<LexemeKey, Map<EventId, (u64, bool)>>,
 }
 
 /// Immutable, time-pinned decoder input. A new composition picks up newly
@@ -109,10 +131,8 @@ impl LearningView {
         self.snapshot.clone()
     }
 
-    fn decay(&self, times: &Times) -> f32 {
-        times.last().map_or(0., |(_, at)| {
-            WINDOW.saturating_sub(self.now.saturating_sub(*at)) as f32 / WINDOW as f32
-        })
+    fn decay(&self, at: u64) -> f32 {
+        WINDOW.saturating_sub(self.now.saturating_sub(at)) as f32 / WINDOW as f32
     }
 }
 
@@ -133,10 +153,11 @@ impl PersonalView for LearningView {
                 ..
             } = adjusted
                 && let Some(recent) = self.recent.get(key)
+                && let Some((_, &at)) = recent.times.last()
             {
                 // An accepted prediction cannot restore full explicit strength
                 // to an old decayed word or stack a second personal bonus.
-                *evidence = evidence.max(0.5 * self.decay(&recent.times));
+                *evidence = evidence.max(0.5 * self.decay(at));
             }
             emit(&adjusted);
         });
@@ -147,7 +168,12 @@ impl PersonalView for LearningView {
             .recent
             .get(left)
             .and_then(|r| r.next.get(right))
-            .map_or(0., |times| 2.5 * self.decay(times));
+            .and_then(|times| times.last())
+            .map_or(0., |(_, &(at, anchored))| {
+                // Only an edge with a reliable neighbor has the full
+                // context bonus. A suffix-internal link carries weak evidence.
+                self.decay(at) * if anchored { 2.5 } else { 1.0 }
+            });
         self.snapshot.pair(left, right).max(local)
     }
 }
@@ -163,9 +189,18 @@ struct Counts {
 struct Evidence {
     words: BTreeMap<LexemeKey, Counts>,
     links: BTreeMap<Link, i64>,
+    restored_days: BTreeMap<Target, u32>,
 }
 
 impl Evidence {
+    fn targets(&self) -> impl Iterator<Item = Target> + '_ {
+        self.words
+            .keys()
+            .cloned()
+            .map(Target::Word)
+            .chain(self.links.keys().cloned().map(Target::Pair))
+    }
+
     fn subtract(&mut self, old: &Self) {
         for (key, counts) in &old.words {
             let change = self.words.entry(key.clone()).or_default();
@@ -177,16 +212,54 @@ impl Evidence {
         }
     }
 
-    fn mutations(self, day: u32) -> Vec<Mutation> {
+    fn mutations(self, day: u32, prior: &Snapshot) -> Vec<Mutation> {
         let mut changes = Vec::new();
         let mut added = Vec::new();
-        for ((left, right), count) in self.links {
+        // Across midnight the replacement can keep a shared word or link
+        // while its count is unchanged or smaller. Refresh that date before
+        // applying the signed net counts, without fabricating a selection.
+        for (target, &last_day) in &self.restored_days {
+            match target {
+                Target::Word(key) if prior.entry(key).is_some_and(|e| e.last_day < last_day) => {
+                    changes.push(Mutation::Word {
+                        key: key.clone(),
+                        explicit: 0,
+                        ordinary: 0,
+                        last_day,
+                        flags: Flags::default(),
+                    })
+                }
+                Target::Pair((left, right))
+                    if prior
+                        .pair_entry(left, right)
+                        .is_some_and(|p| p.last_day < last_day) =>
+                {
+                    changes.push(Mutation::Pair {
+                        left: left.clone(),
+                        right: right.clone(),
+                        count: 0,
+                        last_day,
+                    })
+                }
+                _ => {}
+            }
+        }
+        for (pair, count) in self.links {
             if count != 0 {
+                let last_day = if count < 0 {
+                    self.restored_days
+                        .get(&Target::Pair(pair.clone()))
+                        .copied()
+                        .unwrap_or(day)
+                } else {
+                    day
+                };
+                let (left, right) = pair;
                 let link = Mutation::Pair {
                     left,
                     right,
                     count,
-                    last_day: day,
+                    last_day,
                 };
                 if count < 0 {
                     changes.push(link);
@@ -212,10 +285,14 @@ impl Evidence {
             }
             if c.explicit < 0 || c.ordinary < 0 {
                 changes.push(Mutation::Word {
-                    key,
+                    key: key.clone(),
                     explicit: c.explicit.min(0),
                     ordinary: c.ordinary.min(0),
-                    last_day: day,
+                    last_day: self
+                        .restored_days
+                        .get(&Target::Word(key))
+                        .copied()
+                        .unwrap_or(day),
                     flags: Flags::default(),
                 });
             }
@@ -231,7 +308,7 @@ struct Record {
     source: BTreeSet<LexemeKey>,
     evidence: Evidence,
     touches: BTreeSet<LexemeKey>,
-    local: BTreeSet<Link>,
+    local: BTreeMap<Link, bool>,
     ticket: Option<SnapshotId>,
     fragments: Vec<Weak<LexemeKey>>,
 }
@@ -295,6 +372,7 @@ pub struct Learner {
     paused: bool,
     last: Option<EventId>,
     records: Map<EventId, Record>,
+    usage: Map<Target, UsageDays>,
     recent: Map<LexemeKey, Recent>,
     miner: Miner,
 }
@@ -322,6 +400,7 @@ impl Learner {
             paused: false,
             last: None,
             records: Map::default(),
+            usage: Map::default(),
             recent: Map::default(),
             miner: Miner::default(),
         }
@@ -361,6 +440,7 @@ impl Learner {
     fn reset(&mut self) {
         self.epoch = SnapshotId::new();
         self.records = Map::default();
+        self.usage = Map::default();
         self.recent = Map::default();
         self.miner = Miner::default();
     }
@@ -401,7 +481,7 @@ impl Learner {
         } else {
             let batch = self.snapshot.meta().batch(delta.mutations)?;
             let snapshot = self.snapshot.updated(&batch)?;
-            next.retire_evictions(&snapshot, &batch);
+            next.reconcile(&snapshot, &batch);
             next.snapshot = Arc::new(snapshot);
             Some(batch)
         };
@@ -412,9 +492,21 @@ impl Learner {
 
     // An evicted pair may later be reintroduced by an independent event.
     // Undo of its former contributor must not debit that new pair.
-    fn retire_evictions(&mut self, next: &Snapshot, batch: &Batch) {
+    fn reconcile(&mut self, next: &Snapshot, batch: &Batch) {
         let mut gone = BTreeSet::new();
         for change in &batch.mutations {
+            // Deliberate collection and legacy import are permanent evidence.
+            if let Mutation::Word {
+                key,
+                flags,
+                last_day,
+                ..
+            } = change
+                && (flags.retained || flags.legacy)
+                && let Some(days) = self.usage.get_mut(&Target::Word(key.clone()))
+            {
+                days.historical = days.historical.max(*last_day);
+            }
             if let Mutation::Pair {
                 left, right, count, ..
             } = change
@@ -434,6 +526,9 @@ impl Learner {
         }
         if gone.is_empty() {
             return;
+        }
+        for pair in &gone {
+            self.usage.remove_mut(&Target::Pair(pair.clone()));
         }
         for (id, record) in &self.records.clone() {
             if record.evidence.links.keys().any(|link| gone.contains(link)) {
@@ -467,6 +562,7 @@ impl Learner {
         let Some((record, runs, strong)) = next.evidence(event, now) else {
             return Delta::ignored();
         };
+        next.add_usage(&record);
         let mut net = record.evidence.clone();
         if let Some(id) = old
             && !next.retire(id, Some(&mut net))
@@ -489,8 +585,12 @@ impl Learner {
         let at = old
             .and_then(|id| self.records.get(&id))
             .map_or(now, |r| r.at);
-        next.delta(strong || old.is_some(), net.mutations(day(now)), job)
-            .valid_from(at)
+        next.delta(
+            strong || old.is_some(),
+            net.mutations(day(now), &self.snapshot),
+            job,
+        )
+        .valid_from(at)
     }
 
     fn evidence(&self, event: &LearningEvent, now: u64) -> Option<(Record, Vec<Vec<Token>>, bool)> {
@@ -565,7 +665,7 @@ impl Learner {
             if let Some((left, was_partial)) = previous {
                 let link = (left, key.clone());
                 if partial || was_partial {
-                    r.local.insert(link);
+                    *r.local.entry(link).or_default() |= !partial || !was_partial;
                 } else {
                     *r.evidence.links.entry(link).or_default() += 1;
                 }
@@ -580,7 +680,10 @@ impl Learner {
         {
             return None;
         }
-        if !runs.is_empty() {
+        if runs
+            .iter()
+            .any(|run| run.windows(2).any(|p| p[0].eligible && p[1].eligible))
+        {
             r.ticket = Some(SnapshotId::new());
         }
         Some((r, runs, strong))
@@ -595,7 +698,7 @@ impl Learner {
             return Delta::ignored();
         }
         let at = self.records.get(&id).unwrap().at;
-        next.delta(true, net.mutations(day(now)), None)
+        next.delta(true, net.mutations(day(now), &self.snapshot), None)
             .valid_from(at)
     }
 
@@ -616,6 +719,7 @@ impl Learner {
             .is_some_and(|(_, r)| now.saturating_sub(r.at) >= WINDOW)
         {
             self.records = Map::default();
+            self.usage = Map::default();
             self.recent = Map::default();
             self.miner = Miner::default();
             return;
@@ -634,6 +738,7 @@ impl Learner {
         };
         self.records.remove_mut(&id);
         self.recent_use(&record, id, false);
+        self.remove_usage(&record, &mut net);
         if let Some(net) = net.as_mut() {
             net.subtract(&record.evidence);
         }
@@ -646,6 +751,49 @@ impl Learner {
             }
         }
         true
+    }
+
+    fn add_usage(&mut self, record: &Record) {
+        for target in record.evidence.targets() {
+            if !self.usage.contains_key(&target) {
+                let historical = match &target {
+                    Target::Word(key) => self.snapshot.entry(key).map_or(0, |e| e.last_day),
+                    Target::Pair((left, right)) => self
+                        .snapshot
+                        .pair_entry(left, right)
+                        .map_or(0, |p| p.last_day),
+                };
+                self.usage.insert_mut(
+                    target.clone(),
+                    UsageDays {
+                        historical,
+                        ..UsageDays::default()
+                    },
+                );
+            }
+            let days = self.usage.get_mut(&target).unwrap();
+            *days.live.entry(day(record.at)).or_default() += 1;
+        }
+    }
+
+    fn remove_usage(&mut self, record: &Record, net: &mut Option<&mut Evidence>) {
+        let at = day(record.at);
+        for target in record.evidence.targets() {
+            let days = self.usage.get_mut(&target).expect("live target");
+            let count = days.live.get_mut(&at).expect("live day");
+            *count -= 1;
+            if *count == 0 {
+                days.live.remove(&at);
+            }
+            if let Some(net) = net.as_mut() {
+                net.restored_days.insert(target.clone(), days.last_day());
+            } else {
+                days.historical = days.historical.max(at);
+            }
+            if days.live.is_empty() {
+                self.usage.remove_mut(&target);
+            }
+        }
     }
 
     fn recent_use(&mut self, record: &Record, id: EventId, add: bool) {
@@ -661,10 +809,14 @@ impl Learner {
             update(&mut r.times);
             self.set_recent(key, r);
         }
-        for (left, right) in &record.local {
+        for ((left, right), &anchored) in &record.local {
             let mut r = self.recent.get(left).cloned().unwrap_or_default();
             let mut times = r.next.get(right).cloned().unwrap_or_default();
-            update(&mut times);
+            if add {
+                times.insert_mut(id, (record.at, anchored));
+            } else {
+                times.remove_mut(&id);
+            }
             if times.is_empty() {
                 r.next.remove_mut(right);
             } else {
@@ -704,7 +856,14 @@ impl Learner {
             {
                 continue;
             }
-            if let Some((promoted, fragment)) = next.miner.add(result.id, &key, boundary) {
+            // Known words also compete through their recent independent
+            // confirmations, even when already emitted as a single token.
+            let direct = |short: &LexemeKey| {
+                next.usage
+                    .get(&Target::Word(short.clone()))
+                    .map_or(0, |d| d.live.values().sum())
+            };
+            if let Some((promoted, fragment)) = next.miner.add(result.id, &key, boundary, direct) {
                 if promoted {
                     net.words.insert(
                         key.clone(),
@@ -719,7 +878,7 @@ impl Learner {
             }
         }
         let at = next.records.first().unwrap().1.at;
-        next.delta(false, net.mutations(day(now)), None)
+        next.delta(false, net.mutations(day(now), &self.snapshot), None)
             .valid_from(at)
     }
 
@@ -753,12 +912,41 @@ impl Learner {
 
     pub fn forget(&mut self, key: LexemeKey) -> Delta {
         let mut next = self.clone();
+        next.miner.forget(&key);
+        next.usage.remove_mut(&Target::Word(key.clone()));
         for (id, r) in &self.records {
-            if r.source.contains(&key) {
-                next.retire(*id, None);
+            if !r.source.contains(&key) {
+                continue;
+            }
+            // The old job cannot train again. Keep independent words and
+            // links reversible even when the forgotten key was a neighbor.
+            next.recent_use(r, *id, false);
+            let mut keep = r.clone();
+            keep.source.remove(&key);
+            keep.evidence.words.remove(&key);
+            keep.evidence.links.retain(|pair, _| {
+                if pair.0 == key || pair.1 == key {
+                    next.usage.remove_mut(&Target::Pair(pair.clone()));
+                    return false;
+                }
+                true
+            });
+            keep.local.retain(|(a, b), _| a != &key && b != &key);
+            keep.touches.remove(&key);
+            keep.ticket = None;
+            keep.fragments.retain(|fragment| {
+                let Some(k) = fragment.upgrade() else {
+                    return false;
+                };
+                next.miner.cancel_pending(*id, &k)
+            });
+            if keep.touches.is_empty() && keep.local.is_empty() && keep.fragments.is_empty() {
+                next.records.remove_mut(id);
+            } else {
+                next.recent_use(&keep, *id, true);
+                next.records.insert_mut(*id, keep);
             }
         }
-        next.miner.forget(&key);
         next.delta(true, vec![Mutation::Forget(key)], None)
     }
 
@@ -808,13 +996,9 @@ fn day(now: u64) -> u32 {
 }
 
 fn finish_run(runs: &mut Vec<Vec<Token>>, run: &mut Vec<Token>) {
-    if run
-        .windows(2)
-        .any(|pair| pair[0].eligible && pair[1].eligible)
-    {
+    // Ineligible words still disambiguate repeated occurrences elsewhere.
+    if !run.is_empty() {
         runs.push(std::mem::take(run));
-    } else {
-        run.clear();
     }
 }
 

@@ -128,6 +128,55 @@ fn run_contract(make: impl Fn() -> Box<dyn LearningStore>) {
 
     check_prefixes(&mut *store);
     check_pairs(&mut *store);
+    check_undo_dates(&mut *other);
+}
+
+fn check_undo_dates(store: &mut dyn LearningStore) {
+    let left = key("李");
+    let right = key("理");
+    add(
+        store,
+        vec![word(&left), word(&right), pair(&left, &right, DAY)],
+    );
+    let update = |by, last_day| {
+        vec![
+            Mutation::Pair {
+                left: left.clone(),
+                right: right.clone(),
+                count: by,
+                last_day,
+            },
+            Mutation::Word {
+                key: left.clone(),
+                explicit: by,
+                ordinary: 0,
+                last_day,
+                flags: Flags::default(),
+            },
+        ]
+    };
+    let current = add(store, update(2, DAY + 90));
+    assert_eq!(current.entry(&left).unwrap().last_day, DAY + 90);
+    assert_eq!(
+        current.pair_entry(&left, &right).unwrap().last_day,
+        DAY + 90
+    );
+    let no_advance = add(store, update(-1, DAY + 120));
+    assert_eq!(no_advance.entry(&left).unwrap().last_day, DAY + 90);
+    assert_eq!(
+        no_advance.pair_entry(&left, &right).unwrap().last_day,
+        DAY + 90
+    );
+    let undo = no_advance.meta().batch(update(-1, DAY)).unwrap();
+    let receipt = store.apply(&undo).unwrap();
+    assert_eq!(store.apply(&undo).unwrap(), receipt);
+    let conflicting = no_advance.meta().batch(update(-1, DAY + 1)).unwrap();
+    assert!(store.apply(&conflicting).is_err());
+    let restored = store.load().unwrap();
+    assert_eq!(restored.entry(&left).unwrap().last_day, DAY);
+    assert_eq!(restored.entry(&left).unwrap().explicit, 1);
+    assert_eq!(restored.pair_entry(&left, &right).unwrap().last_day, DAY);
+    assert_eq!(restored.pair_entry(&left, &right).unwrap().count, 1);
 }
 
 #[test]
