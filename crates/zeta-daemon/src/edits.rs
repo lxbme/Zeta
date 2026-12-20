@@ -307,6 +307,134 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn personal_english_reading_survives_native_restart_and_rime_fallback() {
+        use zeta_core::{CandidateLang, DecoderKind};
+        use zeta_personal::{PersonalService, SqliteStore};
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("personal-v1.db");
+        let word = PersonalKey {
+            lang: PersonalLanguage::English,
+            ..chinese("Alice", &["ai", "li", "si"])
+        };
+        for fresh in [true, false] {
+            let mut state = native_daemon(InputMode::PreeditPopup);
+            Arc::get_mut(&mut state).unwrap().learning = learning::Learning::new(
+                PersonalService::new(Box::new(SqliteStore::open(&db).unwrap())).unwrap(),
+            );
+            if fresh {
+                let cmd = PersonalCommand::Collect {
+                    key: word.clone(),
+                    picker: None,
+                };
+                assert_eq!(manage(&state, cmd).await.result, PersonalResult::Saved);
+            }
+            let page = manage(
+                &state,
+                PersonalCommand::List {
+                    limit: 10,
+                    cursor: None,
+                },
+            )
+            .await;
+            assert_eq!(page.entries.len(), 1);
+            assert_eq!(page.entries[0].key, word);
+            for (session, decoder) in [
+                ("native", DecoderKind::Native),
+                ("rime", DecoderKind::Rime),
+                ("fallback", DecoderKind::Rime),
+            ] {
+                {
+                    let mut runtime = state.runtime.write().await;
+                    runtime.config.general.decoder = decoder;
+                    if session == "fallback" {
+                        runtime.dictionary = None;
+                    }
+                }
+                let input = |seq, ch| VerifiedKey {
+                    session_id: session.into(),
+                    ..key(seq, ch, Some(""))
+                };
+                for (i, ch) in "ailis".chars().enumerate() {
+                    send(&state, input(i as u64 + 1, ch)).await;
+                }
+                let menu = send(&state, input(6, 'i')).await;
+                let EngineAction::UpdatePreedit { candidates, .. } = menu.action else {
+                    panic!("missing menu for {session}")
+                };
+                let slot = candidates
+                    .iter()
+                    .position(|c| c.text == "Alice")
+                    .unwrap_or_else(|| panic!("missing Alice for {session}: {candidates:?}"));
+                assert_eq!(candidates[slot].lang, CandidateLang::English, "{session}");
+                if slot == 0 {
+                    assert_eq!(menu.collect.as_ref(), Some(&word));
+                }
+                let edit = send(&state, input(7, (b'1' + slot as u8) as char)).await;
+                assert!(
+                    matches!(&edit.action, EngineAction::Commit { text, .. } if text == "Alice")
+                );
+                {
+                    let sessions = state.sessions.lock().await;
+                    let chosen = sessions[session]
+                        .engine
+                        .edit_choice(&edit.id)
+                        .unwrap()
+                        .chosen
+                        .as_ref()
+                        .unwrap();
+                    assert_eq!(chosen.segments.len(), 1);
+                    assert_eq!(chosen.segments[0].key, checked_key(&word));
+                }
+                confirm(&state, &edit, Outcome::Applied).await;
+                if decoder == DecoderKind::Native {
+                    for (i, ch) in "woailisi".chars().enumerate() {
+                        let mut next = key(i as u64 + 1, ch, Some(""));
+                        next.session_id = "mixed".into();
+                        send(&state, next).await;
+                    }
+                    let sessions = state.sessions.lock().await;
+                    assert!(
+                        sessions["mixed"]
+                            .engine
+                            .candidates()
+                            .iter()
+                            .any(|c| c.text == "我 Alice" && c.lang == CandidateLang::Mixed)
+                    );
+                }
+            }
+            state.learning.service.as_ref().unwrap().shutdown().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn migration_english_reading_stays_out_of_legacy_import_and_duplicate_bias() {
+        use zeta_core::{CandidateLang, hybrid::RimeView};
+        let state = native_daemon(InputMode::PreeditPopup);
+        old_word(&state, "ailisi", "Alice", CandidateLang::English);
+        let report = migrate(&state, true).await;
+        assert_eq!((report.bilingual, report.imported), (1, 0));
+        let word = LexemeKey::new(Lang::English, &["ai", "li", "si"], "Alice").unwrap();
+        let service = state.learning.service.as_ref().unwrap();
+        let legacy = state.memory.cached_preference(
+            zeta_core::AppCategory::ChatWriting,
+            zeta_core::SubMode::BilingualAuto,
+            "ailisi",
+        );
+        assert!(legacy.is_some());
+        service
+            .save(service.collect(&service.view(), word.clone()))
+            .unwrap();
+        let view = backend::Compatibility {
+            dictionary: None,
+            view: service.view(),
+        };
+        let matches = view.lookup("ailisi", legacy);
+        assert!(matches.legacy.is_none());
+        assert_eq!(matches.words.len(), 1);
+        assert_eq!(matches.words[0].0, word);
+    }
+
+    #[tokio::test]
     async fn personal_pages_and_exact_reading_survive_restart() {
         use zeta_personal::{PersonalService, SqliteStore};
         let dir = tempfile::tempdir().unwrap();

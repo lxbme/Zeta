@@ -271,7 +271,7 @@ impl ZetaEngine {
             .map(|candidate| {
                 let word = matched.words.iter().find(|(k, _)| {
                     k.text() == candidate.text
-                        && candidate.lang == CandidateLang::Chinese
+                        && candidate.lang == CandidateLang::from(k.lang())
                         && matches!(
                             candidate.source,
                             CandidateSource::Rime | CandidateSource::Memory
@@ -384,13 +384,15 @@ impl ZetaEngine {
             .iter()
             .enumerate()
             .map(|(rank, path)| {
-                let has_chinese = path.segments.iter().any(|s| s.key.is_some());
-                let lang = if !has_chinese {
-                    CandidateLang::English
-                } else if path.segments.iter().any(|s| s.key.is_none()) {
+                let mut languages = path
+                    .segments
+                    .iter()
+                    .map(|s| s.key.as_ref().map_or(Lang::English, LexemeKey::lang));
+                let first = languages.next().unwrap_or(Lang::English);
+                let lang = if languages.any(|lang| lang != first) {
                     CandidateLang::Mixed
                 } else {
-                    CandidateLang::Chinese
+                    first.into()
                 };
                 Candidate {
                     raw_input: raw.clone(),

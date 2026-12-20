@@ -71,6 +71,15 @@ pub enum CandidateLang {
     Mixed,
 }
 
+impl From<zeta_engine::Lang> for CandidateLang {
+    fn from(lang: zeta_engine::Lang) -> Self {
+        match lang {
+            zeta_engine::Lang::Chinese => Self::Chinese,
+            zeta_engine::Lang::English => Self::English,
+        }
+    }
+}
+
 impl CandidateLang {
     pub fn as_str(&self) -> &'static str {
         match self {

@@ -384,11 +384,15 @@ pub(crate) fn fuse_with_search(
         let floor = (0.92 + 0.18 * evidence / (1. + evidence)).min(cap);
         if let Some(c) = candidates.iter_mut().find(|c| c.text == word.text()) {
             c.score = c.score.max(floor);
+            if word.lang() == zeta_engine::Lang::English {
+                c.lang = word.lang().into();
+                c.source = CandidateSource::Memory;
+            }
         } else {
             candidates.push(Candidate {
                 text: word.text().to_owned(),
                 raw_input: raw_input.to_owned(),
-                lang: CandidateLang::Chinese,
+                lang: word.lang().into(),
                 score: floor,
                 source: CandidateSource::Memory,
                 comment: Some("习惯".into()),

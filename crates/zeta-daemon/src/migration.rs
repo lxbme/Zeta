@@ -79,7 +79,6 @@ impl Search<'_> {
                 more |= hit.has_children();
                 if rest.is_empty()
                     && let PersonalHit::Word { key, evidence, .. } = hit
-                    && key.lang() == Lang::Chinese
                     && key
                         .reading()
                         .iter()
@@ -99,6 +98,12 @@ impl Search<'_> {
     }
 }
 
+/// Legacy import requires a Chinese word proved by the base dictionary.
+/// A collected name of either language is available for live matching only.
+fn legacy_words(raw: &str, bundle: &Bundle) -> Option<Matches> {
+    exact_words(raw, Some(bundle), &EmptyView)
+}
+
 /// A separate diagnostic for strings covered only by several words.
 /// Only the single-word proof above can ever license an import.
 fn multiple_words(raw: &str, text: &str, bundle: &Bundle) -> bool {
@@ -114,7 +119,7 @@ fn multiple_words(raw: &str, text: &str, bundle: &Bundle) -> bool {
                 return false;
             }
             budget -= 1;
-            let Some(words) = exact_words(&spelling[..end], Some(bundle), &EmptyView) else {
+            let Some(words) = legacy_words(&spelling[..end], bundle) else {
                 continue;
             };
             let remaining = spelling[end..].trim_start_matches('\'');
@@ -158,7 +163,7 @@ pub(crate) fn preview_legacy(source: &MemoryStore, bundle: &Bundle) -> Result<Mi
             counts.sentence += 1;
             return Ok(());
         }
-        let Some(exact) = exact_words(&row.raw_input, Some(bundle), &EmptyView) else {
+        let Some(exact) = legacy_words(&row.raw_input, bundle) else {
             counts.invalid += 1;
             return Ok(());
         };

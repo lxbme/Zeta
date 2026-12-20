@@ -121,7 +121,16 @@ impl RimeView for Compatibility {
                 .or_insert(Some((key, score)));
         }
         let legacy = legacy.filter(|entry| {
-            if snapshot.meta().generation != 0 {
+            // A collected key owns its preference in either language. Do
+            // not boost the same surface a second time from an old record.
+            if snapshot.meta().generation != 0
+                || unique
+                    .get(&entry.preferred_text)
+                    .is_some_and(|item| match item {
+                        Some((key, _)) => snapshot.entry(key).is_some(),
+                        None => true, // Competing readings cannot establish a unique bias.
+                    })
+            {
                 return false;
             }
             if entry.preferred_lang != CandidateLang::Chinese {
@@ -130,12 +139,6 @@ impl RimeView for Compatibility {
             }
             !snapshot.meta().legacy_suppressed()
                 && !forgotten(&snapshot, raw, Lang::Chinese, &entry.preferred_text)
-                && !unique
-                    .get(&entry.preferred_text)
-                    .is_some_and(|item| match item {
-                        Some((key, _)) => snapshot.entry(key).is_some(),
-                        None => true, // Competing readings cannot establish a unique bias.
-                    })
         });
         RimeMatches {
             legacy,
