@@ -62,6 +62,8 @@ struct Contribution {
 
 #[derive(Default)]
 pub(crate) struct SessionLearning {
+    // None in ordinary sessions. Only the isolated worker narrows publication.
+    pub(crate) replay: Option<zeta_protocol::replay::Policy>,
     pub(crate) view: Option<Arc<LearningView>>,
     edits: VecDeque<Edit>,
     contributions: HashMap<u64, Contribution>,
@@ -139,6 +141,10 @@ impl SessionLearning {
     }
 
     fn apply(&mut self, learning: &Learning, id: &EditId, choice: &ConfirmedChoice) {
+        use zeta_protocol::replay::Policy;
+        if self.replay == Some(Policy::Off) {
+            return;
+        }
         if !choice.restores.is_empty() {
             // A literal can reverse multiple independently converted domain
             // labels. Only this Applied permits the prior evidence to change.
@@ -146,7 +152,15 @@ impl SessionLearning {
                 self.publish(learning, target, id.op_seq, Vec::new());
             }
         } else {
-            self.publish(learning, id, id.op_seq, learning_spans(choice));
+            let mut spans = learning_spans(choice);
+            if self.replay == Some(Policy::Explicit) {
+                for span in &mut spans {
+                    if matches!(span, LearningSpan::Default(_) | LearningSpan::Predicted(_)) {
+                        *span = LearningSpan::Break;
+                    }
+                }
+            }
+            self.publish(learning, id, id.op_seq, spans);
         }
     }
 

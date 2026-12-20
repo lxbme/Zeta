@@ -319,6 +319,14 @@ impl ZetaEngine {
             .map(|e| &e.choice)
     }
 
+    /// Candidate order after fusion, including untrusted Rime choices that
+    /// cannot appear in the learning trace. Only for the just-finished input.
+    pub fn decision_page(&self, revision: u64, raw: &str) -> Option<&[Candidate]> {
+        let last = self.last_commit.as_ref()?;
+        (revision == self.revision() && last.raw_input == raw)
+            .then(|| &last.alternatives[..last.alternatives.len().min(super::CANDIDATE_PAGE_SIZE)])
+    }
+
     pub(super) fn recompute_native(&mut self) -> Option<LlmTrigger> {
         let raw = self.active_raw().to_owned();
         let mut input = DecodeInput::new(&raw);

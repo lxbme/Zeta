@@ -1,6 +1,7 @@
 mod voice;
 mod assets;
 mod edits;
+mod replay;
 mod learning;
 mod backend;
 mod migration;
@@ -1119,6 +1120,9 @@ fn spawn_session_reaper(state: Arc<DaemonState>) {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    if std::env::args_os().skip(1).eq(["--replay-worker"]) {
+        return replay::run().await;
+    }
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()

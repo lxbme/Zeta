@@ -83,3 +83,13 @@ impl BenchSummary {
         Ok(())
     }
 }
+
+pub(super) fn replay(cfg: &zeta_cli::replay::RunConfig) -> Result<()> {
+    use std::io::{BufWriter, Write};
+    let report = zeta_cli::replay::run_suite(cfg)?;
+    let mut output = BufWriter::new(std::io::stdout().lock());
+    serde_json::to_writer(&mut output, &report)?;
+    writeln!(output)?;
+    output.flush()?;
+    Ok(())
+}

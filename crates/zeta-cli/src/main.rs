@@ -40,6 +40,8 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
+    /// Isolated local comparison using the matching sibling daemon.
+    Replay(zeta_cli::replay::RunConfig),
     /// Interactive typing sandbox to test L0/L1/L2, Undo&Flip, and scenarios
     Sandbox {
         #[arg(long, default_value = "code")]
@@ -362,9 +364,34 @@ fn build_pinyin(config: &ZetaConfig, force_mock: bool) -> Result<Arc<dyn PinyinE
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    if let Commands::Replay(mut cfg) = cli.command {
+        anyhow::ensure!(!cli.mock_pinyin, "mock replay is unsupported");
+        if let Some(path) = cli.config {
+            // Only explicit package configuration is meaningful offline.
+            // Never load a profile, socket, default config or user path.
+            anyhow::ensure!(
+                cfg.backend == "native" && cfg.dictionary.is_none(),
+                "specify one dictionary source for native replay"
+            );
+            #[derive(Deserialize)]
+            struct Assets {
+                general: General,
+            }
+            #[derive(Deserialize)]
+            struct General {
+                dictionary_path: PathBuf,
+            }
+            let raw = std::fs::read_to_string(path)?;
+            let assets: Assets = toml::from_str(&raw)
+                .map_err(|_| anyhow::anyhow!("expected general.dictionary_path"))?;
+            cfg.dictionary = Some(assets.general.dictionary_path);
+        }
+        return bench::replay(&cfg);
+    }
     let config = ZetaConfig::load_or_default(cli.config.as_deref())?;
 
     match cli.command {
+        Commands::Replay(_) => unreachable!(),
         Commands::Ping { socket, json } => cmd_ping(&config, socket, json).await,
         Commands::Stats {
             socket,

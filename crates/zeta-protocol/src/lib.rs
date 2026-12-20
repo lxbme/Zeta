@@ -1,4 +1,5 @@
 pub mod ipc;
+pub mod replay;
 
 use serde::{Deserialize, Serialize};
 use zeta_core::voice::VoiceConfig;
