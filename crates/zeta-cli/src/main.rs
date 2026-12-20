@@ -1,3 +1,4 @@
+mod bench;
 mod init;
 
 use std::io::{self, Write};
@@ -6,6 +7,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
+use bench::BenchSummary;
 use clap::{Parser, Subcommand, ValueEnum};
 use serde::Deserialize;
 use zeta_core::{
@@ -61,6 +63,15 @@ enum Commands {
         /// Force Stream-and-Replace input mode during benchmark
         #[arg(long)]
         stream: bool,
+        /// Exit with an error if any case fails or the suite is empty
+        #[arg(long)]
+        strict: bool,
+        /// Fail if the actual pinyin backend differs (e.g. mock or librime)
+        #[arg(long)]
+        require_backend: Option<String>,
+        /// Emit one JSON object per case and a final summary on stdout
+        #[arg(long)]
+        jsonl: bool,
     },
     /// Inspect or clean local SQLite correction memory
     Memory {
@@ -371,12 +382,28 @@ async fn main() -> Result<()> {
             llm_profile,
             compare_strategies,
             stream,
+            strict,
+            require_backend,
+            jsonl,
         } => {
             let mut cfg = config;
             if stream {
                 cfg.general.input_mode = InputMode::StreamReplace;
             }
-            cmd_bench(cfg, cli.mock_pinyin, file, llm_profile, compare_strategies).await
+            let summary = cmd_bench(
+                cfg,
+                cli.mock_pinyin,
+                file,
+                llm_profile,
+                compare_strategies,
+                jsonl,
+            )
+            .await?;
+            if strict {
+                summary.validate(require_backend.as_deref())
+            } else {
+                summary.validate_backend(require_backend.as_deref())
+            }
         }
     }
 }
@@ -905,7 +932,8 @@ async fn cmd_bench(
     file: PathBuf,
     llm_profile: Option<String>,
     compare_strategies: bool,
-) -> Result<()> {
+    jsonl: bool,
+) -> Result<BenchSummary> {
     let raw = std::fs::read_to_string(&file)
         .with_context(|| format!("reading benchmark cases from {}", file.display()))?;
     let cases: Vec<BenchCase> = serde_json::from_str(&raw)?;
@@ -941,14 +969,19 @@ async fn cmd_bench(
         vec![("L0+L1 (Standalone)".into(), None)]
     };
 
-    println!(
-        "=== Zeta Benchmark Suite ({} cases, pinyin={}) ===\n",
-        cases.len(),
-        pinyin.name()
-    );
+    let mut summary = BenchSummary::new(pinyin.name());
+    if !jsonl {
+        println!(
+            "=== Zeta Benchmark Suite ({} cases, pinyin={}) ===\n",
+            cases.len(),
+            pinyin.name()
+        );
+    }
 
     for (label, strat) in strategies {
-        println!("--- Strategy: {label} ---");
+        if !jsonl {
+            println!("--- Strategy: {label} ---");
+        }
         let llm = LlmClient::new(config.llm.clone());
         // Warm up model in VRAM before measuring latency
         if let Some(s) = strat {
@@ -1082,20 +1115,14 @@ async fn cmd_bench(
                 }
             }
 
-            let ok = output == case.expected;
-            if ok {
+            if summary.record(case, &label, &output, jsonl) {
                 passed += 1;
             }
-            println!(
-                "  [{}] {} ({})\n      got:      {:?}\n      expected: {:?}",
-                if ok { "PASS" } else { "FAIL" },
-                case.name,
-                case.category,
-                output,
-                case.expected
-            );
         }
 
+        if jsonl {
+            continue;
+        }
         let acc = (passed as f64 / cases.len().max(1) as f64) * 100.0;
         println!(
             "\nSummary [{label}]: {passed}/{} passed ({acc:.1}%)",
@@ -1137,7 +1164,10 @@ async fn cmd_bench(
         println!();
     }
 
-    Ok(())
+    if jsonl {
+        println!("{}", serde_json::to_string(&summary)?);
+    }
+    Ok(summary)
 }
 
 async fn apply_event_to_buffer(

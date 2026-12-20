@@ -46,8 +46,16 @@ jobs:
 
       - name: Run offline regression benchmarks (mock pinyin)
         run: |
-          ./target/release/zeta-cli --mock-pinyin bench -f benchmarks/cases.json
-          ./target/release/zeta-cli --mock-pinyin bench -f benchmarks/cases_phase2.json --stream
+          HOME=$(mktemp -d)
+          export HOME XDG_CONFIG_HOME="$HOME/config" XDG_DATA_HOME="$HOME/data"
+          ./target/release/zeta-cli --mock-pinyin bench -f benchmarks/cases.json --strict --require-backend mock
+          ./target/release/zeta-cli --mock-pinyin bench -f benchmarks/cases_phase2.json --stream --strict --require-backend mock
+
+      - name: Run offline streaming regression benchmark (librime)
+        run: |
+          HOME=$(mktemp -d)
+          export HOME XDG_CONFIG_HOME="$HOME/config" XDG_DATA_HOME="$HOME/data" TMPDIR="$HOME"
+          ./target/release/zeta-cli bench -f benchmarks/cases_phase2.json --stream --strict --require-backend librime
 
   windows-core-check:
     runs-on: windows-latest
