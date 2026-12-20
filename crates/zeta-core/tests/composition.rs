@@ -260,3 +260,30 @@ fn legacy_reset_retains_the_full_key_log_until_the_boundary() {
         }
     }
 }
+
+#[test]
+fn legacy_reset_after_window_change_ignores_the_previous_fields_echo() {
+    for echo_at_space in [None, Some(RAW), Some("odao")] {
+        let mut e = engine();
+        for ch in RAW[..SPLIT].chars() {
+            e.process_key(&KeyEvent::from_char(ch), None);
+        }
+        e.set_window(Default::default());
+        e.reset();
+        for (offset, ch) in RAW[SPLIT..].chars().enumerate() {
+            let stale = (offset == 0).then_some(&RAW[..SPLIT]);
+            let action = e.process_key(&KeyEvent::from_char(ch), stale);
+            assert!(matches!(action, EngineAction::PassThrough { .. }));
+        }
+        let tracked = e.stream_word().to_owned();
+        let action = e.process_key(&KeyEvent::from_char(' '), echo_at_space);
+        assert!(
+            matches!(action, EngineAction::PassThrough { .. }),
+            "{action:?}"
+        );
+        assert_eq!(tracked, "odao");
+        assert_eq!(e.ctx.line_buf.current_line(), "odao ");
+        assert!(e.preserved_boundary());
+        assert!(e.stream_word().is_empty());
+    }
+}

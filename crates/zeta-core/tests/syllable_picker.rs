@@ -19,6 +19,8 @@ impl PinyinEngine for Dictionary {
             self.deep_queries.lock().unwrap().push(raw.to_owned());
         }
         let words = match raw {
+            "nihao" => vec!["你好".into(), "拟好".into()],
+            "linmo" => vec!["林墨".into(), "临摹".into()],
             "linyumo" => vec!["淋雨么".to_string()],
             "lin'yumo" => vec!["林榆蘑".to_string()],
             "linyu" => vec!["淋雨".to_owned()],
@@ -451,5 +453,76 @@ fn verified_manual_commit_exposes_the_trace_without_teaching_before_a_receipt() 
         assert_eq!(e.composition().selected_readings(), ["lin", "yu", "mo"]);
         assert_eq!(e.composition().selected_spans()[1].syllables, 1..3);
         assert!(e.recent_glossary(1).is_empty());
+    }
+}
+
+#[test]
+fn post_commit_picker_starts_the_next_letter_in_the_queued_mode() {
+    // The first fixture uses the alternative picker, the second has a character menu too.
+    for (raw, original, alternative) in [("nihao", "你好", "拟好"), ("linmo", "林墨", "临摹")]
+    {
+        let (mut e, _) = engine(InputMode::StreamReplace);
+        type_raw(&mut e, raw);
+        assert!(
+            matches!(press(&mut e, keysym::SPACE), EngineAction::Commit { text, .. } if text == original)
+        );
+        let picker = press(&mut e, keysym::TAB);
+        assert!(
+            matches!(&picker, EngineAction::UpdatePreedit { candidates, selected_index, .. } if candidates[*selected_index].text == alternative),
+            "{picker:?}"
+        );
+        e.set_temporary_preedit(true);
+        assert_eq!(e.effective_input_mode(), InputMode::StreamReplace);
+        let action = e.process_verified_key(&KeyEvent::from_char('l'), 1, Some(original));
+        assert!(
+            matches!(&action, EngineAction::Commit { text, delete_before_chars: 2, .. } if text == alternative),
+            "{action:?}"
+        );
+        assert_eq!(e.effective_input_mode(), InputMode::PreeditPopup);
+        assert_eq!(e.stream_word(), "");
+        assert_eq!(e.preedit(), "l");
+        assert!(!e.candidates().is_empty());
+        assert_eq!(e.ctx.line_buf.current_line(), alternative);
+        let enter = KeyEvent::special(keysym::RETURN, KeyModifiers::none());
+        assert!(matches!(
+            e.process_verified_key(&enter, 1, Some(alternative)),
+            EngineAction::Commit { text, delete_before_chars: 0, .. } if text == "l"
+        ));
+        assert_eq!(e.ctx.line_buf.current_line(), format!("{alternative}l"));
+        assert!(e.active_raw().is_empty());
+    }
+}
+
+#[test]
+fn no_echo_picker_boundaries_request_fallback() {
+    for key in [
+        '1' as u32,
+        keysym::RETURN,
+        keysym::KP_ENTER,
+        keysym::SPACE,
+        ',' as u32,
+    ] {
+        let (mut e, _) = engine(InputMode::StreamReplace);
+        type_raw(&mut e, "linyumo");
+        let first = page(press(&mut e, keysym::TAB), "");
+        let index = first.iter().position(|choice| choice.text == "林").unwrap();
+        let select = KeyEvent::special('1' as u32 + index as u32, KeyModifiers::none());
+        let second = page(e.process_verified_key(&select, 1, None), "");
+        assert!(!e.preserved_boundary());
+        assert_eq!(second[0].text, "雨墨");
+        let boundary = KeyEvent::special(key, KeyModifiers::none());
+        let action = e.process_verified_key(&boundary, 1, None);
+        assert!(
+            matches!(action, EngineAction::PassThrough { .. }),
+            "{action:?}"
+        );
+        assert!(e.preserved_boundary(), "missing marker for {key:x}");
+        assert!(e.active_raw().is_empty());
+        assert!(e.composition().selected_spans().is_empty());
+        assert!(e.recent_glossary(1).is_empty());
+        e.set_temporary_preedit(e.preserved_boundary());
+        e.process_verified_key(&KeyEvent::from_char('l'), 1, None);
+        assert_eq!(e.preedit(), "l");
+        assert!(!e.preserved_boundary());
     }
 }

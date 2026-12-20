@@ -341,7 +341,10 @@ impl ZetaEngine {
         self.dotted_prefix = None;
         self.composition.advance(InputEvent::SoftReset);
         self.clear_candidates();
-        self.needs_stream_rehydrate = self.active_raw().is_empty();
+        // A focus interruption can intentionally leave the buffer empty. Its
+        // protection must survive a subsequent soft reset and a stale echo.
+        self.needs_stream_rehydrate =
+            self.active_raw().is_empty() && !self.composition.needs_echo();
         self.last_commit_was_chinese = false;
         self.last_adapted_punct = None;
     }
@@ -437,14 +440,22 @@ impl ZetaEngine {
                 event.keyval,
                 keysym::SPACE | keysym::RETURN | keysym::KP_ENTER
             ) || matches!(ascii, Some('1'..='9')));
+        if picker_choice
+            && let Some(picker) = &self.syllable_picker
+            && picker.local_choice(event, self.composition.remaining().len())
+        {
+            return false;
+        }
         let edit_previous = self.stream_word().is_empty()
             && self.is_stream_picker_active()
             && (picker_choice || ascii.is_some_and(|ch| ch.is_ascii_alphabetic()));
         if undo || edit_previous {
-            return self
+            let missing = self
                 .last_commit
                 .as_ref()
                 .is_none_or(|last| !matches_suffix(&last.committed_text));
+            self.preserved_boundary = missing && picker_choice;
+            return missing;
         }
         if event.modifiers.has_non_shift()
             || self.effective_input_mode() != InputMode::StreamReplace
@@ -453,10 +464,11 @@ impl ZetaEngine {
             return false;
         }
         let boundary = ascii.is_some_and(|ch| ch == ' ' || is_sentence_boundary_punct(ch));
-        (boundary || picker_choice)
+        self.preserved_boundary = (boundary || picker_choice)
             && self.composition.advance(InputEvent::Boundary {
                 confirmed_before: before,
-            }) == Decision::Preserve
+            }) == Decision::Preserve;
+        self.preserved_boundary
     }
 
     fn process_input(
@@ -489,10 +501,6 @@ impl ZetaEngine {
 
         let check_echo = verified || self.composition.needs_echo();
         if check_echo && self.missing_edit_evidence(event, surrounding_before) {
-            self.preserved_boundary = !self.stream_word().is_empty()
-                && event
-                    .as_ascii_char()
-                    .is_some_and(|ch| ch == ' ' || is_sentence_boundary_punct(ch));
             self.clear_active_composition();
             self.dotted_prefix = None;
             self.last_commit = None;
@@ -527,7 +535,7 @@ impl ZetaEngine {
                 self.semantic_window.clear();
                 self.ctx.reconcile_surrounding(Some(before));
             }
-            if self.preedit().is_empty() && self.stream_word().is_empty() {
+            if self.active_raw().is_empty() && !self.composition.needs_echo() {
                 // Some clients echo the previous field for the first key after
                 // clearing. Recover the literal prefix once the fresh echo arrives.
                 let was_inline = self.ctx.sub_mode == SubMode::InlineCodePassThrough
@@ -1285,79 +1293,31 @@ impl ZetaEngine {
         })
     }
 
-    /// When the user pressed `Tab` to highlight another candidate and immediately types a new character
-    /// without pressing Space/Return, atomically commit the highlighted candidate + that character.
+    /// A letter can accept a highlighted choice and start a new composition.
+    /// The new mode decides whether that letter is committed or held in preedit.
     fn commit_stream_picker_and_append_char(&mut self, ch: char) -> Option<EngineAction> {
-        let target_idx = self.stream_picker_cursor;
-        let last = self.last_commit.as_mut()?;
-        if target_idx >= last.alternatives.len() || target_idx == last.alt_cursor {
-            return None;
-        }
-        if !ch.is_ascii_alphabetic() {
+        let target = self.stream_picker_cursor;
+        if !ch.is_ascii_alphabetic() || target == self.last_commit.as_ref()?.alt_cursor {
             return None;
         }
 
-        let prev_committed = last.committed_text.clone();
-        let trailing = last.trailing_punct;
-        let force_ascii = self.force_ascii_punct;
-        let prev_chars = prev_committed.chars().count();
-        let next_cand = last.alternatives[target_idx].clone();
-        let mut committed_word = next_cand.text.clone();
-        let is_zh = ends_with_cjk(&committed_word);
-        let new_trailing = match trailing {
-            Some(' ') if is_zh => None,
-            Some(p) => {
-                let normalized = fullwidth_to_ascii_punct(p);
-                let adapted = if is_zh && !force_ascii && normalized != ' ' {
-                    self.ctx.adapt_punctuation(normalized, true)
-                } else {
-                    normalized
-                };
-                committed_word.push(adapted);
-                Some(adapted)
-            }
-            None => None,
-        };
-        let raw_clone = last.raw_input.clone();
-
-        self.ctx.observe_backspace(prev_chars);
-        self.ctx.observe_committed(&committed_word);
-        self.ctx.observe_committed(&ch.to_string());
-        self.last_commit_was_chinese = ends_with_cjk(&committed_word);
-
-        last.alt_cursor = target_idx;
-        last.committed_text = committed_word.clone();
-        last.chosen_lang = next_cand.lang;
-        last.trailing_punct = new_trailing;
-        last.timestamp = Instant::now();
-
-        if let Some(tok) = self.semantic_window.back_mut() {
-            if tok.raw_input.eq_ignore_ascii_case(&raw_clone) {
-                tok.committed_text = next_cand.text.clone();
-                tok.lang = next_cand.lang;
-                tok.trailing_punct = new_trailing;
+        let mut action = self.apply_stream_alternative_index(target, false)?;
+        let mode = self.effective_input_mode();
+        self.composition.advance(InputEvent::Append { ch, mode });
+        if let EngineAction::Commit { text, hint, .. } = &mut action {
+            *hint = None;
+            match mode {
+                InputMode::StreamReplace => {
+                    self.ctx.observe_passthrough_char(ch);
+                    text.push(ch);
+                }
+                InputMode::PreeditPopup => {
+                    // The verified reply sends this buffer as next_preedit.
+                    self.recompute_preedit();
+                }
             }
         }
-        self.record_session_correction(&raw_clone, &next_cand.text, next_cand.lang);
-
-        // Start tracking the newly typed ASCII letter seamlessly in stream_word
-        self.composition.advance(InputEvent::Append {
-            ch,
-            mode: InputMode::StreamReplace,
-        });
-
-        let mut text_with_ch = committed_word;
-        text_with_ch.push(ch);
-        Some(EngineAction::Commit {
-            text: text_with_ch,
-            delete_before_chars: prev_chars,
-            mode_badge: self.mode_badge(),
-            is_undo_flip: false,
-            hint: None,
-            candidates: Vec::new(),
-            selected_index: 0,
-            semantic_trigger: None,
-        })
+        Some(action)
     }
 
     fn apply_stream_alternative_index(

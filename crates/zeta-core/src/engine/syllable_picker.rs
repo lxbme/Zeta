@@ -21,6 +21,32 @@ struct Choice {
     alternative: Option<usize>,
 }
 
+impl Menu {
+    fn confirmation_target(&self, event: &KeyEvent) -> Option<usize> {
+        if let Some(ch @ '1'..='9') = event.as_ascii_char() {
+            let start = self.cursor / CANDIDATE_PAGE_SIZE * CANDIDATE_PAGE_SIZE;
+            return Some(start + (ch as usize - '1' as usize));
+        }
+        matches!(
+            event.keyval,
+            keysym::SPACE | keysym::RETURN | keysym::KP_ENTER
+        )
+        .then_some(self.cursor)
+    }
+}
+
+impl SyllablePicker {
+    /// An unavailable digit or a prefix choice only updates the menu.
+    pub(super) fn local_choice(&self, event: &KeyEvent, remaining: usize) -> bool {
+        self.menu.confirmation_target(event).is_some_and(|index| {
+            self.menu
+                .choices
+                .get(index)
+                .is_none_or(|choice| choice.consumed < remaining)
+        })
+    }
+}
+
 /// Find a complete reading with the fewest syllables. Prefer a longer final
 /// syllable on ties (fan-gan over fang-an). Apostrophes force a boundary.
 fn split_syllables(raw: &str) -> Option<Vec<&'static str>> {
@@ -251,15 +277,11 @@ impl ZetaEngine {
                     let punct = event
                         .as_ascii_char()
                         .filter(|&ch| is_sentence_boundary_punct(ch));
-                    let target = if let Some(ch @ '1'..='9') = event.as_ascii_char() {
-                        menu.cursor / CANDIDATE_PAGE_SIZE * CANDIDATE_PAGE_SIZE
-                            + (ch as usize - '1' as usize)
-                    } else if matches!(
-                        event.keyval,
-                        keysym::SPACE | keysym::RETURN | keysym::KP_ENTER
-                    ) || (!picker.replacing
+                    let target = if let Some(target) = menu.confirmation_target(event) {
+                        target
+                    } else if !picker.replacing
                         && punct.is_some()
-                        && menu.choices[menu.cursor].consumed == self.composition.remaining().len())
+                        && menu.choices[menu.cursor].consumed == self.composition.remaining().len()
                     {
                         menu.cursor
                     } else {
