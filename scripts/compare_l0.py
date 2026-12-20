@@ -306,7 +306,7 @@ def interval(metric, left, right, higher):
 
 
 def rate(groups, a, b, den_a=None, den_b=None, scale=1, higher=True):
-    metric = dict(interval=None, direction="hold", delta=None)
+    metric = dict(interval=None, direction="hold", delta=None, paired_differences=None)
     if None in a or None in b:
         metric.update(missing_candidate=a.count(None), missing_reference=b.count(None))
         for name, values, den in [("candidate", a, den_a), ("reference", b, den_b)]:
@@ -318,6 +318,10 @@ def rate(groups, a, b, den_a=None, den_b=None, scale=1, higher=True):
         den_a = den_b = [1]*len(a)
         metric.update(wins=sum(x > y if higher else x < y for x, y in zip(a, b)),
                       losses=sum(x < y if higher else x > y for x, y in zip(a, b)))
+    # Equal totals can hide compensating changes. Count paired disagreements
+    # before removing row identities, including changes in eligibility.
+    metric["paired_differences"] = sum(
+        x != y or u != v for x, y, u, v in zip(a, b, den_a, den_b, strict=True))
     for name, values, den in [("candidate", a, den_a), ("reference", b, den_b)]:
         metric[name] = dict(numerator=sum(values), denominator=sum(den),
                             rate=scale*sum(values)/sum(den) if sum(den) else None)
@@ -548,7 +552,7 @@ def _unsafe(value):
             counts = item.get("safety_failures", [])
             if not isinstance(counts, list):
                 counts = [counts]
-            counts = counts + [item.get(k) for k in INCIDENTS]
+            counts = counts + [item.get(k) for k in (*INCIDENTS, "uncertain_presses")]
             if any(type(n) is int and n > 0 for n in counts):
                 return True
             if (item.get("fatal_safety") in ("WrongTarget", "ReplacementRange", "NoEcho",
@@ -584,10 +588,38 @@ def _latency(s, minimum=30):
     return values[1]
 
 
-def _paired(metric, name, count):
+def _quality_control(metric, name, count, native_cold, both_off):
+    """Recognize structural controls without assigning them an improvement."""
+    a, b = metric["candidate"], metric["reference"]
+    changed = integer(metric["paired_differences"])
+    require(changed <= count, "invalid discordance")
+    n, m = a["numerator"], b["numerator"]
+    d, e = a["denominator"], b["denominator"]
+    if name in ("top1", "first_screen", "unconverted"):
+        wins, losses = integer(metric["wins"]), integer(metric["losses"])
+        require(wins + losses == changed <= min(n+m, 2*count-n-m) and
+                wins - losses == (m - n if name == "unconverted" else n - m),
+                "inconsistent paired counts")
+    if name in ("repeat_need", "harm_after_training"):
+        require(changed >= max(abs(d-e), abs(n-m)), "inconsistent paired populations")
+    if not changed:
+        require((n, d, a["rate"]) == (m, e, b["rate"]), "contradictory equality")
+    if native_cold:
+        # Each native profile is empty here. The learning policy has not run.
+        require(not changed, "native cold predictions differ")
+        return True
+    if name == "harm_after_training" and n == m == 0:
+        return True
+    if name == "repeat_need" and both_off and n == d and m == e:
+        return True
+    return not changed and name in ("first_screen", "unconverted", "extra_per_100")
+
+
+def _paired(metric, name, count, *, native_cold=False, both_off=False):
     """Check the reported estimand, its sign and its interval independently."""
     a, b = metric["candidate"], metric["reference"]
     higher = name in ("top1", "first_screen")
+    control = False
     for side in ("candidate", "reference"):
         require(integer(metric.get("missing_" + side, 0)) == 0, "partial comparison")
     if name.endswith("_ns"):
@@ -606,8 +638,13 @@ def _paired(metric, name, count):
                     require(d == count, "partial rate")
             require(math.isclose(_number(side["rate"]), n/d), "rate mismatch")
         delta = a["rate"] - b["rate"]
+        control = _quality_control(metric, name, count, native_cold, both_off)
     require(math.isclose(_number(metric["delta"]), delta, abs_tol=1e-12), "wrong delta")
     lo, hi = map(_number, metric["interval"])
+    if control:
+        require(lo == hi == delta == metric["delta"] == 0 and metric["direction"] == "hold",
+                "unverified control parity")
+        return False
     require(lo < hi, "degenerate or reversed interval")
     if not name.endswith("_ns") and name != "extra_per_100":
         require(-1 <= lo and hi <= 1, "impossible interval")
@@ -793,17 +830,32 @@ def _comparison(pair, identities, plan, pins, x, y, strata, seen):
                             and harm["numerator"] + repeat["numerator"]
                             == n - g["metrics"]["top1"][side]["numerator"],
                             "inconsistent transfer populations")
+                # At either structural extreme the numerator is fixed by
+                # eligibility. Every difference must be a cold disagreement.
+                for name in ("harm_after_training", "repeat_need"):
+                    metric = g["metrics"][name]
+                    if all(metric[side]["rate"] == int(name == "repeat_need")
+                           for side in ("candidate", "reference")):
+                        require(metric["paired_differences"] == cold["top1"]["paired_differences"],
+                                "control population drift")
+        native_cold = stage == "cold" and y != "rime_off"
+        both_off = x == "native_off" and y == "rime_off"
         for name in metrics:
             sample_count = (updates if name == "update_ns" else n) * (pair["rounds"] or 1)
-            regression = _paired(g["metrics"][name], name, sample_count)
+            primary = g["metrics"][name]
+            regression = _paired(primary, name, sample_count, native_cold=native_cold,
+                                 both_off=both_off)
             worse |= regression
             if "by_template" in g or "templates" in g:
                 require(integer(g["templates"], 2) <= n, "insufficient template coverage")
                 alternate = g["by_template"][name]
-                require(all(alternate[k] == g["metrics"][name][k]
-                            for k in ("candidate", "reference")), "template population drift")
+                require(all(alternate[k] == primary[k] for k in ("candidate", "reference"))
+                        and (phase == "timing" or
+                             alternate["paired_differences"] == primary["paired_differences"]),
+                        "template population drift")
                 # This is a sensitivity check using the same observations.
-                require(_paired(alternate, name, sample_count) == regression,
+                require(_paired(alternate, name, sample_count, native_cold=native_cold,
+                                both_off=both_off) == regression,
                         "template sensitivity disagrees")
     require(transfer or schedules, "no transfer cases")
     return worse
@@ -904,7 +956,8 @@ def evaluate_gate(report: dict, baseline: dict) -> str:
         _check_identity(report["identity"], baseline["identity"])
         safety = report["safety"]
         _cancellations(safety)
-        require(all(integer(safety[k]) == 0 for k in INCIDENTS), "invalid safety evidence")
+        require(all(integer(safety[k]) == 0 for k in INCIDENTS)
+                and integer(safety.get("uncertain_presses", 0)) == 0, "invalid safety evidence")
         require(all(report["checks"][k] is True for k in (
             "release", "ai_disabled", "offline", "isolated", "independent_split",
             "no_collection", "idle_host", "all_cuts", "same_field_recovery",

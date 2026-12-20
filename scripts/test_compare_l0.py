@@ -1,4 +1,5 @@
 import copy
+import functools
 import unittest
 
 import compare_l0 as c
@@ -87,6 +88,19 @@ class PairedTests(unittest.TestCase):
         self.assertEqual(report["metrics"]["top1"]["delta"], 0.25)
         self.assertEqual(report["metrics"]["top1"]["wins"], 1)
         self.assertIsNone(report["metrics"]["extra_per_100"]["interval"])
+
+    def test_paired_differences_count_changed_numerators_and_denominators(self):
+        m = self.compare()["groups"][0]["metrics"]
+        self.assertEqual(m["top1"]["paired_differences"], 0)
+        self.assertIsNone(m["extra_per_100"]["paired_differences"])
+        self.new["rows"][1]["score"].update(correct=True, rank=1, extra=0)
+        self.new["rows"][0]["score"].update(correct=False, rank=None, extra=None)
+        m = self.compare()["groups"][0]["metrics"]
+        self.assertEqual(m["top1"]["delta"], 0)
+        self.assertEqual(m["top1"]["paired_differences"], 2)
+        rate = c.rate(c.Draws([1, 1, 2, 2], 10, 1), [0]*4, [0]*4,
+                      [1, 0, 1, 0], [0, 1, 1, 0])
+        self.assertEqual(rate["paired_differences"], 2)
 
     def test_shards(self):
         shards = []
@@ -203,24 +217,45 @@ def faster(count, x=0, y=1):
     return improved(latency(a, count), latency(b, count), a-b)
 
 
+@functools.lru_cache(maxsize=None)
+def synthetic_quality(x, y, stage):
+    # Ten families with ten probes each. All native arms start from the
+    # same cold predictions. Off changes no predictions after teaching.
+    # Vary gains inside families and across them for genuine intervals.
+    count = 10 if stage == "teach" else 100
+    families = [i % 10 for i in range(count)]
+    draws = c.Draws(families, 10_000, 1)
+
+    def rows(arm):
+        result, baseline = [], []
+        for i, family in enumerate(families):
+            slot = i//10
+            odd = family % 2
+            cold = 1 + odd if arm == 3 else 5 - odd
+            hit = cold if stage == "cold" else [8 - odd, 6, cold, cold][arm]
+            screen = 9 if arm != 3 else 3 + odd
+            if stage == "teach":
+                hit = screen = int(family < 9)
+            correct = slot < hit
+            baseline.append(slot < cold)
+            score = dict(correct=correct, rank=1 if correct else 2 if slot < screen else None,
+                         page_size=9, partial_only=None, unconverted=slot == 9,
+                         target=None, corrected=False, extra=0 if correct else 2,
+                         attempts=int(not correct))
+            result.append(dict(pair=dict(chars=5), score=score))
+        return result, baseline if stage == "trained" else None
+
+    a, ca = rows(x)
+    b, cb = rows(y)
+    return {k: v for k, v in c.quality(draws, a, b, ca, cb).items()
+            if k in ("top1", "first_screen", "unconverted", "extra_per_100",
+                     "harm_after_training", "repeat_need")}
+
+
 def quality_metrics(x, y, stage):
-    # Arm 0 to 3 loses more previously correct probes and misses more
-    # previously incorrect probes. Each arm has one set of observations.
-    def side(i):
-        def rate(n, d=10, scale=1):
-            return dict(numerator=n, denominator=d, rate=scale*n/d)
-        cold = 7-i
-        hit = 9 if stage == "teach" else cold
-        data = {}
-        if stage not in ("cold", "teach"):
-            data.update(harm_after_training=rate(i, cold), repeat_need=rate(2+i, 10-cold))
-            hit = 10-i-(2+i)
-        cost = 1 if stage == "teach" else i+1
-        data.update(top1=rate(hit), first_screen=rate(hit+1), unconverted=rate(cost),
-                    extra_per_100=rate(cost, 100, 100))
-        return data
-    a, b = side(x), side(y)
-    return {k: improved(a[k], b[k], a[k]["rate"]-b[k]["rate"]) for k in a}
+    if stage in ("restart", "switch"):
+        stage = "trained"
+    return copy.deepcopy(synthetic_quality(x, y, stage))
 
 
 def release_fixture():
@@ -283,10 +318,12 @@ def release_fixture():
         steps = [("cold", 0), ("teach", 1), ("trained", 1),
                  ("switch", 1), ("restart", 1)]
         strata = [dict(group="mining", variant="novel", stage=stage, step=step,
-                       schedule=schedule, count=10, families=10, expected_updates_per_pass=20)
+                       schedule=schedule, count=10 if timing or stage == "teach" else 100,
+                       families=10, expected_updates_per_pass=20)
                   for stage, step in steps for schedule in ("varied", "repeat")]
-        expected = dict(rows=100, teach=20, probes=80, bypassed=0,
-                        observations=2400 if timing else 80, basic_keys_per_pass=240)
+        probes = 80 if timing else 800
+        expected = dict(rows=probes+20, teach=20, probes=probes, bypassed=0,
+                        observations=2400 if timing else probes, basic_keys_per_pass=3*probes)
         plan = dict(strata=strata, expected=expected, order_sha256="d"*64, manifests={})
         baseline["plans"][phase] = plan
         for mode in ("stream_replace", "preedit_popup"):
@@ -374,6 +411,85 @@ class GateTests(unittest.TestCase):
 
     def test_complete_platform_at_budget_limits(self):
         self.assertEqual(self.gate(self.report), "pass")
+
+    def test_native_cold_parity_is_required_and_never_claims_a_gain(self):
+        group = self.report["comparisons"][0]["groups"][0]
+        top = group["metrics"]["top1"]
+        self.assertEqual((top["delta"], top["interval"], top["direction"],
+                          top["paired_differences"]), (0, [0, 0], "hold", 0))
+        for change in (dict(paired_differences=2), dict(interval=None),
+                       dict(interval=[-0.1, 0.1]), dict(direction="better"),
+                       dict(paired_differences=False), dict(wins=1, losses=1)):
+            prior = copy.deepcopy(top)
+            top.update(change)
+            self.assertEqual(self.gate(self.report), "hold")
+            top.update(prior)
+        group.update(templates=10, by_template=copy.deepcopy(group["metrics"]))
+        self.assertEqual(self.gate(self.report), "pass")
+        group["by_template"]["top1"]["paired_differences"] = 2
+        self.assertEqual(self.gate(self.report), "hold")
+
+    def test_off_control_allows_different_populations_at_structural_extremes(self):
+        g = self.report["comparisons"][1]["groups"][4]
+        for name, value in (("harm_after_training", 0), ("repeat_need", 1)):
+            m = g["metrics"][name]
+            self.assertNotEqual(m["candidate"]["denominator"], m["reference"]["denominator"])
+            self.assertGreater(m["paired_differences"], 0)
+            self.assertEqual([m[s]["rate"] for s in ("candidate", "reference")], [value]*2)
+            self.assertEqual((m["interval"], m["direction"]), ([0, 0], "hold"))
+            n = m["paired_differences"]
+            m["paired_differences"] = 0
+            self.assertEqual(self.gate(self.report), "hold")
+            m["paired_differences"] = n
+        self.assertEqual(self.gate(self.report), "pass")
+
+    def test_cold_discordance_must_explain_rate_control_discordance(self):
+        for arm, name in ((0, "harm_after_training"), (1, "harm_after_training"),
+                          (1, "repeat_need")):
+            report = copy.deepcopy(self.report)
+            metric = report["comparisons"][arm]["groups"][4]["metrics"][name]
+            metric["paired_differences"] += 2
+            self.assertEqual(self.gate(report), "hold")
+
+    def test_only_preregistered_ties_are_controls(self):
+        cold = quality_metrics(0, 1, "cold")["top1"]
+        self.assertFalse(c._paired(cold, "top1", 100, native_cold=True))
+        with self.assertRaises(ValueError):
+            c._paired(cold, "top1", 100)
+        with self.assertRaises(ValueError):
+            c._paired(quality_metrics(2, 3, "cold")["top1"], "top1", 100, native_cold=True)
+        for name in ("repeat_need", "top1"):
+            tied = quality_metrics(0, 0, "trained")[name]
+            with self.assertRaises(ValueError):
+                c._paired(tied, name, 100)
+        cost = quality_metrics(0, 1, "cold")["extra_per_100"]
+        self.assertFalse(c._paired(cost, "extra_per_100", 100))
+        cost["paired_differences"] = 2
+        with self.assertRaises(ValueError):
+            c._paired(cost, "extra_per_100", 100)
+
+    def test_guardrail_ties_need_paired_identity_and_complete_intervals(self):
+        for name in ("first_screen", "unconverted", "extra_per_100"):
+            for change in (dict(paired_differences=1), dict(interval=None),
+                           dict(paired_differences=None), dict(delta=1e-15)):
+                report = copy.deepcopy(self.report)
+                report["comparisons"][0]["groups"][0]["metrics"][name].update(change)
+                self.assertEqual(self.gate(report), "hold")
+
+    def test_no_improvement_cannot_be_substituted_for_learning_or_backend_gain(self):
+        for name in ("top1", "repeat_need"):
+            for arm in (0, 1):
+                report = copy.deepcopy(self.report)
+                metric = report["comparisons"][arm]["groups"][4]["metrics"][name]
+                metric.update(interval=[0, 0], direction="hold", delta=0)
+                metric["candidate"] = copy.deepcopy(metric["reference"])
+                metric["paired_differences"] = 0
+                self.assertEqual(self.gate(report), "hold")
+
+    def test_ambiguous_lost_press_is_not_a_proven_cancellation(self):
+        self.report["safety"]["uncertain_presses"] = 1
+        self.assertEqual(self.gate(self.report), "fail")
+        self.assertEqual(self.gate({"applications": [{"uncertain_presses": 1}]}), "fail")
 
     def test_safety_outranks_missing_identity_and_frames(self):
         report = dict(self.report, identity=None, presentation=None)
@@ -492,15 +608,15 @@ class GateTests(unittest.TestCase):
         # All individual rate, direction and denominator checks still pass.
         g = self.report["comparisons"][1]["groups"][0]
         g["metrics"]["first_screen"].update(
-            candidate=dict(numerator=7, denominator=10, rate=0.7), delta=0.2,
-            interval=[0.1, 0.3])
+            candidate=dict(numerator=70, denominator=100, rate=0.7), delta=0.35,
+            interval=[0.25, 0.45], wins=35, losses=0, paired_differences=35)
         self.assertEqual(self.gate(self.report), "hold")
 
     def test_mixed_known_counts_cannot_mask_reused_arm_drift(self):
         m = self.report["comparisons"][1]["groups"][0]["metrics"]["first_screen"]
-        m.update(candidate=dict(numerator=7, denominator=10, rate=0.7,
-                                known_numerator=6, known_denominator=10),
-                 delta=0.2, interval=[0.1, 0.3])
+        m.update(candidate=dict(numerator=70, denominator=100, rate=0.7,
+                                known_numerator=90, known_denominator=100),
+                 delta=0.35, interval=[0.25, 0.45], wins=35, losses=0, paired_differences=35)
         self.assertEqual(self.gate(self.report), "hold")
         del m["candidate"]["known_numerator"]
         del m["candidate"]["known_denominator"]
@@ -579,8 +695,9 @@ class GateTests(unittest.TestCase):
 
     def test_paired_regression_overrides_pooled_success(self):
         m = self.report["comparisons"][1]["groups"][0]["metrics"]["unconverted"]
-        m.update(reference=dict(numerator=2, denominator=10, rate=0.2), delta=0.1,
-                 interval=[0.05, 0.2], direction="worse")
+        m.update(reference=dict(numerator=0, denominator=100, rate=0), delta=0.1,
+                 interval=[0.05, 0.2], direction="worse", wins=0, losses=10,
+                 paired_differences=10)
         self.assertEqual(self.gate(self.report), "fail")
         group = self.report["comparisons"][1]["groups"][0]
         group.update(templates=4, by_template=copy.deepcopy(group["metrics"]))
@@ -592,7 +709,7 @@ class GateTests(unittest.TestCase):
                        dict(candidate=dict(numerator=20, denominator=10, rate=2)),
                        dict(direction="worse")):
             report = copy.deepcopy(self.report)
-            report["comparisons"][0]["groups"][0]["metrics"]["top1"].update(change)
+            report["comparisons"][1]["groups"][0]["metrics"]["top1"].update(change)
             self.assertEqual(self.gate(report), "hold")
 
     def test_invalid_gate_counts_do_not_become_zeros(self):
