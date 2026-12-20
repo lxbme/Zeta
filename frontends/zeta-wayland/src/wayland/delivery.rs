@@ -62,6 +62,7 @@ pub(super) struct Evidence {
     focus_epoch: u64,
     echo: Option<Echo>,
     temporary_preedit: bool,
+    completed_boundary: bool,
 }
 
 impl Evidence {
@@ -69,6 +70,7 @@ impl Evidence {
         EditEvidence {
             confirmed_before: self.echo.as_ref().and_then(Echo::before).map(str::to_owned),
             temporary_preedit: self.temporary_preedit,
+            completed_boundary: self.completed_boundary,
         }
     }
 }
@@ -102,6 +104,7 @@ pub(super) struct Delivery {
     last: Option<(u64, u64)>,
     fallback: bool,
     fallbacks: u64,
+    completed_boundary: bool,
     external_edit: bool,
 }
 
@@ -130,7 +133,26 @@ impl Delivery {
                 None
             },
             temporary_preedit: chromium || self.fallback,
+            completed_boundary: self.completed_boundary,
         }
+    }
+
+    pub fn bypassed(&mut self, key: &KeyEvent) {
+        self.forget_echo();
+        if !key.modifiers.has_non_shift()
+            && (matches!(key.keyval, keysym::RETURN | keysym::KP_ENTER)
+                || matches!(
+                    key.as_ascii_char(),
+                    Some(' ' | ',' | '.' | '?' | '!' | ';' | ':')
+                ))
+        {
+            self.completed_boundary = true;
+            self.degrade("locally forwarded boundary");
+        }
+    }
+
+    pub fn accepted_key(&mut self) {
+        self.completed_boundary = false;
     }
 
     pub fn plan(&self, edit: &EditReply, evidence: &Evidence) -> DeliveryPlan {
@@ -394,6 +416,28 @@ mod tests {
         d.change_focus(1);
         d.observe(&echo(text));
         d
+    }
+
+    #[test]
+    fn delivery_local_boundary_is_explicit_and_scoped_to_the_current_context() {
+        let mut d = ready("ni");
+        d.bypassed(&KeyEvent::from_char('h'));
+        d.bypassed(&KeyEvent::special(keysym::BACKSPACE, Default::default()));
+        assert_eq!(d.evidence(false).request(), EditEvidence::default());
+        d.bypassed(&KeyEvent::from_char(' '));
+        for _ in 0..2 {
+            let request = d.evidence(false).request();
+            assert!(request.completed_boundary);
+            assert!(request.temporary_preedit);
+            assert!(request.confirmed_before.is_none());
+        }
+        d.accepted_key();
+        assert!(!d.evidence(false).request().completed_boundary);
+        assert!(d.evidence(false).request().temporary_preedit);
+        d.bypassed(&KeyEvent::from_char('.'));
+        assert!(d.evidence(false).request().completed_boundary);
+        d.change_focus(2);
+        assert_eq!(d.evidence(false).request(), EditEvidence::default());
     }
 
     #[test]

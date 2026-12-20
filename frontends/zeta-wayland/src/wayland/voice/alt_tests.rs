@@ -319,6 +319,117 @@ fn delivery_same_widget_private_transition_after_ipc_keeps_raw_and_press() {
 }
 
 #[test]
+fn delivery_queued_type_changes_flush_public_raw_once_at_final_serial_or_cancel_on_blur() {
+    use zwp_input_method_v2::Event::*;
+    for blur in [false, true] {
+        let mut kb = Keyboard::new();
+        kb.ime.queue_preedit("ni", 2);
+        assert!(kb.events().is_empty());
+        kb.im_requests.clear();
+        kb.im_event(ContentType {
+            hint: WEnum::Value(ContentHint::empty()),
+            purpose: WEnum::Value(ContentPurpose::Password),
+        });
+        kb.im_event(Done);
+        kb.queue_pair(F);
+        if blur {
+            kb.im_event(Deactivate);
+            kb.im_event(Done);
+            kb.im_event(Activate);
+        } else {
+            kb.im_event(ContentType {
+                hint: WEnum::Value(ContentHint::empty()),
+                purpose: WEnum::Value(ContentPurpose::Normal),
+            });
+        }
+        kb.im_event(Done);
+        kb.ime.drain_keyboard(&kb.qh);
+        if blur {
+            assert!(kb.events().is_empty());
+            assert_eq!(kb.ime.cancelled_keys, 1);
+            assert!(kb.im_requests.is_empty());
+        } else {
+            assert_eq!(kb.events(), [Key(F, Pressed), Key(F, Released)]);
+            assert_eq!(kb.ime.cancelled_keys, 0);
+            assert_eq!(
+                kb.im_requests.iter().map(|r| r.0).collect::<Vec<_>>(),
+                ["set_preedit_string", "commit_string", "commit"]
+            );
+            assert_eq!(&kb.im_requests[1].1[4..7], b"ni\0");
+            assert_eq!(kb.im_requests[2].1, kb.ime.serial.to_ne_bytes());
+        }
+    }
+}
+
+#[test]
+fn delivery_selected_boundary_starts_temporary_preedit_with_the_next_letter() {
+    let mut kb = Keyboard::new();
+    kb.ime.chromium_client = false;
+    kb.echo("LXR", 3, 3);
+    let daemon = serve(&mut kb, 5, |input| {
+        if input.seq <= 2 {
+            assert!(!input.evidence.temporary_preedit);
+            return serde_json::json!({"action": {"type": "pass_through", "mode_badge": ""}});
+        }
+        assert!(input.evidence.temporary_preedit);
+        assert_eq!(input.evidence.completed_boundary, input.seq == 3);
+        preview(&"hao"[..input.seq as usize - 2])
+    });
+    for (code, text) in [(49, "LXRn"), (23, "LXRni")] {
+        kb.key(code, Pressed);
+        kb.key(code, Released);
+        assert_eq!(kb.events(), [Key(code, Pressed), Key(code, Released)]);
+        kb.echo(text, text.len() as u32, text.len() as u32);
+    }
+    kb.echo("LXRni", 1, 2);
+    kb.key(57, Pressed);
+    kb.key(57, Released);
+    assert_eq!(kb.events(), [Key(57, Pressed), Key(57, Released)]);
+    assert!(kb.im_requests.is_empty());
+    kb.echo("L Rni", 2, 2);
+    for code in [35, 30, 24] {
+        kb.key(code, Pressed);
+        kb.key(code, Released);
+    }
+    daemon.join().unwrap();
+    assert!(kb.events().is_empty());
+    assert_eq!(kb.ime.preedit_text, "hao");
+}
+
+#[test]
+fn delivery_other_change_revokes_an_identical_gtk_snapshot() {
+    use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::ChangeCause;
+    use zwp_input_method_v2::Event::*;
+    let mut kb = Keyboard::new();
+    kb.ime.chromium_client = false;
+    kb.echo("LRni", 4, 4);
+    let epoch = kb.ime.focus_epoch;
+    kb.im_event(TextChangeCause {
+        cause: WEnum::Value(ChangeCause::Other),
+    });
+    kb.echo("LRni", 4, 4);
+    assert!(kb.ime.focus_epoch > epoch);
+    assert!(
+        kb.ime
+            .delivery
+            .evidence(false)
+            .request()
+            .confirmed_before
+            .is_none()
+    );
+    kb.echo("LRni", 2, 2);
+    assert_eq!(
+        kb.ime
+            .delivery
+            .evidence(false)
+            .request()
+            .confirmed_before
+            .as_deref(),
+        Some("LR")
+    );
+}
+
+#[test]
 fn delivery_invalid_start_bypasses_preedit_through_the_boundary() {
     for (text, cursor, anchor) in [("ab", 1, 2), ("🙂", 2, 2), ("e\u{301}", 1, 1)] {
         let mut kb = Keyboard::new();

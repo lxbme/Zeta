@@ -51,6 +51,9 @@ impl EditLedger {
 
     pub(crate) fn process(&mut self, engine: &mut ZetaEngine, input: &VerifiedKey) -> EditReply {
         let before = input.evidence.confirmed_before.as_deref();
+        if input.evidence.completed_boundary {
+            engine.complete_external_boundary();
+        }
         engine.set_temporary_preedit(input.evidence.temporary_preedit);
         let raw = engine.stream_word().to_owned();
         let previous_id = engine.composition().id();
@@ -172,7 +175,7 @@ mod tests {
             key: KeyEvent::from_char(ch),
             evidence: EditEvidence {
                 confirmed_before: before.map(str::to_owned),
-                temporary_preedit: false,
+                ..Default::default()
             },
             receipts: vec![],
         }
@@ -299,6 +302,45 @@ mod tests {
         let fresh = send(&state, other).await;
         assert_eq!(fresh.id.session_id, "other");
         assert_eq!(state.telemetry.snapshot(0, 0.0).total_keystrokes, 66);
+    }
+
+    #[tokio::test]
+    async fn delivery_local_boundary_ends_interruption_before_the_next_word() {
+        for completed_boundary in [true, false] {
+            let state = daemon();
+            send(&state, key(1, 'n', Some("LXR"))).await;
+            send(&state, key(2, 'i', Some("LXRn"))).await;
+            for (index, ch) in "hao ".chars().enumerate() {
+                let before = if completed_boundary {
+                    "L "
+                } else {
+                    &"L hao"[..2 + index]
+                };
+                let mut next = key(index as u64 + 3, ch, Some(before));
+                next.focus_epoch = 5;
+                next.evidence.temporary_preedit = true;
+                next.evidence.completed_boundary = completed_boundary && index == 0;
+                let reply = send(&state, next.clone()).await;
+                assert_eq!(reply, send(&state, next).await);
+                if !completed_boundary {
+                    // A focus change alone must still protect an interrupted suffix.
+                    assert!(matches!(reply.action, EngineAction::PassThrough { .. }));
+                    assert_eq!(reply.preserved_boundary, ch == ' ');
+                } else if ch == ' ' {
+                    assert!(matches!(
+                        reply.action,
+                        EngineAction::Commit {
+                            delete_before_chars: 0,
+                            ..
+                        }
+                    ));
+                } else {
+                    assert!(
+                        matches!(reply.action, EngineAction::UpdatePreedit { ref preedit, .. } if preedit == &"hao"[..=index])
+                    );
+                }
+            }
+        }
     }
 
     #[tokio::test]

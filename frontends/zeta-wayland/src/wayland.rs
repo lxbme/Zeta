@@ -18,7 +18,9 @@ use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_man
 use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::{
     self, WpFractionalScaleV1,
 };
-use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::{ContentHint, ContentPurpose};
+use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::{
+    ChangeCause, ContentHint, ContentPurpose,
+};
 use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 use wayland_protocols_misc::zwp_input_method_v2::client::zwp_input_method_keyboard_grab_v2::{
@@ -54,6 +56,7 @@ struct PendingImState {
     surrounding_anchor: usize,
     has_surrounding: bool,
     fresh_surrounding: bool,
+    external_change: bool,
     activated: bool,
     is_password: bool,
     is_address: bool,
@@ -148,6 +151,7 @@ pub struct WaylandImeState {
     active: bool,
     serial: u32,
     preedit_text: String,
+    deferred_raw: Option<String>,
     has_active_preedit: bool,
     is_password: bool,
     is_address: bool,
@@ -204,6 +208,7 @@ impl WaylandImeState {
             active: false,
             serial: 0,
             preedit_text: String::new(),
+            deferred_raw: None,
             has_active_preedit: false,
             is_password: false,
             is_address: false,
@@ -422,6 +427,7 @@ impl WaylandImeState {
 
     pub fn dispatch_im(&mut self, sync: bool) -> bool {
         let Some(mut queue) = self.im_queue.take() else {
+            self.flush_deferred_raw();
             return self.active && !self.is_password && !self.is_address;
         };
         let epoch = self.focus_epoch;
@@ -430,6 +436,13 @@ impl WaylandImeState {
         } else {
             queue.dispatch_pending(self)
         };
+        // A privacy change can block on FocusIn while further Done or
+        // Deactivate events arrive. Synchronize again before the local flush.
+        let result = if result.is_ok() && self.deferred_raw.is_some() {
+            queue.roundtrip(self)
+        } else {
+            result
+        };
         let handle = queue.handle();
         self.im_queue = Some(queue);
         if let Err(err) = result {
@@ -437,7 +450,9 @@ impl WaylandImeState {
             self.should_exit = true;
             return false;
         }
-        if !sync {
+        if sync {
+            self.flush_deferred_raw();
+        } else {
             self.drain_keyboard(&handle);
         }
         self.focus_epoch == epoch && self.active && !self.is_password && !self.is_address
@@ -575,6 +590,7 @@ impl WaylandImeState {
     }
 
     fn change_target(&mut self) {
+        self.deferred_raw = None;
         self.reset_context();
         self.target_epoch = self.focus_epoch;
     }
@@ -703,6 +719,26 @@ impl WaylandImeState {
         }
     }
 
+    /// Only public letters already consumed by this exact widget can be
+    /// queued here. Finish them locally at the last Done serial, even when
+    /// the widget has since become private. Never convert, delete or retry.
+    fn flush_deferred_raw(&mut self) {
+        if let Some(raw) = self.deferred_raw.take()
+            && let Some(im) = &self.im
+            && self.active
+            && self.pending.active
+            && !self.should_exit
+        {
+            im.set_preedit_string(String::new(), 0, 0);
+            im.commit_string(raw);
+            im.commit(self.serial);
+            self.delivery.forget_echo();
+            if self.conn.flush().is_err() {
+                tracing::warn!("unable to confirm raw preedit flush");
+            }
+        }
+    }
+
     /// Forward the actual press once and keep a bypassed word together.
     fn bypass_key(&mut self, key: &KeyEvent, time: u32, evdev_key: u32) {
         self.last_revision = u64::MAX;
@@ -718,7 +754,7 @@ impl WaylandImeState {
                 || key.as_ascii_char().is_some_and(|ch| {
                     ch.is_ascii_alphanumeric() || matches!(ch, '\'' | '_' | '-')
                 }));
-        self.delivery.forget_echo();
+        self.delivery.bypassed(key);
         self.forward_app_press(time, evdev_key);
     }
 
@@ -798,6 +834,7 @@ impl WaylandImeState {
             self.bypass_key(&key, time, evdev_key);
             return;
         }
+        self.delivery.accepted_key();
         self.chromium_client = edit.chromium_client;
         self.last_revision = u64::MAX;
         if edit.preserved_boundary {
@@ -1163,6 +1200,9 @@ impl Dispatch<ZwpInputMethodV2, ()> for WaylandImeState {
                 state.pending.has_surrounding = true;
                 state.pending.fresh_surrounding = true;
             }
+            zwp_input_method_v2::Event::TextChangeCause { cause } => {
+                state.pending.external_change = cause != WEnum::Value(ChangeCause::InputMethod);
+            }
             zwp_input_method_v2::Event::ContentType { purpose, hint } => {
                 state.pending.is_address = matches!(
                     purpose,
@@ -1188,9 +1228,11 @@ impl Dispatch<ZwpInputMethodV2, ()> for WaylandImeState {
                 let changed_type = state.is_address != state.pending.is_address
                     || state.is_password != state.pending.is_password;
                 if changed_type && was_active && !activated && state.pending.active {
-                    // Same widget. Finish only its existing local raw preview,
-                    // then forget the previous context before accepting keys.
-                    state.flush_raw_preedit();
+                    // Do not commit from inside Done. A later Done can
+                    // supersede its serial or designate a different widget.
+                    if state.has_active_preedit && !state.is_password && !state.is_address {
+                        state.deferred_raw = Some(std::mem::take(&mut state.preedit_text));
+                    }
                     state.reset_context();
                 }
                 state.active = state.pending.active;
@@ -1198,21 +1240,32 @@ impl Dispatch<ZwpInputMethodV2, ()> for WaylandImeState {
                 state.is_password = state.pending.is_password;
                 // Done alone can be a preedit/caret update. Only a genuinely
                 // new surrounding_text event may resolve an outstanding edit.
-                if std::mem::take(&mut state.pending.fresh_surrounding)
-                    && state.active
-                    && !state.is_password
-                    && !state.is_address
-                {
-                    let echo = Echo {
-                        focus_epoch: state.focus_epoch,
-                        text: state.pending.surrounding_text.clone(),
-                        cursor: state.pending.surrounding_cursor,
-                        anchor: state.pending.surrounding_anchor,
+                let fresh = std::mem::take(&mut state.pending.fresh_surrounding);
+                let external = std::mem::take(&mut state.pending.external_change)
+                    && was_active
+                    && !activated
+                    && !changed_type;
+                if (fresh || external) && state.active && !state.restricted() {
+                    let moved = if external {
+                        // GTK can report Other with the *old* cursor while
+                        // the user selects text. Even an exact match is stale.
+                        state.voice_changed_context(false);
+                        state.finish_uncertain("external text change");
+                        state.delivery.forget_echo();
+                        Some(state.delivery.invalidate_composition())
+                    } else {
+                        let echo = Echo {
+                            focus_epoch: state.focus_epoch,
+                            text: state.pending.surrounding_text.clone(),
+                            cursor: state.pending.surrounding_cursor,
+                            anchor: state.pending.surrounding_anchor,
+                        };
+                        if let Some(receipt) = state.delivery.observe(&echo) {
+                            state.client.queue_receipt(receipt);
+                        }
+                        state.delivery.take_external_edit()
                     };
-                    if let Some(receipt) = state.delivery.observe(&echo) {
-                        state.client.queue_receipt(receipt);
-                    }
-                    if let Some(epoch) = state.delivery.take_external_edit() {
+                    if let Some(epoch) = moved {
                         // A changed cursor/selection invalidates edit authority
                         // without lifting a fallback in the same field.
                         state.focus_epoch = epoch;
@@ -1277,6 +1330,7 @@ impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for WaylandImeState {
 
 impl WaylandImeState {
     fn drain_keyboard(&mut self, qh: &QueueHandle<Self>) {
+        self.flush_deferred_raw();
         while let Some(GrabEvent {
             target,
             restricted,

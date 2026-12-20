@@ -442,7 +442,7 @@ mod tests {
             KeyEvent::from_char(' '),
             EditEvidence {
                 confirmed_before: Some("nihao".into()),
-                temporary_preedit: false,
+                ..Default::default()
             },
         )
     }

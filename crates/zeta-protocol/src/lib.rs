@@ -304,6 +304,9 @@ pub struct EditEvidence {
     pub confirmed_before: Option<String>,
     #[serde(default)]
     pub temporary_preedit: bool,
+    /// The frontend already forwarded a word boundary locally. Never replay it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub completed_boundary: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -605,6 +608,11 @@ mod tests {
         assert!(!verified_edits_v1);
         assert_eq!(*daemon_epoch, None);
         assert_eq!(serde_json::to_string(&old_pong).unwrap(), pong);
+
+        let previous = r#"{"confirmed_before":null,"temporary_preedit":true}"#;
+        let evidence: EditEvidence = serde_json::from_str(previous).unwrap();
+        assert!(!evidence.completed_boundary);
+        assert_eq!(serde_json::to_string(&evidence).unwrap(), previous);
     }
 
     #[test]

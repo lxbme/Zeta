@@ -354,6 +354,12 @@ impl ZetaEngine {
 
     /// Mark an external insertion without feeding the transcript to the pinyin engine.
     pub fn voice_committed(&mut self) {
+        self.complete_external_boundary();
+    }
+
+    /// An application received a boundary outside the engine. Close even an
+    /// interrupted stream without converting or learning its raw input.
+    pub fn complete_external_boundary(&mut self) {
         self.reset();
         self.clear_active_composition();
         self.needs_stream_rehydrate = false;
