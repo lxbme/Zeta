@@ -1047,16 +1047,271 @@ mod tests {
     }
 
     async fn check_cross_segment_transfer(state: &Arc<DaemonState>, raw: &str, expected: &str) {
-        for (i, ch) in raw.chars().chain([' ']).enumerate() {
-            let mut request = key(i as u64 + 1, ch, Some(raw));
-            request.session_id = "new-field".into();
-            let reply = send(state, request).await;
-            if ch == ' ' {
-                assert!(
-                    matches!(&reply.action, EngineAction::Commit { text, .. } if text == expected),
-                    "{:?}",
-                    reply.action
+        default_choice(state, "new-field", raw, expected).await;
+    }
+
+    async fn default_choice(
+        state: &Arc<DaemonState>,
+        session: &str,
+        raw: &str,
+        expected: &str,
+    ) -> EditReply {
+        let request = |i: usize, ch| {
+            let mut request = key(i as u64 + 1, ch, Some(&raw[..i]));
+            request.session_id = session.into();
+            request
+        };
+        for (i, ch) in raw.char_indices() {
+            send(state, request(i, ch)).await;
+        }
+        let reply = send(state, request(raw.len(), ' ')).await;
+        assert!(
+            matches!(&reply.action, EngineAction::Commit { text, .. } if text == expected),
+            "{:?}",
+            reply.action
+        );
+        reply
+    }
+
+    mod default_evidence {
+        use super::*;
+        use zeta_engine::{Lang, LexemeKey, PersonalView};
+
+        const MODES: [InputMode; 2] = [InputMode::PreeditPopup, InputMode::StreamReplace];
+        const SUPPORT: [(&str, &str); 3] = [
+            ("woquyunzhouge", "我去云舟阁"),
+            ("yunzhougelaile", "云舟阁来了"),
+            ("kanyunzhouge", "看云舟阁"),
+        ];
+
+        fn word(text: &str, reading: &str) -> LexemeKey {
+            LexemeKey::new(
+                Lang::Chinese,
+                &reading.split_whitespace().collect::<Vec<_>>(),
+                text,
+            )
+            .unwrap()
+        }
+
+        fn fixture(mode: InputMode, extra: &str) -> Arc<DaemonState> {
+            let mut state = native_daemon(mode);
+            let bundle = native_fixture::bundle(&format!(
+                "我去\two qu\t20\n看\tkan\t20\n我喜欢\two xi huan\t20\n云\tyun\t20\n舟\tzhou\t20\n阁\tge\t20\n{extra}"
+            ));
+            assert!(bundle.word_id(&word("云舟阁", "yun zhou ge")).is_none());
+            Arc::get_mut(&mut state)
+                .unwrap()
+                .runtime
+                .get_mut()
+                .dictionary = Some(bundle);
+            state
+        }
+
+        async fn accept(state: &Arc<DaemonState>, session: &str, (raw, text): (&str, &str)) {
+            let reply = default_choice(state, session, raw, text).await;
+            confirm(state, &reply, Outcome::Applied).await;
+            confirm(state, &reply, Outcome::Applied).await;
+            state.learning.service.as_ref().unwrap().flush().unwrap();
+        }
+
+        #[tokio::test]
+        async fn native_default_agreement_mines_across_contexts() {
+            let term = word("云舟阁", "yun zhou ge");
+            for mode in MODES {
+                let state = fixture(mode, "");
+                let service = state.learning.service.as_ref().unwrap();
+                for (i, support) in SUPPORT.into_iter().enumerate() {
+                    assert_eq!(service.snapshot().count(&term), 0);
+                    accept(&state, &format!("field-{i}"), support).await;
+                }
+                let snapshot = service.snapshot();
+                assert_eq!(snapshot.count(&term), 1);
+                assert_eq!(snapshot.entry(&term).unwrap().explicit, 0);
+                for key in [word("云", "yun"), word("舟", "zhou"), word("阁", "ge")] {
+                    let entry = snapshot.entry(&key).unwrap();
+                    assert_eq!((entry.ordinary, entry.explicit), (3, 0));
+                }
+                for key in [
+                    word("云舟", "yun zhou"),
+                    word("舟阁", "zhou ge"),
+                    word("我去云舟阁", "wo qu yun zhou ge"),
+                ] {
+                    assert_eq!(snapshot.count(&key), 0);
+                }
+                let bundle = state.runtime.read().await.dictionary.clone().unwrap();
+                let ids = term
+                    .reading()
+                    .iter()
+                    .map(|s| bundle.syllable(s).unwrap())
+                    .collect::<Vec<_>>();
+                let mut found = false;
+                service
+                    .view()
+                    .visit(&ids, &mut |hit| found |= hit.key() == Some(&term));
+                assert!(found);
+                check_cross_segment_transfer(&state, "woxihuanyunzhouge", "我喜欢云舟阁").await;
+                // Three first Applied receipts own exactly three events, despite the retries.
+                assert!(service.undo(zeta_personal::EventId(3)).accepted());
+                service.flush().unwrap();
+                assert_eq!(service.snapshot().count(&term), 0);
+                assert_eq!(service.snapshot().count(&word("云", "yun")), 2);
+            }
+        }
+
+        #[tokio::test]
+        async fn native_default_agreement_repetition_is_not_a_boundary() {
+            for mode in MODES {
+                let state = fixture(mode, "");
+                for session in ["one", "two", "three"] {
+                    accept(&state, session, SUPPORT[0]).await;
+                }
+                let snapshot = state.learning.service.as_ref().unwrap().snapshot();
+                assert_eq!(snapshot.count(&word("云", "yun")), 3);
+                for key in [
+                    word("云舟", "yun zhou"),
+                    word("云舟阁", "yun zhou ge"),
+                    word("我去云舟阁", "wo qu yun zhou ge"),
+                ] {
+                    assert_eq!(snapshot.count(&key), 0);
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn native_default_agreement_does_not_learn_a_personal_winner() {
+            for mode in MODES {
+                let state = fixture(mode, "芸\tyun\t22\n");
+                for (i, (raw, expected)) in SUPPORT.into_iter().enumerate() {
+                    let reply = default_choice(
+                        &state,
+                        &format!("cold-{i}"),
+                        raw,
+                        &expected.replace('云', "芸"),
+                    )
+                    .await;
+                    confirm(&state, &reply, Outcome::Rejected).await;
+                }
+                let reply = select_words(&state, mode, "yun", &["云"]).await;
+                confirm(&state, &reply, Outcome::Applied).await;
+                for (i, support) in SUPPORT.into_iter().enumerate() {
+                    accept(&state, &format!("trained-{i}"), support).await;
+                }
+                let snapshot = state.learning.service.as_ref().unwrap().snapshot();
+                let cloud = word("云", "yun");
+                let entry = snapshot.entry(&cloud).unwrap();
+                assert_eq!((entry.explicit, entry.ordinary), (1, 0));
+                assert!(snapshot.pair_entry(&cloud, &word("舟", "zhou")).is_none());
+                assert_eq!(snapshot.count(&word("云舟阁", "yun zhou ge")), 0);
+            }
+        }
+
+        #[tokio::test]
+        async fn native_default_agreement_checks_reading_even_when_surface_matches() {
+            for mode in MODES {
+                let state = fixture(mode, "方案\tfang an\t30\n方案\tfan gan\t20\n");
+                let service = state.learning.service.as_ref().unwrap();
+                let alternate = word("方案", "fan gan");
+                for (session, expected) in [
+                    ("cold", word("方案", "fang an")),
+                    ("trained", alternate.clone()),
+                ] {
+                    let reply = default_choice(&state, session, "fangan", "方案").await;
+                    {
+                        let sessions = state.sessions.lock().await;
+                        let choice = sessions[session].engine.edit_choice(&reply.id).unwrap();
+                        assert_eq!(choice.paths[0].segments[0].key.as_ref(), Some(&expected));
+                        assert!(!choice.base_agrees);
+                    }
+                    if session == "cold" {
+                        confirm(&state, &reply, Outcome::Rejected).await;
+                        assert!(
+                            service
+                                .collect(&service.view(), alternate.clone())
+                                .accepted()
+                        );
+                    } else {
+                        confirm(&state, &reply, Outcome::Applied).await;
+                        assert_eq!(service.snapshot().entry(&alternate).unwrap().ordinary, 0);
+                    }
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn native_default_agreement_rejects_pair_driven_cuts() {
+            use zeta_personal::{EventId, LearningEvent, LearningSpan::Partial};
+
+            for mode in MODES {
+                let state = fixture(mode, "芸\tyun\t22\n");
+                let service = state.learning.service.as_ref().unwrap();
+                let (raw, expected) = SUPPORT[0];
+                let cold = default_choice(&state, "cold", raw, "我去芸舟阁").await;
+                confirm(&state, &cold, Outcome::Rejected).await;
+                let cloud = word("云", "yun");
+                let boat = word("舟", "zhou");
+                let event = LearningEvent::new(
+                    EventId(0),
+                    service.view(),
+                    vec![Partial(cloud.clone()), Partial(boat.clone())],
                 );
+                assert!(service.observe(&event).accepted());
+                let reply = default_choice(&state, "trained", raw, expected).await;
+                {
+                    let sessions = state.sessions.lock().await;
+                    let choice = sessions["trained"].engine.edit_choice(&reply.id).unwrap();
+                    let path = &choice.paths[0].segments;
+                    assert_eq!(path[1].personal_score, 0.);
+                    assert!(path[2].personal_score > 0.);
+                    assert!(!choice.base_agrees);
+                }
+                confirm(&state, &reply, Outcome::Applied).await;
+                let snap = service.snapshot();
+                assert_eq!(snap.count(&cloud), 0);
+                assert_eq!(snap.count(&boat), 0);
+                assert!(snap.pair_entry(&cloud, &boat).is_none());
+            }
+        }
+
+        #[tokio::test]
+        async fn native_default_agreement_binds_to_confirmed_edit() {
+            for mode in MODES {
+                let state = fixture(mode, "");
+                let service = state.learning.service.as_ref().unwrap();
+                accept(&state, "first", SUPPORT[0]).await;
+                let (raw, expected) = SUPPORT[1];
+                for (session, outcome) in [
+                    ("rejected", Outcome::Rejected),
+                    ("unknown", Outcome::Unknown),
+                ] {
+                    let reply = default_choice(&state, session, raw, expected).await;
+                    confirm(&state, &reply, outcome).await;
+                    confirm(&state, &reply, Outcome::Applied).await;
+                }
+                let reply = default_choice(&state, "paused", raw, expected).await;
+                service.set_paused(true);
+                service.set_paused(false);
+                confirm(&state, &reply, Outcome::Applied).await;
+                let cloud = word("云", "yun");
+                assert_eq!(service.snapshot().count(&cloud), 1);
+                let reply = default_choice(&state, "late", raw, expected).await;
+                assert!(service.clear().accepted());
+                confirm(&state, &reply, Outcome::Applied).await;
+                assert_eq!(service.snapshot().count(&cloud), 0);
+            }
+        }
+
+        #[tokio::test]
+        async fn native_explicit_long_boundary_is_preserved() {
+            for mode in MODES {
+                let state = fixture(mode, "芸州隔楼\tyun zhou ge lou\t100\n楼\tlou\t15\n");
+                let reply =
+                    select_words(&state, mode, "yunzhougelou", &["云", "舟", "阁", "楼"]).await;
+                let term = word("云舟阁楼", "yun zhou ge lou");
+                confirm(&state, &reply, Outcome::Applied).await;
+                let snapshot = state.learning.service.as_ref().unwrap().snapshot();
+                assert_eq!(snapshot.entry(&term).unwrap().explicit, 1);
+                assert_eq!(snapshot.count(&word("云", "yun")), 0);
+                check_cross_segment_transfer(&state, "kanyunzhougelou", "看云舟阁楼").await;
             }
         }
     }

@@ -323,18 +323,25 @@ fn learning_spans(choice: &ConfirmedChoice) -> Vec<LearningSpan> {
         return Vec::new();
     };
     let edges = &path.segments;
+    let baseline = choice.paths.first();
     if !choice.explicit {
+        let agrees = choice.base_agrees && baseline == Some(path);
+        // A personal winner can move a neighboring cut even if that edge
+        // carries no score of its own. Do not train on a disputed path.
+        let disputed = !agrees && edges.iter().any(|s| s.personal_score > 0.);
         return edges
             .iter()
-            .map(|s| LearningSpan::automatic(s, false))
+            .map(|s| match LearningSpan::automatic(s, agrees) {
+                LearningSpan::Default(k) if disputed => LearningSpan::Predicted(k),
+                span => span,
+            })
             .collect();
     }
-    let baseline = choice.paths.first();
     let mut result = Vec::new();
     let mut i = 0;
     while i < edges.len() {
         if let Some(Some(context)) = choice.neighbors.get(i) {
-            result.push(LearningSpan::automatic(context, false));
+            result.push(LearningSpan::automatic(context, choice.base_agrees));
             i += 1;
             while i < edges.len() && edges[i].keys.end <= context.keys.end {
                 i += 1;
@@ -386,7 +393,7 @@ fn learning_spans(choice: &ConfirmedChoice) -> Vec<LearningSpan> {
             {
                 result.push(LearningSpan::Selected(vec![key.clone()]));
             } else if unchanged {
-                result.push(LearningSpan::automatic(edge, false));
+                result.push(LearningSpan::automatic(edge, choice.base_agrees));
             } else {
                 result.push(LearningSpan::Partial(key.clone()));
             }
@@ -428,6 +435,7 @@ mod tests {
         let choice = ConfirmedChoice {
             chosen: Some(path(picked)),
             paths: Arc::from([path(base)]),
+            base_agrees: false,
             explicit: true,
             neighbors: Vec::new(),
             replaces: None,

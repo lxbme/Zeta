@@ -784,7 +784,7 @@ impl Learner {
                 PromotionEnd::Settled => days.historical = days.historical.max(promoted),
                 PromotionEnd::Revoked => {
                     let net = net.as_mut().expect("undo of promotion");
-                    net.words.entry((*key).clone()).or_default().explicit -= 1;
+                    net.words.entry((*key).clone()).or_default().ordinary -= 1;
                     net.restored_days.insert(target.clone(), days.last_day());
                 }
             }
@@ -915,12 +915,14 @@ impl Learner {
                             ..UsageDays::default()
                         },
                     );
+                    // A discovered boundary creates a lexical entry, but no
+                    // user explicitly selected the new word.
                     net.words.insert(
                         key.clone(),
                         Counts {
-                            explicit: 1,
+                            ordinary: 1,
                             mined: true,
-                            ordinary: 0,
+                            ..Counts::default()
                         },
                     );
                 }

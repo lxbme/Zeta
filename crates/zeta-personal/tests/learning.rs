@@ -305,10 +305,20 @@ fn cross_context_mining_selects_stable_cut_and_tracks_all_contributors() {
     assert_eq!(l.snapshot().count(&name()), 0);
     defaults(&mut l, 3, &rows[2]);
     assert!(l.snapshot().entry(&name()).unwrap().flags.mined);
+    assert_eq!(l.snapshot().entry(&name()).unwrap().ordinary, 1);
+    assert_eq!(l.snapshot().entry(&name()).unwrap().explicit, 0);
     assert_eq!(l.snapshot().count(&name()), 1);
     assert_eq!(l.snapshot().count(&key("钰墨", "yu mo")), 0);
     assert_eq!(l.snapshot().count(&key("林钰", "lin yu")), 0);
-    assert_eq!(top("wojiaolinyumo", &*l.view()), "我叫林钰墨");
+    let paths = Decoder::new(bundle()).decode(&DecodeInput::new("wojiaolinyumo"), &*l.view());
+    assert_eq!(paths[0].text, "我叫林钰墨");
+    let mined = name();
+    assert!(
+        paths[0]
+            .segments
+            .iter()
+            .any(|s| s.key.as_ref() == Some(&mined))
+    );
     let undo = l.undo(EventId(1));
     step(&mut l, undo);
     assert_eq!(l.snapshot().count(&name()), 0);
@@ -323,6 +333,50 @@ fn cross_context_mining_selects_stable_cut_and_tracks_all_contributors() {
     step(&mut l, d);
     assert_eq!(l.snapshot().count(&name()), 0);
     assert_eq!(l.snapshot().count(&key("我的", "wo de")), 1);
+}
+
+#[test]
+fn old_mined_counts_survive_reopen_and_new_selection_undo() {
+    use zeta_personal::{Flags, Mutation};
+
+    // Older stores counted promotions as explicit. Do not reinterpret or
+    // reverse the historical count when processing a new confirmed edit.
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("personal.db");
+    {
+        let mut store = SqliteStore::open(&file).unwrap();
+        let batch = store
+            .load()
+            .unwrap()
+            .meta()
+            .batch(vec![Mutation::Word {
+                key: name(),
+                explicit: 1,
+                ordinary: 0,
+                last_day: 91,
+                flags: Flags {
+                    mined: true,
+                    ..Flags::default()
+                },
+            }])
+            .unwrap();
+        store.apply(&batch).unwrap();
+        store.flush().unwrap();
+    }
+    let mut store = SqliteStore::open(&file).unwrap();
+    let mut l = Learner::with_clock(Arc::new(store.load().unwrap()), || 92 * 86_400);
+    let event = LearningEvent::new(EventId(1), l.view(), vec![Selected(parts())]);
+    let delta = l.observe(&event);
+    store.apply(&l.accept(delta).unwrap().0.unwrap()).unwrap();
+    assert_eq!(l.snapshot().entry(&name()).unwrap().explicit, 2);
+    let delta = l.undo(EventId(1));
+    store.apply(&l.accept(delta).unwrap().0.unwrap()).unwrap();
+    store.flush().unwrap();
+    drop(store);
+    let snapshot = SqliteStore::open(&file).unwrap().load().unwrap();
+    let old = snapshot.entry(&name()).unwrap();
+    assert_eq!((old.explicit, old.ordinary, old.last_day), (1, 0, 91));
+    assert!(old.flags.mined);
 }
 
 #[test]

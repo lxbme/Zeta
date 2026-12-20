@@ -6,8 +6,8 @@ use std::sync::Arc;
 use super::{RimeMatches, RimeView, ZetaEngine};
 use crate::{Candidate, CandidateLang, CandidateSource, EditId, LlmTrigger, Outcome};
 use zeta_engine::{
-    Bundle, DecodeInput, Decoder, FixedSpan, Lang, LexemeKey, PathCandidate, PathSegment,
-    PersonalView, SegmentSource,
+    Bundle, DecodeInput, Decoder, EmptyView, FixedSpan, Lang, LexemeKey, PathCandidate,
+    PathSegment, PersonalView, SegmentSource,
 };
 
 pub(super) struct Native {
@@ -15,6 +15,9 @@ pub(super) struct Native {
     view: Arc<dyn PersonalView>,
     decoder: Decoder,
     paths: Arc<[PathCandidate]>,
+    // Keep the exact options for the active search. Context may already
+    // include the committed text by the time the edit is staged.
+    decision_input: Option<DecodeInput>,
 }
 
 impl Native {
@@ -25,12 +28,46 @@ impl Native {
             view,
             decoder,
             paths: Arc::default(),
+            decision_input: None,
         }
     }
 
     pub(super) fn reset(&mut self) {
         self.paths = Arc::default();
+        self.decision_input = None;
         self.decoder.reset();
+    }
+
+    // Only a scored winner needs a second search. Decoder::decode runs on a
+    // fresh chart, leaving the active composition and its ranking untouched.
+    fn corroborate(&mut self, raw: &str) -> bool {
+        let Some(input) = self.decision_input.take().filter(|input| input.raw == raw) else {
+            return false;
+        };
+        let Some(top) = self.paths.first() else {
+            return false;
+        };
+        if !top.segments.iter().any(|s| s.personal_score > 0.)
+            || !top.segments.iter().all(|s| {
+                matches!(s.source, SegmentSource::Base | SegmentSource::Combined)
+                    && s.correction.is_none()
+                    && s.key.is_some()
+            })
+        {
+            return false;
+        }
+        self.decoder
+            .decode(&input, &EmptyView)
+            .first()
+            .is_some_and(|base| {
+                base.segments.len() == top.segments.len()
+                    && base.segments.iter().zip(&top.segments).all(|(b, s)| {
+                        b.source == SegmentSource::Base
+                            && b.correction.is_none()
+                            && b.keys == s.keys
+                            && b.key == s.key
+                    })
+            })
     }
 
     /// Prefix search also includes names not yet present in the base package.
@@ -86,6 +123,9 @@ pub(super) enum Transition {
 pub struct ConfirmedChoice {
     /// Complete ranked candidates at the original decision.
     pub paths: Arc<[PathCandidate]>,
+    /// The original scored top path also won without personal evidence,
+    /// with identical lexical keys and input boundaries throughout.
+    pub base_agrees: bool,
     pub chosen: Option<PathCandidate>,
     pub explicit: bool,
     /// Unchanged word edges with corroborating lexical/context evidence.
@@ -338,6 +378,7 @@ impl ZetaEngine {
         }
         let native = self.native.as_mut()?;
         native.paths = native.decoder.update(&input, native.view.as_ref()).into();
+        native.decision_input = self.verified_edits.then_some(input);
         self.candidates = native
             .paths
             .iter()
@@ -452,6 +493,13 @@ impl ZetaEngine {
         } else {
             self.current_paths().clone()
         };
+        // A replacement refers to the same decision, possibly after a bundle
+        // switch. Never re-evaluate it against the current composition.
+        let base_agrees = if replace {
+            prior.is_some_and(|p| p.choice.base_agrees)
+        } else {
+            self.native.as_mut().is_some_and(|n| n.corroborate(raw))
+        };
         // Undoing a semantic suggestion restores the original target's
         // canonical choice, including a manually assembled reading.
         // A newly accepted suggestion can also spell an earlier default.
@@ -511,6 +559,7 @@ impl ZetaEngine {
                 token,
                 ConfirmedChoice {
                     paths,
+                    base_agrees,
                     chosen,
                     neighbors,
                     explicit,
@@ -537,6 +586,7 @@ impl ZetaEngine {
                 None,
                 ConfirmedChoice {
                     paths: Arc::default(),
+                    base_agrees: false,
                     chosen: None,
                     neighbors: Vec::new(),
                     explicit: false,
