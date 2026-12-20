@@ -707,9 +707,17 @@ def _observations(group, side):
         if not name.endswith("_ns"):
             # rate() emits known counts for BOTH arms when either has a missing
             # value. Compare the same counts even if only the opponent changed.
-            prefix = "known_" if "known_numerator" in value else ""
+            partial = integer(metric.get("missing_candidate", 0)) + integer(
+                metric.get("missing_reference", 0))
+            if partial:
+                require(not any(k in value for k in ("numerator", "denominator", "rate")),
+                        "complete observation in partial comparison")
+            else:
+                require("known_numerator" not in value and "known_denominator" not in value,
+                        "partial observation in complete comparison")
+            prefix = "known_" if partial else ""
             value = (integer(value[prefix+"numerator"]), integer(value[prefix+"denominator"]),
-                     integer(metric.get("missing_"+side, 0)))
+                     integer(metric["missing_"+side]) if partial else 0)
         metrics[name] = value
     membership = {
         backend: {label: (row["count"], row[side+"_correct"]) for label, row in fields(buckets)}

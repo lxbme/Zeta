@@ -496,6 +496,23 @@ class GateTests(unittest.TestCase):
             interval=[0.1, 0.3])
         self.assertEqual(self.gate(self.report), "hold")
 
+    def test_mixed_known_counts_cannot_mask_reused_arm_drift(self):
+        m = self.report["comparisons"][1]["groups"][0]["metrics"]["first_screen"]
+        m.update(candidate=dict(numerator=7, denominator=10, rate=0.7,
+                                known_numerator=6, known_denominator=10),
+                 delta=0.2, interval=[0.1, 0.3])
+        self.assertEqual(self.gate(self.report), "hold")
+        del m["candidate"]["known_numerator"]
+        del m["candidate"]["known_denominator"]
+        self.assertEqual(self.gate(self.report), "hold")
+
+    def test_partial_and_complete_count_fields_are_exclusive(self):
+        for key in ("known_numerator", "known_denominator"):
+            report = copy.deepcopy(self.report)
+            m = report["comparisons"][1]["groups"][0]["metrics"]["first_screen"]
+            m["candidate"][key] = 6
+            self.assertEqual(self.gate(report), "hold")
+
     def test_reused_arm_timing_and_schedule_consistency(self):
         for pair, group, side in [(10, 0, "reference"), (14, 0, "candidate"),
                                   (14, 2, "reference")]:
@@ -526,6 +543,10 @@ class GateTests(unittest.TestCase):
             candidate=known, reference=dict(known_numerator=0, known_denominator=0),
             missing_candidate=0, missing_reference=10)
         self.assertEqual(self.gate(self.report), "pass")
+        known.update(numerator=1, denominator=10, rate=0.1)
+        self.assertEqual(self.gate(self.report), "hold")
+        for field in ("numerator", "denominator", "rate"):
+            del known[field]
         known["known_numerator"] = 1
         self.assertEqual(self.gate(self.report), "hold")
 
