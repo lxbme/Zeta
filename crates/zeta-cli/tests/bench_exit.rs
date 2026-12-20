@@ -68,18 +68,16 @@ fn backend_mismatch() {
 }
 
 #[test]
-fn automatic_fallback_reports_the_actual_backend() {
-    let run = run_bench(
-        &[GOOD],
-        &["--strict", "--require-backend", "librime", "--jsonl"],
-        false,
-    );
-    assert!(!run.status.success(), "{run:?}");
-    let stdout = String::from_utf8(run.stdout).unwrap();
-    let summary: Value = serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
-    assert_eq!(summary["backend"], "mock");
-    assert_eq!(summary["total"], 1);
-    assert_eq!(summary["failed"], json!([]));
+fn required_real_backend_must_be_available_before_running_cases() {
+    for args in [
+        &["--strict", "--require-backend", "librime", "--jsonl"][..],
+        &["--require-backend", "librime", "--jsonl"][..],
+    ] {
+        let run = run_bench(&[GOOD], args, false);
+        assert!(!run.status.success(), "{run:?}");
+        assert!(run.stdout.is_empty(), "{run:?}");
+        assert!(String::from_utf8_lossy(&run.stderr).contains("rime"), "{run:?}");
+    }
 }
 
 #[test]

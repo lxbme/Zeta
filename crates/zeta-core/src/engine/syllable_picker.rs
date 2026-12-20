@@ -94,7 +94,8 @@ impl ZetaEngine {
                     reading,
                     &choice.text,
                 )
-                .ok();
+                .ok()
+                .filter(|key| self.trusted_picker_key(key));
             }
             (self.previous_paths(), &choice.text)
         } else if self.stream_picker_active {
@@ -106,7 +107,7 @@ impl ZetaEngine {
             (self.previous_paths(), &candidate.text)
         } else {
             (
-                self.native_paths(),
+                self.current_paths().as_ref(),
                 &self.candidates.get(self.selected_index)?.text,
             )
         };
@@ -142,6 +143,10 @@ impl ZetaEngine {
             || last.timestamp.elapsed()
                 > std::time::Duration::from_millis(self.config.general.stream_cycle_window_ms)
             || self.ctx.sub_mode.is_pass_through()
+            // The edit owns the complete suffix, while these syllables
+            // describe only its first token. Cycle the two complete edits
+            // instead of mixing in bare words that would drop the tail.
+            || last.semantic.as_ref().is_some_and(|s| s.expected_suffix != s.original_text)
         {
             return None;
         }

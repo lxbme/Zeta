@@ -3,10 +3,11 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use super::ZetaEngine;
+use super::{RimeMatches, RimeView, ZetaEngine};
 use crate::{Candidate, CandidateLang, CandidateSource, EditId, LlmTrigger, Outcome};
 use zeta_engine::{
-    Bundle, DecodeInput, Decoder, FixedSpan, Lang, LexemeKey, PathCandidate, PersonalView,
+    Bundle, DecodeInput, Decoder, FixedSpan, Lang, LexemeKey, PathCandidate, PathSegment,
+    PersonalView, SegmentSource,
 };
 
 pub(super) struct Native {
@@ -71,10 +72,11 @@ pub(super) enum DecisionKind {
     Replacement,
     Reassembled,
     Semantic(u64),
+    SemanticUndo(u64),
 }
 
 pub(super) enum Transition {
-    Rime,
+    Rime(Option<Arc<dyn RimeView>>, bool),
     Native(Arc<Bundle>, Arc<dyn PersonalView>),
 }
 
@@ -113,7 +115,8 @@ impl ZetaEngine {
     /// An interrupted suffix and an open post-commit menu still own the
     /// previous backend, even though the raw buffer can be empty.
     pub fn decoder_idle(&self) -> bool {
-        self.active_raw().is_empty()
+        !self.raw_word_in_progress
+            && self.active_raw().is_empty()
             && !self.composition.needs_echo()
             && self.syllable_picker.is_none()
             && !self.stream_picker_active
@@ -122,6 +125,8 @@ impl ZetaEngine {
     pub fn decoder_name(&self) -> &'static str {
         if self.native.is_some() {
             "native"
+        } else if self.raw_only {
+            "raw"
         } else {
             self.pinyin.name()
         }
@@ -137,7 +142,11 @@ impl ZetaEngine {
     }
 
     pub fn set_rime(&mut self) {
-        self.transition = Some(Transition::Rime);
+        self.set_rime_view(None, false);
+    }
+
+    pub fn set_rime_view(&mut self, view: Option<Arc<dyn RimeView>>, raw_only: bool) {
+        self.transition = Some(Transition::Rime(view, raw_only));
         self.activate_decoder();
     }
 
@@ -154,6 +163,8 @@ impl ZetaEngine {
         };
         match next {
             Transition::Native(bundle, view) => {
+                self.rime_view = None;
+                self.raw_only = false;
                 if let Some(native) = &mut self.native
                     && Arc::ptr_eq(&native.bundle, &bundle)
                 {
@@ -163,8 +174,11 @@ impl ZetaEngine {
                 }
                 self.native = Some(Native::new(bundle, view));
             }
-            Transition::Rime => {
-                if self.native.take().is_none() {
+            Transition::Rime(view, raw_only) => {
+                self.rime_view = view;
+                let changed = self.raw_only != raw_only;
+                self.raw_only = raw_only;
+                if self.native.take().is_none() && !changed {
                     return;
                 }
             }
@@ -180,6 +194,111 @@ impl ZetaEngine {
 
     pub fn native_paths(&self) -> &[PathCandidate] {
         self.native.as_ref().map_or(&[], |n| &n.paths)
+    }
+
+    pub(super) fn current_paths(&self) -> &Arc<[PathCandidate]> {
+        self.native.as_ref().map_or(&self.rime_paths, |n| &n.paths)
+    }
+
+    pub(super) fn rime_matches(&self, raw: &str) -> RimeMatches {
+        if !self.managed_learning {
+            return RimeMatches {
+                legacy: self
+                    .memory
+                    .lookup(self.ctx.app_category, self.ctx.sub_mode, raw),
+                words: Vec::new(),
+            };
+        }
+        self.rime_view
+            .as_ref()
+            .map_or_else(RimeMatches::default, |view| {
+                view.lookup(
+                    raw,
+                    self.memory
+                        .cached_preference(self.ctx.app_category, self.ctx.sub_mode, raw),
+                )
+            })
+    }
+
+    pub(super) fn retain_rime_paths(&mut self, raw: &str, matched: &RimeMatches) {
+        if !self.verified_edits || matched.words.is_empty() {
+            self.rime_paths = Arc::default();
+            return;
+        }
+        self.rime_paths = self
+            .candidates
+            .iter()
+            .map(|candidate| {
+                let word = matched.words.iter().find(|(k, _)| {
+                    k.text() == candidate.text
+                        && candidate.lang == CandidateLang::Chinese
+                        && matches!(
+                            candidate.source,
+                            CandidateSource::Rime | CandidateSource::Memory
+                        )
+                });
+                let (key, personal_score, source) = match word {
+                    Some((k, score)) => (
+                        Some(k.clone()),
+                        *score,
+                        if *score > 0. {
+                            SegmentSource::Personal
+                        } else {
+                            SegmentSource::Base
+                        },
+                    ),
+                    None => (None, 0., SegmentSource::Literal),
+                };
+                PathCandidate {
+                    text: candidate.text.clone(),
+                    score: candidate.score,
+                    segments: vec![PathSegment {
+                        keys: 0..raw.len(),
+                        text: candidate.text.clone(),
+                        key,
+                        source,
+                        correction: None,
+                        personal_score,
+                    }],
+                }
+            })
+            .collect();
+    }
+
+    pub(super) fn trusted_picker_key(&self, key: &LexemeKey) -> bool {
+        if self.native.is_some() || key.reading().len() == 1 {
+            return true;
+        }
+        self.rime_view.as_ref().is_some_and(|view| {
+            view.lookup(&key.reading().join("'"), None)
+                .words
+                .iter()
+                .any(|(k, _)| k == key)
+        })
+    }
+
+    fn rime_assembled(&self, text: &str, fixed: &[FixedSpan]) -> Option<PathCandidate> {
+        if fixed.is_empty()
+            || fixed.iter().any(|s| !self.trusted_picker_key(&s.key))
+            || fixed.iter().map(|s| s.key.text()).collect::<String>() != text
+        {
+            return None;
+        }
+        Some(PathCandidate {
+            text: text.into(),
+            score: 1.,
+            segments: fixed
+                .iter()
+                .map(|s| PathSegment {
+                    keys: s.keys.clone(),
+                    text: s.key.text().into(),
+                    key: Some(s.key.clone()),
+                    source: SegmentSource::Fixed,
+                    correction: None,
+                    personal_score: 0.,
+                })
+                .collect(),
+        })
     }
 
     pub(super) fn previous_paths(&self) -> &[PathCandidate] {
@@ -293,12 +412,15 @@ impl ZetaEngine {
         let assembled = matches!(kind, DecisionKind::Assembled | DecisionKind::Reassembled);
         let explicit = !matches!(kind, DecisionKind::Default);
         let semantic = match kind {
-            DecisionKind::Semantic(token) => Some(token),
+            DecisionKind::Semantic(token) | DecisionKind::SemanticUndo(token) => Some(token),
             _ => None,
         };
         let replace = matches!(
             kind,
-            DecisionKind::Replacement | DecisionKind::Reassembled | DecisionKind::Semantic(_)
+            DecisionKind::Replacement
+                | DecisionKind::Reassembled
+                | DecisionKind::Semantic(_)
+                | DecisionKind::SemanticUndo(_)
         );
         let prior = if replace {
             self.feedback.records.iter().rev().find(|r| match semantic {
@@ -320,33 +442,42 @@ impl ZetaEngine {
         } else if replace {
             self.feedback.raw_alternatives.clone()
         } else {
-            self.native
-                .as_ref()
-                .map_or_else(Arc::default, |n| n.paths.clone())
+            self.current_paths().clone()
         };
         // Undoing a semantic suggestion restores the original target's
         // canonical choice, including a manually assembled reading.
-        let restored = semantic.and_then(|token| {
-            self.feedback
-                .records
-                .iter()
-                .rev()
-                .find(|r| {
-                    r.token == Some(token)
-                        && r.choice
-                            .chosen
-                            .as_ref()
-                            .is_some_and(|path| path.text == text)
+        // A newly accepted suggestion can also spell an earlier default.
+        // Only the undo command may recover that edit's original strength.
+        let restored = if let DecisionKind::SemanticUndo(token) = kind {
+            prior
+                .and_then(|p| p.choice.replaces.as_ref())
+                .and_then(|id| {
+                    self.feedback
+                        .records
+                        .iter()
+                        .find(|r| {
+                            &r.id == id
+                                && r.token == Some(token)
+                                && r.choice
+                                    .chosen
+                                    .as_ref()
+                                    .is_some_and(|path| path.text == text)
+                        })
+                        .map(|r| &r.choice)
                 })
-                .map(|r| &r.choice)
-        });
+        } else {
+            None
+        };
         let explicit = restored.map_or(explicit, |choice| choice.explicit);
         let chosen = if let Some(original) = restored {
             original.chosen.clone()
         } else if assembled {
             let mut input = DecodeInput::new(raw);
             input.fixed = self.fixed_spans().unwrap_or_default();
-            self.native
+            if self.native.is_none() {
+                self.rime_assembled(text, &input.fixed)
+            } else {
+                self.native
                 .as_mut()
                 .filter(|_| !input.fixed.is_empty())
                 .and_then(|n| {
@@ -355,6 +486,7 @@ impl ZetaEngine {
                         .into_iter()
                         .find(|p| p.text == text && !p.is_literal())
                 })
+            }
         } else {
             paths.iter().find(|p| p.text == text).cloned()
         };
@@ -456,10 +588,8 @@ impl ZetaEngine {
 
     pub(super) fn stage_raw_alternatives(&mut self) {
         self.feedback.clear_last();
-        if self.verified_edits
-            && let Some(native) = &self.native
-        {
-            self.feedback.raw_alternatives = native.paths.clone();
+        if self.verified_edits {
+            self.feedback.raw_alternatives = self.current_paths().clone();
         }
     }
 

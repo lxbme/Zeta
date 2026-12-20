@@ -5,11 +5,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use zeta_core::{ConfirmedChoice, EditId, ZetaEngine};
-use zeta_engine::{Bundle, EmptyView, PersonalView, SegmentSource};
+use zeta_engine::{EmptyView, PersonalView, SegmentSource};
 use zeta_personal::{EventId, LearningEvent, LearningSpan, LearningView, PersonalService};
 use zeta_protocol::{EDIT_WINDOW, EditReceipt, EditReply, VerifiedKey};
 
-use crate::SessionEntry;
+use crate::{
+    SessionEntry,
+    backend::{BackendDecision, Compatibility},
+};
 
 #[derive(Default)]
 pub(crate) struct Learning {
@@ -69,29 +72,34 @@ impl SessionLearning {
         &mut self,
         engine: &mut ZetaEngine,
         learning: &Learning,
-        bundle: Option<Arc<Bundle>>,
+        decision: BackendDecision,
     ) {
         if !engine.decoder_idle() {
             return;
         }
-        self.prepare(engine, learning, bundle);
+        self.prepare(engine, learning, decision);
     }
 
-    fn prepare(
-        &mut self,
-        engine: &mut ZetaEngine,
-        learning: &Learning,
-        bundle: Option<Arc<Bundle>>,
-    ) {
+    fn prepare(&mut self, engine: &mut ZetaEngine, learning: &Learning, decision: BackendDecision) {
         self.view = learning.service.as_ref().map(|s| s.view());
-        if let Some(bundle) = bundle {
+        if let Some(bundle) = decision
+            .dictionary
+            .as_ref()
+            .filter(|_| decision.name == "native")
+        {
             let view: Arc<dyn PersonalView> = match &self.view {
                 Some(view) => view.clone(),
                 None => Arc::new(EmptyView),
             };
-            engine.set_native(bundle, view);
+            engine.set_native(bundle.clone(), view);
         } else {
-            engine.set_rime();
+            let view = self.view.as_ref().map(|view| {
+                Arc::new(Compatibility {
+                    dictionary: decision.dictionary,
+                    view: view.clone(),
+                }) as Arc<dyn zeta_core::hybrid::RimeView>
+            });
+            engine.set_rime_view(view, decision.name == "raw");
         }
     }
 
@@ -200,7 +208,7 @@ impl SessionEntry {
         &mut self,
         input: &VerifiedKey,
         learning: &Learning,
-        bundle: Option<Arc<Bundle>>,
+        decision: BackendDecision,
     ) -> EditReply {
         if input.evidence.completed_boundary {
             self.engine.complete_external_boundary();
@@ -215,9 +223,9 @@ impl SessionEntry {
         {
             // One key can both replace the old edit and start a fresh
             // composition. Stage the next resources before that transition.
-            self.learning.prepare(&mut self.engine, learning, bundle);
+            self.learning.prepare(&mut self.engine, learning, decision);
         } else {
-            self.learning.pin(&mut self.engine, learning, bundle);
+            self.learning.pin(&mut self.engine, learning, decision);
         }
         let reply = self.edits.process(&mut self.engine, input);
         self.learning.bind(&mut self.engine, &reply.id);
@@ -296,7 +304,9 @@ fn learning_spans(choice: &ConfirmedChoice) -> Vec<LearningSpan> {
                     }
                     changes >= group.len() - 1
                 });
-            if aligned_word || corrected {
+            // A single explicit character already has its full reading,
+            // including on a Rime fallback without a native dictionary.
+            if aligned_word || corrected || (standalone && group.len() == 1) {
                 result.push(LearningSpan::Selected(group));
             } else {
                 result.extend(group.into_iter().map(LearningSpan::Partial));

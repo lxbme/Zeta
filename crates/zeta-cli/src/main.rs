@@ -243,6 +243,17 @@ enum SemanticArg {
 
 #[derive(Subcommand, Debug)]
 enum MemoryCmd {
+    /// Preview or import trusted legacy words via the daemon. The old database is preserved.
+    Migrate {
+        #[arg(long, required_unless_present = "apply", conflicts_with = "apply")]
+        dry_run: bool,
+        #[arg(long, required_unless_present = "dry_run")]
+        apply: bool,
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
     /// List recent learned correction entries
     List {
         #[arg(short, long, default_value_t = 30)]
@@ -288,7 +299,7 @@ impl OfflineDecoder {
         let legacy = if dictionary.is_some() {
             Arc::new(zeta_core::RawPinyinEngine) as Arc<dyn PinyinEngine>
         } else {
-            build_pinyin(config, mock)
+            build_pinyin(config, mock)?
         };
         Ok(Self {
             legacy,
@@ -315,31 +326,26 @@ impl OfflineDecoder {
     }
 }
 
-fn build_pinyin(config: &ZetaConfig, force_mock: bool) -> Arc<dyn PinyinEngine> {
+fn build_pinyin(config: &ZetaConfig, force_mock: bool) -> Result<Arc<dyn PinyinEngine>> {
     if force_mock {
-        return Arc::new(MockPinyinEngine::default());
+        return Ok(Arc::new(MockPinyinEngine::default()));
     }
     #[cfg(feature = "rime")]
     {
         // Use a separate user dir for CLI benchmarks/sandbox so it never contends with a live zeta-daemon's Rime LevelDB lock.
         let user_dir = std::env::temp_dir().join("zeta-cli-rime-user");
-        match RimePinyinEngine::new(
+        let rime = RimePinyinEngine::new(
             &config.general.rime_shared_data_dir,
             &user_dir,
             &config.general.rime_schema,
-        ) {
-            Ok(r) => Arc::new(r),
-            Err(e) => {
-                eprintln!("[warn] librime init failed ({e}); using mock pinyin engine");
-                Arc::new(MockPinyinEngine::default())
-            }
-        }
+        )
+        .context("librime unavailable")?;
+        Ok(Arc::new(rime))
     }
     #[cfg(not(feature = "rime"))]
     {
         let _ = config;
-        eprintln!("[warn] built without `rime` feature; using mock pinyin engine");
-        Arc::new(MockPinyinEngine::default())
+        anyhow::bail!("built without the rime feature")
     }
 }
 
@@ -468,8 +474,39 @@ async fn send_daemon_request(
 
 async fn cmd_memory(config: &ZetaConfig, action: MemoryCmd) -> Result<()> {
     let db_path = config.resolved_memory_db_path();
-    let store = MemoryStore::open(&db_path)?;
     match action {
+        MemoryCmd::Migrate {
+            apply,
+            socket,
+            json,
+            ..
+        } => {
+            match send_daemon_request(config, socket, &DaemonRequest::MigrateMemory { apply })
+                .await?
+            {
+                DaemonResponse::MemoryMigration { counts } => {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&counts)?);
+                    } else {
+                        println!(
+                            "Scanned {} rows, {} trusted, {} ambiguous, {} sentence, {} bilingual, {} invalid",
+                            counts.scanned,
+                            counts.trusted,
+                            counts.ambiguous,
+                            counts.sentence,
+                            counts.bilingual,
+                            counts.invalid
+                        );
+                        println!(
+                            "{} duplicates, {} suppressed, {} eligible, {} imported",
+                            counts.duplicates, counts.suppressed, counts.eligible, counts.imported
+                        );
+                    }
+                }
+                DaemonResponse::Error { message } => anyhow::bail!("migration failed: {message}"),
+                _ => anyhow::bail!("the daemon does not support migration"),
+            }
+        }
         MemoryCmd::List { limit, json } => {
             if let Ok(DaemonResponse::MemoryList { entries }) =
                 send_daemon_request(config, None, &DaemonRequest::ListMemory { limit }).await
@@ -496,7 +533,7 @@ async fn cmd_memory(config: &ZetaConfig, action: MemoryCmd) -> Result<()> {
                 }
                 return Ok(());
             }
-            let entries = store.list_entries(limit)?;
+            let entries = MemoryStore::open_legacy(&db_path)?.list_entries(limit)?;
             if json {
                 let dtos: Vec<_> = entries
                     .into_iter()
@@ -539,14 +576,14 @@ async fn cmd_memory(config: &ZetaConfig, action: MemoryCmd) -> Result<()> {
             .await
             {
                 Ok(DaemonResponse::MemoryModified { deleted }) => deleted,
-                _ => store.forget(&raw)?,
+                _ => MemoryStore::open_legacy(&db_path)?.forget(&raw)?,
             };
             println!("Deleted {n} memory entry(s) for {:?}.", raw);
         }
         MemoryCmd::Clear => {
             let n = match send_daemon_request(config, None, &DaemonRequest::ClearMemory).await {
                 Ok(DaemonResponse::MemoryModified { deleted }) => deleted,
-                _ => store.clear_all()?,
+                _ => MemoryStore::open_legacy(&db_path)?.clear_all()?,
             };
             println!("Cleared {n} memory entry(s) from {}.", db_path.display());
         }
@@ -1575,5 +1612,42 @@ mod native_tests {
         server.await.unwrap();
         assert!(!cfg.resolved_memory_db_path().exists());
         assert!(!dir.path().join("personal-v1.db").exists());
+    }
+
+    #[tokio::test]
+    async fn migration_cli_requires_one_action_and_never_opens_local_storage() {
+        for args in [vec![], vec!["--dry-run", "--apply"]] {
+            assert!(
+                Cli::try_parse_from(["zeta-cli", "memory", "migrate"].into_iter().chain(args))
+                    .is_err()
+            );
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = ZetaConfig::default();
+        cfg.general.memory_db_path = Some(dir.path().join("legacy.db"));
+        #[cfg(unix)]
+        let socket = dir.path().join("no-daemon.sock");
+        #[cfg(windows)]
+        let socket = PathBuf::from(format!(r"\\.\pipe\zeta-no-daemon-{}", std::process::id()));
+        cfg.general.socket_path = Some(socket);
+        for flag in ["--dry-run", "--apply"] {
+            let command = Cli::try_parse_from(["zeta-cli", "memory", "migrate", flag, "--json"])
+                .unwrap()
+                .command;
+            let Commands::Memory { action } = command else {
+                panic!()
+            };
+            assert!(cmd_memory(&cfg, action).await.is_err());
+        }
+        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+    }
+
+    #[test]
+    fn migration_real_bench_never_substitutes_mock() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = ZetaConfig::default();
+        cfg.general.rime_shared_data_dir = dir.path().join("missing");
+        assert!(OfflineDecoder::load(&cfg, false).is_err());
+        assert_eq!(OfflineDecoder::load(&cfg, true).unwrap().name(), "mock");
     }
 }

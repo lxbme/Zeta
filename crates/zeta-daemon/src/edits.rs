@@ -152,7 +152,9 @@ mod tests {
                 last_reload_error: None,
             }),
             pinyin: Arc::new(MockPinyinEngine::default()),
+            rime_assets: None,
             memory: Arc::new(MemoryStore::open_in_memory().unwrap()),
+            legacy_error: None,
             telemetry: Arc::new(TelemetryStore::open(None)),
             sidecar: Arc::new(ManagedLlamaSidecar::new()),
             assets: Arc::new(ManagedAssetInstaller::new()),
@@ -1268,5 +1270,487 @@ mod tests {
                 .seq,
             0
         );
+    }
+
+    // The legacy picker requires a single-character result to open.
+    struct PickerPinyin;
+    impl PinyinEngine for PickerPinyin {
+        fn query(&self, raw: &str, limit: usize) -> Vec<zeta_core::PinyinCandidate> {
+            MockPinyinEngine::default().query(raw, limit)
+        }
+
+        fn query_characters(&self, syllable: &str) -> Vec<char> {
+            match syllable {
+                "ni" => vec!['你', '拟'],
+                "hao" => vec!['好'],
+                _ => vec![],
+            }
+        }
+
+        fn name(&self) -> &'static str {
+            "mock"
+        }
+    }
+
+    fn picker_state(native: bool) -> Arc<DaemonState> {
+        let mut state = native_daemon(InputMode::StreamReplace);
+        if !native {
+            let st = Arc::get_mut(&mut state).unwrap();
+            st.pinyin = Arc::new(PickerPinyin);
+            st.runtime.get_mut().config.general.decoder = zeta_core::DecoderKind::Rime;
+        }
+        state
+    }
+
+    async fn suggest_first(state: &DaemonState, text: &str) {
+        let mut sessions = state.sessions.lock().await;
+        let engine = &mut sessions.get_mut("ime").unwrap().engine;
+        assert!(
+            engine
+                .prepare_semantic_suggestion(engine.revision(), 1, text.to_owned())
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn migration_semantic_picker_preserves_suffix() {
+        for native in [true, false] {
+            for tail in ["", "查看"] {
+                for letter in [false, true] {
+                    let state = picker_state(native);
+                    for (i, ch) in "nihao".chars().enumerate() {
+                        send(&state, key(i as u64 + 1, ch, None)).await;
+                    }
+                    let first = send(&state, key(6, ',', Some("nihao"))).await;
+                    confirm(&state, &first, Outcome::Applied).await;
+                    if !tail.is_empty() {
+                        for (i, ch) in "chakan".chars().enumerate() {
+                            send(&state, key(7 + i as u64, ch, None)).await;
+                        }
+                        let second = send(&state, key(13, ' ', Some("你好，chakan"))).await;
+                        confirm(&state, &second, Outcome::Applied).await;
+                    }
+                    suggest_first(&state, "拟好").await;
+                    let before = format!("你好，{tail}");
+                    let after = format!("拟好，{tail}");
+                    let changed = send(&state, special(14, keysym::RETURN, true, &before)).await;
+                    assert!(
+                        matches!(&changed.action,EngineAction::Commit{text,..} if text==&after)
+                    );
+                    confirm(&state, &changed, Outcome::Applied).await;
+                    let picker = send(&state, special(15, keysym::TAB, false, &after)).await;
+                    let EngineAction::UpdatePreedit { candidates, .. } = picker.action else {
+                        panic!("expected picker")
+                    };
+                    assert_eq!(
+                        candidates.iter().map(|c| &c.text).collect::<Vec<_>>(),
+                        [&after, &before]
+                    );
+                    let commit = send(
+                        &state,
+                        key(16, if letter { 'n' } else { '2' }, Some(&after)),
+                    )
+                    .await;
+                    assert_eq!(commit.expected_suffix.as_ref(), Some(&after));
+                    let expected = if letter { format!("{before}n") } else { before };
+                    assert!(
+                        matches!(&commit.action, EngineAction::Commit{text,delete_before_chars,..}
+                        if text==&expected && *delete_before_chars==after.chars().count())
+                    );
+                    confirm(&state, &commit, Outcome::Applied).await;
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn migration_accepted_suggestion_is_explicit_even_if_it_was_a_default() {
+        for native in [true, false] {
+            let state = picker_state(native);
+            let service = state.learning.service.as_ref().unwrap();
+            let a = greeting(&state).await;
+            confirm(&state, &a, Outcome::Applied).await;
+            send(&state, special(7, keysym::TAB, false, "你好")).await;
+            let b = send(&state, key(8, '2', Some("你好"))).await;
+            assert!(matches!(&b.action,EngineAction::Commit{text,..} if text=="拟好"));
+            confirm(&state, &b, Outcome::Applied).await;
+            for (i, ch) in "chakan".chars().enumerate() {
+                send(&state, key(9 + i as u64, ch, None)).await;
+            }
+            let tail = send(&state, key(15, ' ', Some("拟好chakan"))).await;
+            confirm(&state, &tail, Outcome::Applied).await;
+            suggest_first(&state, "你好").await;
+            let changed = send(&state, special(16, keysym::RETURN, true, "拟好查看")).await;
+            assert!(matches!(&changed.action,EngineAction::Commit{text,..} if text=="你好查看"));
+            confirm(&state, &changed, Outcome::Applied).await;
+            confirm(&state, &changed, Outcome::Applied).await;
+            let snapshot = service.snapshot();
+            let chosen = snapshot.entry(&homophone("你好")).unwrap();
+            assert_eq!((chosen.explicit, chosen.ordinary), (1, 0));
+            assert_eq!(snapshot.count(&homophone("拟好")), 0);
+            let tail =
+                zeta_engine::LexemeKey::new(zeta_engine::Lang::Chinese, &["cha", "kan"], "查看")
+                    .unwrap();
+            assert_eq!(snapshot.count(&tail), 1);
+            let undo = send(&state, special(17, keysym::BACKSPACE, true, "你好查看")).await;
+            assert!(matches!(&undo.action,EngineAction::Commit{text,..} if text=="拟好查看"));
+            confirm(&state, &undo, Outcome::Applied).await;
+            let snapshot = service.snapshot();
+            assert_eq!(snapshot.entry(&homophone("拟好")).unwrap().explicit, 1);
+            assert_eq!(snapshot.count(&homophone("你好")), 0);
+            assert_eq!(snapshot.count(&tail), 1);
+        }
+    }
+
+    fn homophone(text: &str) -> zeta_engine::LexemeKey {
+        zeta_engine::LexemeKey::new(zeta_engine::Lang::Chinese, &["ni", "hao"], text).unwrap()
+    }
+    #[tokio::test]
+    async fn migration_twice() {
+        let state = native_daemon(InputMode::StreamReplace);
+        seed_legacy(&state);
+        let preview = migrate(&state, false).await;
+        assert_eq!((preview.eligible, preview.imported), (1, 0));
+        let service = state.learning.service.as_ref().unwrap();
+        assert_eq!(service.snapshot().meta().seq, 0);
+        assert_eq!(migrate(&state, true).await.imported, 1);
+        let second = migrate(&state, true).await;
+        assert_eq!(second.imported, 0);
+        let snapshot = service.snapshot();
+        let entry = snapshot.entry(&homophone("拟好")).unwrap();
+        assert!(entry.flags.legacy);
+        assert_eq!(
+            (entry.explicit, entry.ordinary, snapshot.meta().seq),
+            (4, 0, 1)
+        );
+    }
+
+    #[tokio::test]
+    async fn migration_forget() {
+        let state = native_daemon(InputMode::StreamReplace);
+        seed_legacy(&state);
+        assert_eq!(migrate(&state, true).await.imported, 1);
+        let service = state.learning.service.as_ref().unwrap();
+        service.save(service.forget(homophone("拟好"))).unwrap();
+        state.runtime.write().await.config.general.decoder = zeta_core::DecoderKind::Rime;
+        let reply = greeting(&state).await;
+        let present_after_fallback =
+            matches!(reply.action,EngineAction::Commit{ref text,..} if text=="拟好");
+        assert!(!present_after_fallback);
+        assert!(matches!(reply.action,EngineAction::Commit{ref text,..} if text=="你好"));
+        assert_eq!(migrate(&state, true).await.imported, 0);
+        assert_ne!(service.snapshot().barrier(&homophone("拟好")), 0);
+        assert_eq!(state.memory.list_entries(20).unwrap()[0].count, 4);
+    }
+
+    #[tokio::test]
+    async fn migration_late() {
+        let state = native_daemon(InputMode::StreamReplace);
+        send(&state, key(1, 'n', None)).await;
+        let old_kind = state.sessions.lock().await["ime"].engine.decoder_name();
+        assert_eq!(old_kind, "native");
+        state.runtime.write().await.config.general.decoder = zeta_core::DecoderKind::Rime;
+        send(&state, key(2, 'i', None)).await;
+        let active_during_edit = state.sessions.lock().await["ime"].engine.decoder_name();
+        assert_eq!(active_during_edit, old_kind);
+        let mut other = key(1, 'n', None);
+        other.session_id = "other".into();
+        send(&state, other).await;
+        assert_eq!(
+            state.sessions.lock().await["other"].engine.decoder_name(),
+            "mock"
+        );
+        for (i, c) in "hao ".chars().enumerate() {
+            send(&state, key(3 + i as u64, c, Some("nihao"))).await;
+        }
+        send(&state, key(7, 'n', None)).await;
+        assert_eq!(
+            state.sessions.lock().await["ime"].engine.decoder_name(),
+            "mock"
+        );
+    }
+
+    fn seed_legacy(state: &DaemonState) {
+        for _ in 0..4 {
+            state
+                .memory
+                .record_correction(
+                    zeta_core::AppCategory::ChatWriting,
+                    zeta_core::SubMode::BilingualAuto,
+                    "nihao",
+                    "拟好",
+                    zeta_core::CandidateLang::Chinese,
+                )
+                .unwrap();
+        }
+    }
+    async fn migrate(state: &Arc<DaemonState>, apply: bool) -> zeta_protocol::MigrationCounts {
+        match dispatch_request(DaemonRequest::MigrateMemory { apply }, state).await {
+            DaemonResponse::MemoryMigration { counts } => counts,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn migration_fallback_pinned_lookups_and_clear() {
+        let state = picker_state(false);
+        seed_legacy(&state);
+        for _ in 0..4 {
+            state
+                .memory
+                .record_correction(
+                    zeta_core::AppCategory::ChatWriting,
+                    zeta_core::SubMode::BilingualAuto,
+                    "pr",
+                    "PR",
+                    zeta_core::CandidateLang::English,
+                )
+                .unwrap();
+        }
+        let service = state.learning.service.as_ref().unwrap();
+        let old = state.memory.list_entries(30).unwrap();
+        assert_eq!(migrate(&state, true).await.imported, 1);
+        // Simulate loss of the base dictionary: the personal exact reading is sufficient.
+        state.runtime.write().await.dictionary = None;
+        for (session, raw, expected) in [
+            ("one", "nihao", "拟好"),
+            ("two", "pr", "PR"),
+            ("three", "nihao", "你好"),
+            ("four", "pr", "pr"),
+        ] {
+            if session == "three" {
+                service.save(service.clear()).unwrap();
+            }
+            for (i, c) in raw.chars().chain([' ']).enumerate() {
+                let mut event = key(i as u64 + 1, c, Some(raw));
+                event.session_id = session.into();
+                let reply = send(&state, event).await;
+                if c == ' ' {
+                    let text = match &reply.action {
+                        EngineAction::Commit { text, .. } => text.trim(),
+                        EngineAction::PassThrough { .. } if expected == raw => raw,
+                        other => panic!("{other:?}"),
+                    };
+                    assert_eq!(text, expected);
+                }
+            }
+        }
+        assert_eq!(state.memory.list_entries(30).unwrap(), old);
+    }
+
+    #[tokio::test]
+    async fn migration_fallback_learning_uses_only_verified_choices() {
+        for mode in [InputMode::StreamReplace, InputMode::PreeditPopup] {
+            let state = picker_state(false);
+            state.runtime.write().await.config.general.input_mode = mode;
+            let service = state.learning.service.as_ref().unwrap();
+            let picked = select_words(&state, mode, "nihao", &["拟", "好"]).await;
+            assert_eq!(service.snapshot().meta().seq, 0);
+            confirm(&state, &picked, Outcome::Applied).await;
+            confirm(&state, &picked, Outcome::Applied).await;
+            let snapshot = service.snapshot();
+            assert_eq!(snapshot.entry(&homophone("拟好")).unwrap().explicit, 1);
+            assert_eq!(snapshot.meta().seq, 1);
+            assert!(state.memory.list_entries(20).unwrap().is_empty());
+            state.runtime.write().await.config.general.decoder = zeta_core::DecoderKind::Native;
+            for (i, ch) in "nihao ".chars().enumerate() {
+                let mut event = key(i as u64 + 1, ch, Some("nihao"));
+                event.session_id = "native".into();
+                let reply = send(&state, event).await;
+                if ch == ' ' {
+                    assert!(
+                        matches!(reply.action,EngineAction::Commit{ref text,..} if text=="拟好")
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn migration_broken_package_or_missing_rime_preserves_raw_input() {
+        for requested in [zeta_core::DecoderKind::Native, zeta_core::DecoderKind::Rime] {
+            let mut state = native_daemon(InputMode::StreamReplace);
+            let st = Arc::get_mut(&mut state).unwrap();
+            if requested == zeta_core::DecoderKind::Rime {
+                st.pinyin = Arc::new(zeta_core::RawPinyinEngine);
+            }
+            st.runtime.get_mut().dictionary = None;
+            st.runtime.get_mut().config.general.decoder = requested;
+            let decision = st.runtime.get_mut().decision(st.pinyin.as_ref());
+            assert_eq!(decision.name, "raw");
+            assert!(decision.reason.is_some());
+            for (i, ch) in "nihao, ".chars().enumerate() {
+                let reply = send(&state, key(i as u64 + 1, ch, None)).await;
+                assert!(
+                    matches!(reply.action, EngineAction::PassThrough { .. }),
+                    "{:?}",
+                    reply.action
+                );
+            }
+            assert_eq!(
+                state.sessions.lock().await["ime"].engine.decoder_name(),
+                "raw"
+            );
+            assert_eq!(
+                state
+                    .learning
+                    .service
+                    .as_ref()
+                    .unwrap()
+                    .snapshot()
+                    .meta()
+                    .seq,
+                0
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn migration_invalid_config_and_corrupt_reload_keep_last_verified_package() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut state = native_daemon(InputMode::StreamReplace);
+        let st = Arc::get_mut(&mut state).unwrap();
+        st.config_path = Some(path.clone());
+        let current = st.runtime.get_mut().dictionary.clone().unwrap();
+        std::fs::write(&path, "[general]\n decoder='secret-invalid-value'").unwrap();
+        assert!(load_configuration(Some(&path)).is_err());
+        let (ok, _, reason) = state.reload_from_disk().await;
+        assert!(!ok);
+        assert!(!reason.unwrap().contains("secret-invalid"));
+        let bad = dir.path().join("bad.zet");
+        std::fs::write(&bad, b"invalid").unwrap();
+        std::fs::write(
+            &path,
+            format!(
+                "[general]\n decoder='native'\n dictionary_path='{}'",
+                bad.display()
+            ),
+        )
+        .unwrap();
+        let (ok, _, reason) = state.reload_from_disk().await;
+        assert!(!ok);
+        assert!(reason.unwrap().contains("dictionary"));
+        let rt = state.runtime.read().await;
+        assert!(Arc::ptr_eq(rt.dictionary.as_ref().unwrap(), &current));
+        assert_eq!(rt.backend(state.pinyin.as_ref()), "native");
+    }
+
+    #[tokio::test]
+    async fn migration_rime_without_bundle_can_still_learn_explicit_single() {
+        let state = picker_state(false);
+        state.runtime.write().await.dictionary = None;
+        let picked = select_words(&state, InputMode::StreamReplace, "ni", &["拟"]).await;
+        let service = state.learning.service.as_ref().unwrap();
+        confirm(&state, &picked, Outcome::Applied).await;
+        let key = zeta_engine::LexemeKey::new(zeta_engine::Lang::Chinese, &["ni"], "拟").unwrap();
+        assert_eq!(service.snapshot().entry(&key).map(|e| e.explicit), Some(1));
+    }
+
+    #[tokio::test]
+    async fn migration_homophones_preserve_relative_evidence_after_fallback() {
+        let state = picker_state(false);
+        seed_legacy(&state);
+        state
+            .memory
+            .record_correction(
+                zeta_core::AppCategory::ChatWriting,
+                zeta_core::SubMode::BilingualAuto,
+                "ni'hao",
+                "你好",
+                zeta_core::CandidateLang::Chinese,
+            )
+            .unwrap();
+        assert_eq!(migrate(&state, true).await.imported, 2);
+        let reply = greeting(&state).await;
+        assert!(matches!(reply.action, EngineAction::Commit {ref text, ..} if text == "拟好"));
+    }
+
+    #[tokio::test]
+    async fn migration_invalid_controls_never_reach_rime_compatibility() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.db");
+        let store = MemoryStore::open(&path).unwrap();
+        for (raw, text) in [
+            ("test", "Test\0Null"),
+            ("pr", "P\r\nR"),
+            ("next", "N\text"),
+            ("raw\n", "R"),
+            ("empty", "  "),
+        ] {
+            store
+                .record_correction(
+                    zeta_core::AppCategory::ChatWriting,
+                    zeta_core::SubMode::BilingualAuto,
+                    raw,
+                    text,
+                    zeta_core::CandidateLang::English,
+                )
+                .unwrap();
+        }
+        drop(store);
+        let mut state = picker_state(false);
+        Arc::get_mut(&mut state).unwrap().memory =
+            Arc::new(MemoryStore::open_legacy(&path).unwrap());
+        let counts = migrate(&state, true).await;
+        for raw in ["test", "pr", "next", "empty", "raw\n"] {
+            assert!(
+                state
+                    .memory
+                    .cached_preference(
+                        zeta_core::AppCategory::ChatWriting,
+                        zeta_core::SubMode::BilingualAuto,
+                        raw,
+                    )
+                    .is_none()
+            );
+        }
+        assert_eq!((counts.invalid, counts.imported), (5, 0));
+        for (i, c) in "test ".chars().enumerate() {
+            let reply = send(&state, key(i as u64 + 1, c, Some("test"))).await;
+            if let EngineAction::Commit { text, .. } = reply.action {
+                assert!(!text.chars().any(char::is_control));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn migration_raw_recovery_requires_a_real_word_boundary() {
+        for mode in [InputMode::StreamReplace, InputMode::PreeditPopup] {
+            for external in [true, false] {
+                let state = native_daemon(mode);
+                let package = state.runtime.write().await.dictionary.take();
+                for (i, ch) in "women".chars().enumerate() {
+                    let reply = send(&state, key(i as u64 + 1, ch, None)).await;
+                    assert!(matches!(reply.action, EngineAction::PassThrough { .. }));
+                }
+                state.runtime.write().await.dictionary = package;
+                for (i, ch) in "chakan ".chars().enumerate() {
+                    let before = if external {
+                        &"women chakan"[..6 + i]
+                    } else {
+                        &"womenchakan"[..5 + i]
+                    };
+                    let mut next = key(i as u64 + 6, ch, Some(before));
+                    next.evidence.completed_boundary = external && i == 0;
+                    let reply = send(&state, next).await;
+                    if !external {
+                        assert!(
+                            matches!(reply.action, EngineAction::PassThrough { .. }),
+                            "{:?}",
+                            reply.action
+                        );
+                    } else if ch == ' ' {
+                        assert!(
+                            matches!(reply.action, EngineAction::Commit { ref text, .. } if text == "查看")
+                        );
+                    }
+                }
+                send(&state, key(13, 'n', Some("womenchakan "))).await;
+                let sessions = state.sessions.lock().await;
+                assert_eq!(sessions["ime"].engine.decoder_name(), "native");
+                assert_eq!(sessions["ime"].engine.active_raw(), "n");
+            }
+        }
     }
 }

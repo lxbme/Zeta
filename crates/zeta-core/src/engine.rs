@@ -12,7 +12,7 @@ use syllable_picker::SyllablePicker;
 
 use crate::config::{InputMode, KeyCombo, ZetaConfig};
 use crate::context::{ContextTracker, is_cjk};
-use crate::hybrid::{fuse_candidates, fuse_with_search};
+use crate::hybrid::{RimeMatches, RimeView, fuse_with_search};
 use crate::lexicon::EnglishLexicon;
 use crate::memory::MemoryStore;
 use crate::pinyin::PinyinEngine;
@@ -121,6 +121,10 @@ pub struct ZetaEngine {
 
     composition: Composition,
     native: Option<native::Native>,
+    rime_view: Option<Arc<dyn RimeView>>,
+    rime_paths: Arc<[zeta_engine::PathCandidate]>,
+    raw_only: bool,
+    raw_word_in_progress: bool,
     transition: Option<native::Transition>,
     feedback: native::Feedback,
     temporary_preedit: bool,
@@ -206,6 +210,10 @@ impl ZetaEngine {
             last_adapted_punct: None,
             composition: Composition::default(),
             native: None,
+            rime_view: None,
+            rime_paths: Arc::default(),
+            raw_only: false,
+            raw_word_in_progress: false,
             transition: None,
             feedback: native::Feedback::default(),
             temporary_preedit: false,
@@ -281,6 +289,7 @@ impl ZetaEngine {
     pub fn set_password_field(&mut self, is_password: bool) {
         self.is_password_field = is_password;
         if is_password {
+            self.raw_word_in_progress = false;
             self.interrupt_composition();
             self.composition.advance(InputEvent::Cancel);
         }
@@ -412,6 +421,7 @@ impl ZetaEngine {
     /// An application received a boundary outside the engine. Close even an
     /// interrupted stream without converting or learning its raw input.
     pub fn complete_external_boundary(&mut self) {
+        self.raw_word_in_progress = false;
         self.reset();
         self.clear_active_composition();
         self.needs_stream_rehydrate = false;
@@ -435,6 +445,7 @@ impl ZetaEngine {
     }
 
     fn clear_candidates(&mut self) {
+        self.rime_paths = Arc::default();
         if let Some(native) = &mut self.native {
             native.reset();
         }
@@ -538,6 +549,25 @@ impl ZetaEngine {
         self.preserved_boundary
     }
 
+    /// Outage passthrough owns the word until a real boundary. Keep just
+    /// this bit through modifiers, deletions and uncertain focus changes.
+    /// Otherwise a restored decoder could replace a suffix of the raw word.
+    fn pass_raw_key(&mut self, event: &KeyEvent) -> EngineAction {
+        if !event.modifiers.has_non_shift() {
+            if let Some(ch) = event.as_ascii_char() {
+                self.raw_word_in_progress = ch.is_ascii_alphanumeric()
+                    || matches!(ch, '\'' | '_' | '-');
+            } else if matches!(event.keyval, keysym::RETURN | keysym::KP_ENTER | keysym::TAB) {
+                self.raw_word_in_progress = false;
+            }
+        }
+        EngineAction::PassThrough {
+            mode_badge: "原文直通".into(),
+            llm_trigger: None,
+            semantic_trigger: None,
+        }
+    }
+
     fn process_input(
         &mut self,
         event: &KeyEvent,
@@ -549,12 +579,15 @@ impl ZetaEngine {
         self.preserved_boundary = false;
         // Hard L0 privacy bypass for OS/toolkit-flagged password input fields:
         // never buffer keystrokes, never trigger L1/L2/semantic LLM, never touch memory.
-        if self.is_password_field || (self.native.is_none() && !self.pinyin.available()) {
+        if self.is_password_field {
             return EngineAction::PassThrough {
-                mode_badge: if self.is_password_field { "隐私直通" } else { "原文直通" }.into(),
+                mode_badge: "隐私直通".into(),
                 llm_trigger: None,
                 semantic_trigger: None,
             };
+        }
+        if self.native.is_none() && (self.raw_only || !self.pinyin.available()) {
+            return self.pass_raw_key(event);
         }
 
         // Pure modifier keydowns (Alt_L, Shift_L, Ctrl_L, Super_L) must NEVER cancel
@@ -712,12 +745,8 @@ impl ZetaEngine {
         // Dismissing either picker on the original item leaves the letter
         // unconsumed. Activate its pinned resources before mode dispatch.
         self.activate_decoder();
-        if self.native.is_none() && !self.pinyin.available() {
-            return EngineAction::PassThrough {
-                mode_badge: "原文直通".into(),
-                llm_trigger: None,
-                semantic_trigger: None,
-            };
+        if self.native.is_none() && (self.raw_only || !self.pinyin.available()) {
+            return self.pass_raw_key(event);
         }
         let ch = event.as_ascii_char().filter(|_| !event.modifiers.has_non_shift());
         if let Some(ch) = ch
@@ -1046,12 +1075,14 @@ impl ZetaEngine {
             self.ctx.observe_passthrough_char(ch);
             // Native keeps its incremental chart warm. Offline Rime still
             // defers the expensive full mixed search to the boundary.
-            let llm_trigger = if self.native.is_none() && self.config.llm.active_profile == "disabled" {
-                self.candidates.clear();
-                None
-            } else {
-                self.recompute_stream_word()
-            };
+            let llm_trigger =
+                if self.native.is_none() && self.config.llm.active_profile == "disabled" {
+                    self.rime_paths = Arc::default();
+                    self.candidates.clear();
+                    None
+                } else {
+                    self.recompute_stream_word()
+                };
             return EngineAction::PassThrough {
                 mode_badge: self.mode_badge(),
                 llm_trigger,
@@ -1110,6 +1141,7 @@ impl ZetaEngine {
         let raw = self.stream_word().to_owned();
 
         if self.ctx.should_force_english_token(&raw, &self.lexicon) {
+            self.rime_paths = Arc::default();
             self.candidates = vec![Candidate {
                 text: raw.clone(),
                 raw_input: raw,
@@ -1123,12 +1155,13 @@ impl ZetaEngine {
         }
 
         let forced_lang = self.check_retype_forced_lang(&raw);
+        let matches = self.rime_matches(&raw);
         let mut fusion = fuse_with_search(
             &raw,
             &self.ctx,
             self.pinyin.as_ref(),
             &self.lexicon,
-            &self.memory,
+            &matches,
             &self.config.lexicon,
             forced_lang,
             &mut self.spelling,
@@ -1136,6 +1169,7 @@ impl ZetaEngine {
         self.apply_deleted_text_demotion(&raw, &mut fusion.candidates);
         let assembled = self.apply_session_correction_boost(&raw, &mut fusion.candidates);
         self.candidates = fusion.candidates;
+        self.retain_rime_paths(&raw, &matches);
         self.selected_index = 0;
 
         if !assembled && fusion.needs_llm && self.config.llm.active_profile != "disabled" {
@@ -1391,7 +1425,8 @@ impl ZetaEngine {
 
         let mut action = self.apply_stream_alternative_index(target, false)?;
         self.activate_decoder();
-        if self.native.is_none() && !self.pinyin.available() {
+        if self.native.is_none() && (self.raw_only || !self.pinyin.available()) {
+            self.raw_word_in_progress = true;
             if let EngineAction::Commit { text, hint, .. } = &mut action {
                 text.push(ch);
                 *hint = None;
@@ -1863,6 +1898,7 @@ impl ZetaEngine {
         let forced_lang = self.check_retype_forced_lang(&raw);
 
         if self.ctx.should_force_english_token(&raw, &self.lexicon) {
+            self.rime_paths = Arc::default();
             self.candidates = vec![Candidate {
                 text: raw.clone(),
                 raw_input: raw.clone(),
@@ -1875,12 +1911,13 @@ impl ZetaEngine {
             return self.make_update_action(None);
         }
 
+        let matches = self.rime_matches(&raw);
         let mut fusion = fuse_with_search(
             &raw,
             &self.ctx,
             self.pinyin.as_ref(),
             &self.lexicon,
-            &self.memory,
+            &matches,
             &self.config.lexicon,
             forced_lang,
             &mut self.spelling,
@@ -1888,6 +1925,7 @@ impl ZetaEngine {
         self.apply_deleted_text_demotion(&raw, &mut fusion.candidates);
         let assembled = self.apply_session_correction_boost(&raw, &mut fusion.candidates);
         self.candidates = fusion.candidates;
+        self.retain_rime_paths(&raw, &matches);
         self.selected_index = 0;
 
         let trigger = if !assembled && fusion.needs_llm && self.config.llm.active_profile != "disabled" {
@@ -2181,7 +2219,7 @@ impl ZetaEngine {
         lang: CandidateLang,
         trailing: Option<char>,
     ) {
-        if let DecisionKind::Semantic(id) = kind {
+        if let DecisionKind::Semantic(id) | DecisionKind::SemanticUndo(id) = kind {
             if let Some(tok) = self.semantic_window.iter_mut().find(|t| t.id == *id) {
                 tok.committed_text = text.to_owned();
                 tok.lang = lang;
@@ -2201,7 +2239,7 @@ impl ZetaEngine {
     fn try_undo_and_flip(&mut self) -> Option<EngineAction> {
         let window = Duration::from_millis(self.config.shortcuts.undo_window_ms);
         let force_ascii = self.force_ascii_punct;
-        let last = self.last_commit.as_mut()?;
+        let last = self.last_commit.as_ref()?;
         if last.timestamp.elapsed() > window {
             self.last_commit = None;
             return None;
@@ -2227,14 +2265,15 @@ impl ZetaEngine {
                 if self.native.is_some() {
                     return None;
                 }
-                let fusion = fuse_candidates(
+                let fusion = fuse_with_search(
                     &last.raw_input,
                     &self.ctx,
                     self.pinyin.as_ref(),
                     &self.lexicon,
-                    &self.memory,
+                    &self.rime_matches(&last.raw_input),
                     &self.config.lexicon,
                     Some(opposite),
+                    &mut Default::default(),
                 );
                 fusion.candidates.into_iter().find(|c| c.text != prev_core)
             })?;
@@ -2256,6 +2295,7 @@ impl ZetaEngine {
             }
             None => None,
         };
+        let last = self.last_commit.as_mut()?;
         last.trailing_punct = new_trailing;
 
         self.ctx.observe_backspace(delete_chars);
@@ -2273,6 +2313,10 @@ impl ZetaEngine {
         last.timestamp = Instant::now();
 
         let (token, kind) = last.decision(&replacement.text);
+        let kind = match kind {
+            DecisionKind::Semantic(id) => DecisionKind::SemanticUndo(id),
+            other => other,
+        };
         self.update_replaced_token(&kind, &raw_clone, &token, replacement.lang, new_trailing);
 
         let is_single_punct = raw_clone.len() == 1
@@ -2679,6 +2723,8 @@ impl ZetaEngine {
         let updated = if let Some(pos) = self.candidates.iter().position(|c| c.text == clean) {
             if let Some(native) = &mut self.native {
                 native.rerank(&clean);
+            } else if let Some(index) = self.rime_paths.iter().position(|p| p.text == clean) {
+                Arc::make_mut(&mut self.rime_paths)[..=index].rotate_right(1);
             }
             let mut item = self.candidates.remove(pos);
             item.source = CandidateSource::LlmRerank;

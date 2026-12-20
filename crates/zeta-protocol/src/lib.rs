@@ -123,6 +123,21 @@ pub struct MemoryEntryDto {
     pub updated_at: i64,
 }
 
+/// Counts only. The migration plan and all lexical data stay inside the daemon.
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize)]
+pub struct MigrationCounts {
+    pub scanned: usize,
+    pub trusted: usize,
+    pub ambiguous: usize,
+    pub sentence: usize,
+    pub bilingual: usize,
+    pub invalid: usize,
+    pub duplicates: usize,
+    pub suppressed: usize,
+    pub eligible: usize,
+    pub imported: usize,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SidecarState {
@@ -415,6 +430,9 @@ pub enum DaemonRequest {
         raw: String,
     },
     ClearMemory,
+    MigrateMemory {
+        apply: bool,
+    },
     GetTheme,
     UpdateTheme {
         theme: ThemeConfig,
@@ -544,6 +562,9 @@ pub enum DaemonResponse {
     },
     MemoryList {
         entries: Vec<MemoryEntryDto>,
+    },
+    MemoryMigration {
+        counts: MigrationCounts,
     },
     MemoryModified {
         deleted: usize,

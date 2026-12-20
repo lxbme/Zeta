@@ -2,6 +2,8 @@ mod voice;
 mod assets;
 mod edits;
 mod learning;
+mod backend;
+mod migration;
 #[cfg(unix)]
 mod hyprland;
 #[cfg(unix)]
@@ -148,6 +150,11 @@ fn retire_resource<T: Send + Sync + 'static>(resource: Arc<T>) {
     });
 }
 
+fn load_configuration(path: Option<&Path>) -> Result<ZetaConfig> {
+    ZetaConfig::load_or_default(path)
+        .map_err(|_| anyhow::anyhow!("configuration unreadable or invalid"))
+}
+
 fn load_dictionary(cfg: &ZetaConfig) -> Result<Option<Arc<zeta_engine::Bundle>>> {
     use zeta_core::DecoderKind;
     match cfg.general.dictionary_path.as_deref() {
@@ -169,12 +176,18 @@ struct RuntimeBundle {
 }
 
 impl RuntimeBundle {
-    fn active_dictionary(&self) -> Option<Arc<zeta_engine::Bundle>> {
-        self.dictionary.clone().filter(|_| self.config.general.decoder == zeta_core::DecoderKind::Native)
+    fn decision(&self, pinyin: &dyn PinyinEngine) -> backend::BackendDecision {
+        backend::choose_backend(
+            self.config.general.decoder,
+            &backend::Assets {
+                dictionary: self.dictionary.as_ref(),
+                pinyin,
+            },
+        )
     }
 
     fn backend(&self, pinyin: &dyn PinyinEngine) -> &'static str {
-        if self.active_dictionary().is_some() { "native" } else { pinyin.name() }
+        self.decision(pinyin).name
     }
 }
 
@@ -184,7 +197,9 @@ struct DaemonState {
     config_path: Option<PathBuf>,
     runtime: RwLock<RuntimeBundle>,
     pinyin: Arc<dyn PinyinEngine>,
+    rime_assets: Option<(PathBuf, String)>,
     memory: Arc<MemoryStore>,
+    legacy_error: Option<&'static str>,
     telemetry: Arc<TelemetryStore>,
     sidecar: Arc<ManagedLlamaSidecar>,
     assets: Arc<ManagedAssetInstaller>,
@@ -609,7 +624,7 @@ impl DaemonState {
         let config_path = self.config_path.clone();
         let current_db = self.runtime.read().await.config.resolved_memory_db_path();
         let loaded = tokio::task::spawn_blocking(move || -> Result<_> {
-            let cfg = ZetaConfig::load_or_default(config_path.as_deref())?;
+            let cfg = load_configuration(config_path.as_deref())?;
             anyhow::ensure!(cfg.resolved_memory_db_path() == current_db,
                 "changing the storage location requires a restart");
             let dictionary = load_dictionary(&cfg)?;
@@ -771,10 +786,14 @@ impl DaemonState {
     }
 
     async fn run_doctor(&self) -> DoctorReport {
-        let (cfg, llm, last_err, backend, dictionary) = {
+        let (cfg, llm, last_err, decision) = {
             let rt = self.runtime.read().await;
-            (rt.config.clone(), rt.llm.clone(), rt.last_reload_error.clone(),
-                rt.backend(self.pinyin.as_ref()), rt.active_dictionary())
+            (
+                rt.config.clone(),
+                rt.llm.clone(),
+                rt.last_reload_error.clone(),
+                rt.decision(self.pinyin.as_ref()),
+            )
         };
         let mut checks = Vec::new();
 
@@ -806,7 +825,8 @@ impl DaemonState {
         }
 
         // 2. Pinyin / Rime engine
-        let rime_ok = backend == "librime" || backend == "native";
+        let backend = decision.name;
+        let rime_ok = decision.reason.is_none() && (backend == "librime" || backend == "native");
         checks.push(DoctorCheck {
             id: "pinyin".into(),
             title: "Pinyin Engine".into(),
@@ -815,11 +835,25 @@ impl DaemonState {
             } else {
                 CheckSeverity::Warn
             },
-            detail: if let Some(dictionary) = dictionary {
-                format!("engine=native, sha256={}", dictionary.digest())
-            } else {
-                format!("engine={}, schema={}, shared_dir={}", backend,
-                    cfg.general.rime_schema, cfg.general.rime_shared_data_dir.display())
+            detail: {
+                let mut detail = format!("engine={backend}");
+                if let Some(dictionary) = decision.dictionary.filter(|_| backend == "native") {
+                    detail.push_str(&format!(", sha256={}", dictionary.digest()));
+                } else if let Some((shared, schema)) = &self.rime_assets {
+                    detail.push_str(&format!(
+                        ", schema={schema}, shared_dir={}",
+                        shared.display()
+                    ));
+                    if shared != &cfg.general.rime_shared_data_dir
+                        || schema != &cfg.general.rime_schema
+                    {
+                        detail.push_str(", initialized Rime assets differ from configuration");
+                    }
+                }
+                if let Some(reason) = decision.reason {
+                    detail.push_str(&format!(", {reason}"));
+                }
+                detail
             },
             hint: if rime_ok {
                 None
@@ -956,12 +990,18 @@ impl DaemonState {
         checks.push(DoctorCheck {
             id: "memory_db".into(),
             title: "SQLite Correction Memory".into(),
-            status: CheckSeverity::Ok,
-            detail: format!(
-                "{} entry(s) at {}",
-                mem_count,
-                cfg.resolved_memory_db_path().display()
-            ),
+            status: if self.legacy_error.is_some() {
+                CheckSeverity::Warn
+            } else {
+                CheckSeverity::Ok
+            },
+            detail: self.legacy_error.map(str::to_owned).unwrap_or_else(|| {
+                format!(
+                    "{} entry(s) at {}",
+                    mem_count,
+                    cfg.resolved_memory_db_path().display()
+                )
+            }),
             hint: None,
         });
 
@@ -1061,12 +1101,12 @@ async fn main() -> Result<()> {
 
     let args = Args::parse();
     let config_path = args.config.clone().or_else(ZetaConfig::default_config_path);
-    let config = ZetaConfig::load_or_default(config_path.as_deref())?;
+    let config = load_configuration(config_path.as_deref())?;
     let socket_path = args.socket.unwrap_or_else(|| config.resolved_socket_path());
 
-    let pinyin: Arc<dyn PinyinEngine> = if args.mock_pinyin {
+    let (pinyin, rime_assets): (Arc<dyn PinyinEngine>, _) = if args.mock_pinyin {
         tracing::info!("using mock pinyin engine");
-        Arc::new(MockPinyinEngine::default())
+        (Arc::new(MockPinyinEngine::default()), None)
     } else {
         #[cfg(feature = "rime")]
         {
@@ -1091,17 +1131,17 @@ async fn main() -> Result<()> {
                 (detected_dir, detected_schema)
             };
             match RimePinyinEngine::new(&shared_dir, &user_dir, &schema_name) {
-                Ok(engine) => Arc::new(engine),
+                Ok(engine) => (Arc::new(engine), Some((shared_dir, schema_name))),
                 Err(e) => {
                     tracing::warn!(error = %e, "failed to initialize librime, no Rime fallback available");
-                    Arc::new(zeta_core::RawPinyinEngine)
+                    (Arc::new(zeta_core::RawPinyinEngine), None)
                 }
             }
         }
         #[cfg(not(feature = "rime"))]
         {
             tracing::warn!("built without `rime` feature; no Rime fallback available");
-            Arc::new(zeta_core::RawPinyinEngine)
+            (Arc::new(zeta_core::RawPinyinEngine), None)
         }
     };
 
@@ -1115,11 +1155,25 @@ async fn main() -> Result<()> {
     let db_path = config.resolved_memory_db_path();
     let store = zeta_personal::StoreConfig::beside_legacy(&db_path);
     // Never open the new file as an old corrections database on an alias.
-    let memory = Arc::new(if store.is_ok() {
-        MemoryStore::open(&db_path)?
+    let (memory, legacy_error) = if store.is_err() {
+        (
+            MemoryStore::open_in_memory()?,
+            Some("unsafe legacy database path"),
+        )
+    } else if !db_path.exists() {
+        (
+            MemoryStore::open_in_memory()?,
+            Some("legacy database absent"),
+        )
     } else {
-        MemoryStore::open_in_memory()?
-    });
+        match MemoryStore::open_legacy(&db_path) {
+            Ok(store) => (store, None),
+            Err(_) => (
+                MemoryStore::open_in_memory()?,
+                Some("legacy database unreadable or invalid"),
+            ),
+        }
+    };
     let learning = match store.and_then(|cfg| zeta_personal::open_store(&cfg))
         .and_then(zeta_personal::PersonalService::new) {
         Ok(service) => learning::Learning::new(service),
@@ -1164,7 +1218,9 @@ async fn main() -> Result<()> {
             last_reload_error,
         }),
         pinyin,
-        memory,
+        rime_assets,
+        memory: Arc::new(memory),
+        legacy_error,
         telemetry,
         sidecar,
         assets,
@@ -1415,6 +1471,35 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
         DaemonRequest::Doctor => DaemonResponse::Doctor {
             report: state.run_doctor().await,
         },
+        DaemonRequest::MigrateMemory { apply } => {
+            if let Some(reason) = state.legacy_error {
+                return DaemonResponse::Error {
+                    message: reason.into(),
+                };
+            }
+            let Some(bundle) = state.runtime.read().await.dictionary.clone() else {
+                return DaemonResponse::Error {
+                    message: "migration requires a verified general.dictionary_path".into(),
+                };
+            };
+            let Some(service) = state.learning.service.clone() else {
+                return DaemonResponse::Error {
+                    message: "personal storage unavailable".into(),
+                };
+            };
+            let source = state.memory.clone();
+            match tokio::task::spawn_blocking(move || {
+                migration::migrate(&source, &bundle, &service, apply)
+            })
+            .await
+            {
+                Ok(Ok(counts)) => DaemonResponse::MemoryMigration { counts },
+                _ => DaemonResponse::Error {
+                    message: "legacy scan, validation or save failed, check storage and retry"
+                        .into(),
+                },
+            }
+        }
         DaemonRequest::ListMemory { limit } => match state.memory.list_entries(limit) {
             Ok(records) => DaemonResponse::MemoryList {
                 entries: records
@@ -1741,7 +1826,12 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
 
             let (cfg, lex, llm, dictionary) = {
                 let rt = state.runtime.read().await;
-                (rt.config.clone(), rt.lexicon.clone(), rt.llm.clone(), rt.active_dictionary())
+                (
+                    rt.config.clone(),
+                    rt.lexicon.clone(),
+                    rt.llm.clone(),
+                    rt.decision(state.pinyin.as_ref()),
+                )
             };
 
             {

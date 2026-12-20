@@ -5,9 +5,21 @@ use crate::context::{ContextTracker, is_cjk};
 use crate::lexicon::{
     EnglishLexicon, has_doubled_vowel, is_valid_full_pinyin_sequence, looks_like_valid_pinyin_chars,
 };
-use crate::memory::MemoryStore;
+use crate::memory::{MemoryEntry, MemoryStore};
 use crate::pinyin::PinyinEngine;
 use crate::types::{AppCategory, Candidate, CandidateLang, CandidateSource, SubMode};
+
+/// Exact, unambiguous lexical evidence from the composition's pinned view.
+/// Zero scores prove a lexical edge but do not bias the Rime ranking.
+#[derive(Default)]
+pub struct RimeMatches {
+    pub legacy: Option<MemoryEntry>,
+    pub words: Vec<(zeta_engine::LexemeKey, f32)>,
+}
+
+pub trait RimeView: Send + Sync {
+    fn lookup(&self, raw: &str, legacy: Option<MemoryEntry>) -> RimeMatches;
+}
 
 #[derive(Debug, Clone)]
 pub struct FusionResult {
@@ -48,7 +60,10 @@ pub fn fuse_candidates(
         ctx,
         pinyin,
         lexicon,
-        memory,
+        &RimeMatches {
+            legacy: memory.lookup(ctx.app_category, ctx.sub_mode, raw_input),
+            words: Vec::new(),
+        },
         lex_cfg,
         forced_lang,
         &mut Default::default(),
@@ -61,7 +76,7 @@ pub(crate) fn fuse_with_search(
     ctx: &ContextTracker,
     pinyin: &dyn PinyinEngine,
     lexicon: &EnglishLexicon,
-    memory: &MemoryStore,
+    memory: &RimeMatches,
     lex_cfg: &LexiconConfig,
     forced_lang: Option<CandidateLang>,
     search: &mut crate::spelling::SpellingSearch,
@@ -82,7 +97,7 @@ pub(crate) fn fuse_with_search(
     let in_english_sentence = ctx.is_english_sentence_context_before(raw_input)
         || (!in_chinese_prose
             && previous.is_some_and(|w| lexicon.contains_or_inflected(w) || command));
-    let mem_entry = memory.lookup(ctx.app_category, ctx.sub_mode, raw_input);
+    let mem_entry = memory.legacy.clone();
     let strong_memory_override =
         !is_bilingual_ambiguous && mem_entry.as_ref().is_some_and(|m| m.count >= 3);
 
@@ -347,6 +362,36 @@ pub(crate) fn fuse_with_search(
                     CandidateSource::RawFallback
                 },
                 comment: Some("习惯".to_string()),
+            });
+        }
+    }
+
+    // Personal hits share the existing bilingual arbitration. Exact
+    // dictionary-only matches must not turn Rime into a second decoder.
+    for (word, evidence) in &memory.words {
+        if *evidence <= 0. {
+            continue;
+        }
+        // Approach the cap gradually so one correction cannot tie eight.
+        // Preserve a stronger existing score and count each preference once.
+        let cap = if prefer_literal || in_english_sentence || has_case_boundary || command {
+            0.92
+        } else if word.reading().len() == 1 {
+            0.99
+        } else {
+            1.1
+        };
+        let floor = (0.92 + 0.18 * evidence / (1. + evidence)).min(cap);
+        if let Some(c) = candidates.iter_mut().find(|c| c.text == word.text()) {
+            c.score = c.score.max(floor);
+        } else {
+            candidates.push(Candidate {
+                text: word.text().to_owned(),
+                raw_input: raw_input.to_owned(),
+                lang: CandidateLang::Chinese,
+                score: floor,
+                source: CandidateSource::Memory,
+                comment: Some("习惯".into()),
             });
         }
     }
