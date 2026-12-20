@@ -1237,10 +1237,19 @@ mod tests {
             }
         }
 
+        fn prefer_pair(state: &DaemonState, left: &LexemeKey, right: &LexemeKey) {
+            use zeta_personal::{EventId, LearningEvent, LearningSpan::Partial};
+            let service = state.learning.service.as_ref().unwrap();
+            let event = LearningEvent::new(
+                EventId(0),
+                service.view(),
+                vec![Partial(left.clone()), Partial(right.clone())],
+            );
+            assert!(service.observe(&event).accepted());
+        }
+
         #[tokio::test]
         async fn native_default_agreement_rejects_pair_driven_cuts() {
-            use zeta_personal::{EventId, LearningEvent, LearningSpan::Partial};
-
             for mode in MODES {
                 let state = fixture(mode, "芸\tyun\t22\n");
                 let service = state.learning.service.as_ref().unwrap();
@@ -1249,12 +1258,7 @@ mod tests {
                 confirm(&state, &cold, Outcome::Rejected).await;
                 let cloud = word("云", "yun");
                 let boat = word("舟", "zhou");
-                let event = LearningEvent::new(
-                    EventId(0),
-                    service.view(),
-                    vec![Partial(cloud.clone()), Partial(boat.clone())],
-                );
-                assert!(service.observe(&event).accepted());
+                prefer_pair(&state, &cloud, &boat);
                 let reply = default_choice(&state, "trained", raw, expected).await;
                 {
                     let sessions = state.sessions.lock().await;
@@ -1269,6 +1273,104 @@ mod tests {
                 assert_eq!(snap.count(&cloud), 0);
                 assert_eq!(snap.count(&boat), 0);
                 assert!(snap.pair_entry(&cloud, &boat).is_none());
+            }
+        }
+
+        #[tokio::test]
+        async fn native_default_agreement_rejects_pair_driven_alternative() {
+            check_pair_driven_alternative(InputMode::PreeditPopup).await;
+        }
+
+        #[tokio::test]
+        async fn native_default_agreement_rejects_pair_driven_replacement() {
+            check_pair_driven_alternative(InputMode::StreamReplace).await;
+        }
+
+        async fn check_pair_driven_alternative(mode: InputMode) {
+            // Changing the last word retains the bonus on 舟. Changing 舟
+            // itself removes the only scored edge from the chosen path.
+            for alternate in ["我去云舟格", "我去云州阁"] {
+                let state = fixture(mode, "芸\tyun\t22\n格\tge\t15\n州\tzhou\t18\n");
+                let service = state.learning.service.as_ref().unwrap();
+                let cloud = word("云", "yun");
+                let boat = word("舟", "zhou");
+                prefer_pair(&state, &cloud, &boat);
+
+                // Direct selection in preedit, replacement of an Applied default in stream.
+                let (raw, expected) = SUPPORT[0];
+                let mut seq = raw.len() as u64 + 1;
+                let menu = if mode == InputMode::StreamReplace {
+                    let first = default_choice(&state, "ime", raw, expected).await;
+                    confirm(&state, &first, Outcome::Applied).await;
+                    seq += 1;
+                    let menu = send(&state, special(seq, keysym::TAB, false, expected)).await;
+                    seq += 1;
+                    menu
+                } else {
+                    let mut last = None;
+                    for (i, ch) in raw.char_indices() {
+                        last = Some(send(&state, key(i as u64 + 1, ch, Some(""))).await);
+                    }
+                    last.unwrap()
+                };
+                let EngineAction::UpdatePreedit { candidates, .. } = &menu.action else {
+                    panic!("missing alternatives: {:?}", menu.action);
+                };
+                let pos = candidates.iter().position(|c| c.text == alternate).unwrap();
+                let echo = if mode == InputMode::StreamReplace {
+                    expected
+                } else {
+                    ""
+                };
+                let reply = send(&state, key(seq, (b'1' + pos as u8) as char, Some(echo))).await;
+                {
+                    let sessions = state.sessions.lock().await;
+                    let choice = sessions["ime"].engine.edit_choice(&reply.id).unwrap();
+                    assert!(choice.explicit);
+                    assert_eq!(choice.replaces.is_some(), mode == InputMode::StreamReplace);
+                    let chosen = choice.chosen.as_ref().unwrap();
+                    assert_eq!(chosen.text, alternate);
+                    assert_eq!(
+                        chosen.segments.iter().any(|s| s.personal_score > 0.),
+                        alternate == "我去云舟格"
+                    );
+                    assert_eq!(choice.paths[0].text, expected);
+                    assert_eq!(choice.paths[0].segments[1].personal_score, 0.);
+                    assert!(choice.paths[0].segments[2].personal_score > 0.);
+                    assert!(!choice.base_agrees);
+                }
+                confirm(&state, &reply, Outcome::Applied).await;
+                let snap = service.snapshot();
+                assert_eq!(snap.count(&cloud), 0);
+                assert_eq!(snap.count(&boat), 0);
+                assert!(snap.pair_entry(&word("我去", "wo qu"), &cloud).is_none());
+            }
+        }
+
+        #[tokio::test]
+        async fn native_default_agreement_rejects_pair_driven_picker_neighbor() {
+            for mode in MODES {
+                let state = fixture(mode, "云舟\tyun zhou\t20\n芸舟\tyun zhou\t22\n格\tge\t15\n");
+                let service = state.learning.service.as_ref().unwrap();
+                let ship = word("云舟", "yun zhou");
+                prefer_pair(&state, &ship, &word("阁", "ge"));
+                let reply = select_words(&state, mode, SUPPORT[0].0, &["我去", "云舟", "格"]).await;
+                {
+                    let sessions = state.sessions.lock().await;
+                    let choice = sessions["ime"].engine.edit_choice(&reply.id).unwrap();
+                    assert_eq!(choice.paths[0].text, SUPPORT[0].1);
+                    let context = choice.neighbors[1].as_ref().unwrap();
+                    assert_eq!(context.key.as_ref(), Some(&ship));
+                    assert_eq!(context.personal_score, 0.);
+                    assert!(choice.paths[0].segments[2].personal_score > 0.);
+                    assert!(!choice.base_agrees);
+                }
+                confirm(&state, &reply, Outcome::Applied).await;
+                let snap = service.snapshot();
+                let picked = word("格", "ge");
+                assert_eq!(snap.entry(&picked).unwrap().explicit, 1);
+                assert_eq!(snap.count(&ship), 0);
+                assert!(snap.pair_entry(&ship, &picked).is_none());
             }
         }
 

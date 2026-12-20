@@ -324,24 +324,28 @@ fn learning_spans(choice: &ConfirmedChoice) -> Vec<LearningSpan> {
     };
     let edges = &path.segments;
     let baseline = choice.paths.first();
+    // An alternative or replacement can drop the scored edge that caused
+    // an unchanged neighbor to win. Its automatic parts still come from
+    // the original decision, including neighbors identified by the picker.
+    let (origin, agrees) = if choice.explicit {
+        (baseline, choice.base_agrees)
+    } else {
+        (Some(path), choice.base_agrees && baseline == Some(path))
+    };
+    let disputed =
+        !agrees && origin.is_some_and(|p| p.segments.iter().any(|s| s.personal_score > 0.));
+    let automatic = |s: &PathSegment| match LearningSpan::automatic(s, agrees) {
+        LearningSpan::Default(k) if disputed => LearningSpan::Predicted(k),
+        span => span,
+    };
     if !choice.explicit {
-        let agrees = choice.base_agrees && baseline == Some(path);
-        // A personal winner can move a neighboring cut even if that edge
-        // carries no score of its own. Do not train on a disputed path.
-        let disputed = !agrees && edges.iter().any(|s| s.personal_score > 0.);
-        return edges
-            .iter()
-            .map(|s| match LearningSpan::automatic(s, agrees) {
-                LearningSpan::Default(k) if disputed => LearningSpan::Predicted(k),
-                span => span,
-            })
-            .collect();
+        return edges.iter().map(automatic).collect();
     }
     let mut result = Vec::new();
     let mut i = 0;
     while i < edges.len() {
         if let Some(Some(context)) = choice.neighbors.get(i) {
-            result.push(LearningSpan::automatic(context, choice.base_agrees));
+            result.push(automatic(context));
             i += 1;
             while i < edges.len() && edges[i].keys.end <= context.keys.end {
                 i += 1;
@@ -393,7 +397,7 @@ fn learning_spans(choice: &ConfirmedChoice) -> Vec<LearningSpan> {
             {
                 result.push(LearningSpan::Selected(vec![key.clone()]));
             } else if unchanged {
-                result.push(LearningSpan::automatic(edge, choice.base_agrees));
+                result.push(automatic(edge));
             } else {
                 result.push(LearningSpan::Partial(key.clone()));
             }
