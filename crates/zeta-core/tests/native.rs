@@ -85,6 +85,9 @@ fn native_preedit_version_digits() {
             ("v11.1.1 ", "v11.1.1 ", &[]),
             ("v0.1.1 ", "v0.1.1 ", &[]),
             ("v1.2.3 fabu ", "v1.2.3 发布", &["发布"]),
+            ("let_x1=42", "let_x1=42", &[]),
+            ("var_name11=17", "var_name11=17", &[]),
+            ("foo-bar1=3", "foo-bar1=3", &[]),
         ] {
             let mut e = engine(mode);
             e.set_native(package.clone(), Arc::new(EmptyView));

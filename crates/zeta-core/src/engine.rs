@@ -1823,20 +1823,22 @@ impl ZetaEngine {
             if ('1'..='9').contains(&ch) {
                 let page_start = (self.selected_index / CANDIDATE_PAGE_SIZE) * CANDIDATE_PAGE_SIZE;
                 let idx = page_start + ((ch as usize) - ('1' as usize));
-                // In a version prefix like v1, selecting slot 1 would just
-                // echo the raw prefix and swallow the digit. Keep composing
-                // unless the user navigated to a different candidate.
+                // Slot 1 merely echoes a forced literal identifier or
+                // version prefix. Keep its digit without changing ordinary
+                // shortcuts such as x1 or a deliberately navigated menu.
                 let raw = self.preedit();
-                let continues_version = idx == 0
+                let literal_digit = idx == 0
                     && self.selected_index == 0
-                    && raw
-                        .strip_prefix(['v', 'V'])
-                        .is_some_and(|rest| rest.bytes().all(|b| b.is_ascii_digit()))
                     && self
                         .candidates
                         .first()
-                        .is_some_and(|c| c.lang == CandidateLang::English && c.text == raw);
-                if idx < self.candidates.len() && !continues_version {
+                        .is_some_and(|c| c.lang == CandidateLang::English && c.text == raw)
+                    && ((self.candidates.len() == 1
+                        && self.ctx.should_force_english_token(raw, &self.lexicon))
+                        || raw
+                            .strip_prefix(['v', 'V'])
+                            .is_some_and(|rest| rest.bytes().all(|b| b.is_ascii_digit())));
+                if idx < self.candidates.len() && !literal_digit {
                     self.selected_index = idx;
                     let cross_lang = idx != 0
                         && self
@@ -3221,7 +3223,14 @@ mod tests {
             }
             assert_eq!(type_str(&mut e, keys), expected);
         }
-        for (keys, expected) in [("x1", "x"), ("v ", "v"), ("v\n", "v")] {
+        for (keys, expected) in [
+            ("x1", "x"),
+            ("v ", "v"),
+            ("v\n", "v"),
+            ("let_x1=42", "let_x1=42"),
+            ("var_name11=17", "var_name11=17"),
+            ("foo-bar1=3", "foo-bar1=3"),
+        ] {
             let mut e = writing_engine(InputMode::PreeditPopup);
             assert_eq!(type_str(&mut e, keys), expected);
         }
