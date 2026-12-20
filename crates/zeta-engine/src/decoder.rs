@@ -134,6 +134,18 @@ impl Decoder {
     /// A session may rebuild DecodeInput on every key. Keep the same immutable
     /// view for this composition, and reset at composition boundaries.
     pub fn update(&mut self, input: &DecodeInput, view: &dyn PersonalView) -> Vec<PathCandidate> {
+        self.update_with_tail(input, view, 0)
+    }
+
+    /// Keep additional complete paths for paging without widening the search
+    /// or moving the exact and literal choices reserved on the first page.
+    /// A zero or single-slot request still returns at most that many paths.
+    pub fn update_with_tail(
+        &mut self,
+        input: &DecodeInput,
+        view: &dyn PersonalView,
+        extra: usize,
+    ) -> Vec<PathCandidate> {
         if input.limit == 0 || input.raw.is_empty() {
             self.reset();
             return Vec::new();
@@ -160,7 +172,7 @@ impl Decoder {
             return vec![PathCandidate::literal(&input.raw)];
         }
         self.revision = Some(Revision::new(input, literals, view));
-        self.chart.finish(&self.bundle, input)
+        self.chart.finish(&self.bundle, input, extra)
     }
 
     /// Base dictionary choices for explicit local selection. Longer matches
@@ -571,7 +583,7 @@ impl Chart {
         false
     }
 
-    fn finish(&self, bundle: &Bundle, input: &DecodeInput) -> Vec<PathCandidate> {
+    fn finish(&self, bundle: &Bundle, input: &DecodeInput, extra: usize) -> Vec<PathCandidate> {
         let end = input.raw.len();
         // Merge sorted lists lazily. Only a few of the possible width²
         // terminal paths are normally displayed. The best head is last.
@@ -596,6 +608,11 @@ impl Chart {
         }
         heads.sort_unstable_by(|&a, &b| order(b, a));
         let limit = input.limit.saturating_sub(1).clamp(1, MAX_BEAM);
+        let retained = if input.limit > 1 {
+            limit.saturating_add(extra).min(MAX_BEAM)
+        } else {
+            limit
+        };
         let exact = heads
             .iter()
             .rev()
@@ -614,8 +631,8 @@ impl Chart {
                     || !self.has_exact_surface(bundle, input, &candidate.text))
             {
                 result.push(candidate);
-                has_exact |= is_exact;
-                if result.len() == limit {
+                has_exact |= is_exact && result.len() <= limit;
+                if result.len() == retained {
                     break;
                 }
             }
@@ -633,13 +650,17 @@ impl Chart {
             && input.limit > 1
         {
             let p = self.materialize(bundle, input, exact);
-            if !result.iter().any(|other| other.text == p.text) {
-                result.pop();
-                result.push(p);
+            if !result.iter().take(limit).any(|other| other.text == p.text) {
+                result.retain(|other| other.text != p.text);
+                result.insert((limit - 1).min(result.len()), p);
+                result.truncate(retained);
             }
         }
-        if result.len() < input.limit && !result.iter().any(|p| p.text == input.raw) {
-            result.push(PathCandidate::literal(&input.raw));
+        if (input.limit > 1 || result.is_empty())
+            && !result.iter().take(limit).any(|p| p.text == input.raw)
+        {
+            result.retain(|p| p.text != input.raw);
+            result.insert(limit.min(result.len()), PathCandidate::literal(&input.raw));
         }
         result
     }

@@ -143,6 +143,39 @@ fn one_edit_only_with_original_spans() {
 }
 
 #[test]
+fn paging_retains_exact_raw_and_displaced_corrections() {
+    let b = fixture("陈\tchen\t1\n程\tcheng\t1000000\n成\tcheng\t900000\n城\tcheng\t800000\n");
+    let mut decoder = Decoder::new(b);
+    let mut input = DecodeInput::new("chen");
+    for limit in [0, 1, 2, 3, 9] {
+        input.limit = limit;
+        let first = decoder.update(&input, &EmptyView);
+        let pages = decoder.update_with_tail(&input, &EmptyView, usize::MAX);
+        assert!(pages.starts_with(&first));
+        if limit < 2 {
+            assert_eq!(pages, first);
+            continue;
+        }
+        assert!(first.last().unwrap().is_literal());
+        assert!(
+            first
+                .iter()
+                .any(|p| p.text == "陈" && p.segments[0].correction.is_none())
+        );
+        assert_eq!(pages.len(), 5);
+        assert_eq!(
+            pages
+                .iter()
+                .filter(|p| p.segments[0].correction.is_some())
+                .map(|p| p.text.as_str())
+                .collect::<Vec<_>>(),
+            ["程", "成", "城"]
+        );
+        assert_eq!(decoder.update(&input, &EmptyView), first);
+    }
+}
+
+#[test]
 fn preserve_exact_and_raw() {
     let mut input = DecodeInput::new("shan");
     input.limit = 3;

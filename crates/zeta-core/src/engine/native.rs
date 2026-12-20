@@ -370,6 +370,7 @@ impl ZetaEngine {
     pub(super) fn recompute_native(&mut self) -> Option<LlmTrigger> {
         let raw = self.active_raw().to_owned();
         let mut input = DecodeInput::new(&raw);
+        input.limit = super::CANDIDATE_PAGE_SIZE;
         input.auto_space_cjk_latin = self.config.lexicon.auto_space_cjk_latin;
         input.literals =
             crate::hybrid::native_literals(&raw, &self.lexicon, &self.config.lexicon, &self.ctx);
@@ -377,7 +378,12 @@ impl ZetaEngine {
             input.language = Lang::English;
         }
         let native = self.native.as_mut()?;
-        native.paths = native.decoder.update(&input, native.view.as_ref()).into();
+        // Match the three-page Rime menu. Keep the first page as the
+        // decision surface for replay and for any optional LLM request.
+        native.paths = native
+            .decoder
+            .update_with_tail(&input, native.view.as_ref(), 2 * super::CANDIDATE_PAGE_SIZE)
+            .into();
         native.decision_input = self.verified_edits.then_some(input);
         self.candidates = native
             .paths
@@ -430,7 +436,8 @@ impl ZetaEngine {
             app_class: self.ctx.window.app_class.clone(),
             app_category: self.ctx.app_category,
             sub_mode: self.ctx.sub_mode,
-            candidates: self.candidates.clone(),
+            candidates: self.candidates[..self.candidates.len().min(super::CANDIDATE_PAGE_SIZE)]
+                .to_vec(),
         })
     }
 

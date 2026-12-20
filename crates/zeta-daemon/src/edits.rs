@@ -1292,6 +1292,120 @@ mod tests {
         state
     }
 
+    #[tokio::test]
+    async fn native_full_paths_page_and_learn_the_selected_reading_once() {
+        use zeta_engine::{DecodeInput, Decoder, EmptyView, Lang, LexemeKey};
+        let words = "师诗史式使士市十时食示事世室石是视拾实适识失施释始驶试势仕湿";
+        let bundle = native_fixture::bundle(
+            &words
+                .chars()
+                .enumerate()
+                .map(|(i, ch)| format!("{ch}好\tshi hao\t{}\n", 100 - i))
+                .collect::<String>(),
+        );
+        for mode in [InputMode::PreeditPopup, InputMode::StreamReplace] {
+            let state = native_daemon(mode);
+            state.runtime.write().await.dictionary = Some(bundle.clone());
+            let stream = mode == InputMode::StreamReplace;
+            let raw = if stream { "shihao" } else { "woshihao" };
+            let original = Decoder::new(bundle.clone()).decode(&DecodeInput::new(raw), &EmptyView);
+            assert_eq!(original.len(), 9);
+            assert!(original[8].is_literal());
+            let mut seq = 0;
+            let mut next = || {
+                seq += 1;
+                seq
+            };
+            let mut page = None;
+            for (i, ch) in raw.char_indices() {
+                let before = if stream { &raw[..i] } else { "" };
+                page = Some(send(&state, key(next(), ch, Some(before))).await);
+            }
+            let echo = if stream {
+                original[0].text.as_str()
+            } else {
+                ""
+            };
+            let first = if stream {
+                let committed = send(&state, key(next(), ' ', Some(raw))).await;
+                assert!(
+                    matches!(&committed.action, EngineAction::Commit { text, .. } if text == echo)
+                );
+                confirm(&state, &committed, Outcome::Applied).await;
+                send(&state, special(next(), keysym::TAB, false, echo)).await
+            } else {
+                page.unwrap()
+            };
+            let page_text = |reply: &EditReply| {
+                let EngineAction::UpdatePreedit { candidates, .. } = &reply.action else {
+                    panic!("expected a menu, got {:?}", reply.action)
+                };
+                assert_eq!(candidates.len(), 9);
+                candidates
+                    .iter()
+                    .map(|c| c.text.clone())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                page_text(&first),
+                original.iter().map(|p| p.text.clone()).collect::<Vec<_>>()
+            );
+            let second = send(&state, key(next(), '=', Some(echo))).await;
+            let third = send(&state, special(next(), keysym::PAGE_DOWN, false, echo)).await;
+            let second_again = send(&state, key(next(), '-', Some(echo))).await;
+            assert_eq!(page_text(&second_again), page_text(&second));
+            let first_again = send(&state, special(next(), keysym::PAGE_UP, false, echo)).await;
+            assert_eq!(page_text(&first_again), page_text(&first));
+            let second = send(&state, key(next(), '=', Some(echo))).await;
+            let all = [page_text(&first), page_text(&second), page_text(&third)].concat();
+            assert_eq!(
+                all.iter().collect::<std::collections::HashSet<_>>().len(),
+                27
+            );
+            assert!(
+                all[9..]
+                    .iter()
+                    .all(|t| t.ends_with('好') && t.starts_with('我') != stream)
+            );
+            if stream {
+                assert_eq!(second.collect, Some(chinese(&all[9], &["shi", "hao"])));
+            }
+            let press = key(next(), '2', Some(echo));
+            let reply = send(&state, press.clone()).await;
+            assert_eq!(reply, send(&state, press).await);
+            assert!(matches!(&reply.action, EngineAction::Commit { text, .. } if text == &all[10]));
+            let selected = LexemeKey::new(
+                Lang::Chinese,
+                &["shi", "hao"],
+                all[10].trim_start_matches('我'),
+            )
+            .unwrap();
+            {
+                let sessions = state.sessions.lock().await;
+                let engine = &sessions["ime"].engine;
+                let choice = engine.edit_choice(&reply.id).unwrap();
+                assert!(choice.explicit);
+                assert_eq!(choice.paths.len(), 27);
+                assert_eq!(choice.chosen.as_ref(), Some(&choice.paths[10]));
+                assert_eq!(
+                    choice.paths[10].segments.last().unwrap().key.as_ref(),
+                    Some(&selected)
+                );
+                assert_eq!(choice.replaces.is_some(), stream);
+                let screen = engine.decision_page(reply.id.revision, raw).unwrap();
+                assert!(screen.iter().map(|c| &c.text).eq(all[..9].iter()));
+            }
+            let service = state.learning.service.as_ref().unwrap();
+            assert_eq!(service.snapshot().count(&selected), 0);
+            for _ in 0..2 {
+                confirm(&state, &reply, Outcome::Applied).await;
+            }
+            let snap = service.snapshot();
+            assert_eq!(snap.count(&selected), 1);
+            assert_eq!(snap.entry(&selected).unwrap().explicit, 1);
+        }
+    }
+
     async fn select_words(
         state: &Arc<DaemonState>,
         mode: InputMode,
