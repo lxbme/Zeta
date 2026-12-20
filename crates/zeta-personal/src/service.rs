@@ -83,12 +83,31 @@ pub struct ServiceStatus {
 
 struct Front {
     jobs: VecDeque<MiningJob>,
-    issued: u64,
-    finished: u64,
     closing: bool,
     rejected_strong: u64,
     dropped_weak: u64,
     dropped_mining: u64,
+}
+
+impl Front {
+    fn reject(&mut self, strong: bool, err: StoreError) -> ApplyState {
+        if strong {
+            self.rejected_strong += 1;
+        } else {
+            self.dropped_weak += 1;
+        }
+        ApplyState::Rejected(err)
+    }
+}
+
+// Checkpoints never acquire the foreground mutex. A clock or mining
+// callback can stall with that mutex held, even during timed wakeups.
+#[derive(Default)]
+struct Work {
+    started: u64,
+    completed: u64,
+    issued: u64,
+    finished: u64,
 }
 
 struct Core {
@@ -98,7 +117,9 @@ struct Core {
     published: RwLock<Arc<Learner>>,
     front: Mutex<Front>,
     mining_capacity: usize,
-    changed: Condvar,
+    jobs_ready: Condvar,
+    work: Mutex<Work>,
+    settled: Condvar,
     writer: Arc<Writer>,
 }
 
@@ -119,9 +140,13 @@ impl Core {
         if front.closing {
             return ApplyState::Rejected(StoreError::Io);
         }
+        self.work.lock().unwrap().started += 1;
         let mut next = (*self.learner()).clone();
         let delta = prepare(&mut next);
-        self.admit(&mut front, next, delta)
+        let state = self.admit(&mut front, next, delta);
+        self.work.lock().unwrap().completed += 1;
+        self.settled.notify_all();
+        state
     }
 
     fn admit(&self, front: &mut Front, mut next: Learner, mut delta: Delta) -> ApplyState {
@@ -154,37 +179,31 @@ impl Core {
         let mut slot = self.published.write().unwrap();
         let state = if let Some(batch) = batch {
             let ticket = self.ticket(receipt);
-            self.writer
-                .push(batch, receipt, strong)
-                .map(|error| match error {
-                    Some(err) => ApplyState::Unsaved(ticket, err),
-                    None => ApplyState::Visible(ticket),
-                })
-        } else if self.writer.progress().read_only {
-            Err(StoreError::Busy)
-        } else {
-            Ok(ApplyState::Transient)
-        };
-        let state = match state {
-            Ok(state) => state,
-            Err(err) => {
-                if strong {
-                    front.rejected_strong += 1;
-                } else {
-                    front.dropped_weak += 1;
+            match self.writer.push(batch, receipt, strong) {
+                Ok(Some(err)) => ApplyState::Unsaved(ticket, err),
+                Ok(None) => ApplyState::Visible(ticket),
+                Err((err, rejected)) => {
+                    drop(slot);
+                    // A rejected import may own many thousands of keys.
+                    drop(rejected);
+                    return front.reject(strong, err);
                 }
-                return ApplyState::Rejected(err);
             }
+        } else if self.writer.progress().read_only {
+            return front.reject(strong, StoreError::Busy);
+        } else {
+            ApplyState::Transient
         };
         let old = std::mem::replace(&mut *slot, Arc::new(next));
         // A clear can retire large trees. Release the publication lock first.
         drop(slot);
         drop(old);
         if let Some(job) = job {
-            if front.issued - front.finished < self.mining_capacity as u64 {
+            let mut work = self.work.lock().unwrap();
+            if work.issued - work.finished < self.mining_capacity as u64 {
                 front.jobs.push_back(job);
-                front.issued += 1;
-                self.changed.notify_all();
+                work.issued += 1;
+                self.jobs_ready.notify_one();
             } else {
                 // Drop speculative work only. Its unusable ticket expires
                 // with the bounded event record.
@@ -201,7 +220,7 @@ impl Core {
                 if front.closing {
                     return;
                 }
-                front = self.changed.wait(front).unwrap();
+                front = self.jobs_ready.wait(front).unwrap();
                 continue;
             };
             drop(front);
@@ -214,26 +233,32 @@ impl Core {
             if let ApplyState::Rejected(_) = self.admit(&mut front, next, delta) {
                 front.dropped_mining += 1;
             }
-            front.finished += 1;
-            self.changed.notify_all();
+            self.work.lock().unwrap().finished += 1;
+            self.settled.notify_all();
         }
     }
 
     fn drain(&self, deadline: Option<Instant>) -> StoreResult<()> {
-        let mut front = self.front.lock().unwrap();
-        let issued = front.issued;
-        while front.finished < issued {
-            front = match deadline {
-                None => self.changed.wait(front).unwrap(),
+        let mut work = self.work.lock().unwrap();
+        let started = work.started;
+        let mut issued = None;
+        loop {
+            // Include jobs issued by the current admission. Once it finishes,
+            // freeze the mining watermark so new requests cannot starve us.
+            if work.completed >= started && work.finished >= *issued.get_or_insert(work.issued) {
+                break;
+            }
+            work = match deadline {
+                None => self.settled.wait(work).unwrap(),
                 Some(end) => {
                     let remaining = end
                         .checked_duration_since(Instant::now())
                         .ok_or(StoreError::Busy)?;
-                    self.changed.wait_timeout(front, remaining).unwrap().0
+                    self.settled.wait_timeout(work, remaining).unwrap().0
                 }
             };
         }
-        drop(front);
+        drop(work);
         self.writer.wait(None, deadline)
     }
 }
@@ -292,15 +317,15 @@ impl PersonalService {
             published: RwLock::new(Arc::new(learner)),
             front: Mutex::new(Front {
                 jobs: VecDeque::new(),
-                issued: 0,
-                finished: 0,
                 closing: false,
                 rejected_strong: 0,
                 dropped_weak: 0,
                 dropped_mining: 0,
             }),
             mining_capacity: options.mining_capacity,
-            changed: Condvar::new(),
+            jobs_ready: Condvar::new(),
+            work: Mutex::new(Work::default()),
+            settled: Condvar::new(),
             writer: io,
         });
         let shared = core.clone();
@@ -376,6 +401,7 @@ impl PersonalService {
         let front = self.core.front.lock().unwrap();
         let learner = self.core.learner();
         let progress = self.core.writer.progress();
+        let work = self.core.work.lock().unwrap();
         ServiceStatus {
             visible: learner.snapshot().meta().receipt(),
             saved: progress.saved,
@@ -384,7 +410,7 @@ impl PersonalService {
             paused: learner.is_paused(),
             closed: front.closing,
             pending_writes: progress.strong + progress.weak,
-            pending_mining: (front.issued - front.finished) as usize,
+            pending_mining: (work.issued - work.finished) as usize,
             pending_fragments: learner.pending_fragments(),
             rejected_strong: front.rejected_strong,
             dropped_weak: front.dropped_weak,
@@ -482,7 +508,7 @@ impl PersonalService {
             return self.core.writer.progress().error.map_or(Ok(()), Err);
         };
         self.core.front.lock().unwrap().closing = true;
-        self.core.changed.notify_all();
+        self.core.jobs_ready.notify_one();
         let mined = miner.join().map_err(|_| StoreError::Io);
         let saved = self.core.writer.wait(None, None);
         self.core.writer.stop();

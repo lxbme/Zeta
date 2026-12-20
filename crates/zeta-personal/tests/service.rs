@@ -99,6 +99,8 @@ fn delete_race() {
     release.send(()).unwrap();
     assert_eq!(service.save(deletion).unwrap().seq, 2);
     service.shutdown().unwrap();
+    assert!(matches!(service.poll(deletion), ApplyState::Saved(_)));
+    assert_eq!(service.save(deletion).unwrap().seq, 2);
     let reopened = SqliteStore::open(&path).unwrap().load().unwrap();
     assert_eq!(reopened.entry(&k), None);
     assert_ne!(reopened.barrier(&k), 0);
@@ -204,6 +206,38 @@ fn weak_pressure_preserves_strong_slots_and_overflow_rejects_without_losing_undo
     assert_eq!(service.save(undo).unwrap().seq, 3);
     assert_eq!(service.snapshot().entry(&name()), None);
     assert_eq!(service.undo(EventId(3)), ApplyState::Ignored);
+}
+
+#[test]
+fn saturated_import_releases_the_unpublished_batch_and_can_retry() {
+    let (store, started, release) = slow(VolatileStore::new().unwrap());
+    let service = PersonalService::with_options(
+        Box::new(store),
+        ServiceOptions {
+            strong_capacity: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let origin = service.view();
+    let keys = BTreeMap::from([(
+        other(),
+        LegacyCount {
+            explicit: 2,
+            last_day: 1,
+        },
+    )]);
+    assert!(teach(&service, 1).accepted());
+    started.recv_timeout(TIMEOUT).unwrap();
+    assert_eq!(service.import_legacy(&origin, &keys), Err(StoreError::Busy));
+    assert_eq!(service.snapshot().entry(&other()), None);
+    assert!(!service.snapshot().meta().legacy_imported);
+    assert_eq!(service.status().rejected_strong, 1);
+    release.send(()).unwrap();
+    service.checkpoint(TIMEOUT).unwrap();
+    let (count, receipt) = service.import_legacy(&origin, &keys).unwrap();
+    assert_eq!((count, receipt.seq), (1, 2));
+    assert_eq!(service.snapshot().count(&other()), 2);
 }
 
 #[test]
@@ -600,9 +634,13 @@ fn unexpected_writer_exit_is_an_observable_read_only_failure() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("panic.db");
     let (service, c) = faulty(&path);
+    let first = service.collect(&service.view(), other());
+    let saved = service.save(first).unwrap();
     c.lock().unwrap().failure = Failure::Panic;
     let accepted = teach(&service, 1);
     assert_eq!(service.save(accepted), Err(StoreError::Io));
+    assert!(matches!(service.poll(first), ApplyState::Saved(_)));
+    assert_eq!(service.save(first), Ok(saved));
     assert!(service.status().read_only);
     assert_eq!(service.snapshot().count(&name()), 1);
     assert_eq!(service.clear(), ApplyState::Rejected(StoreError::Io));
@@ -729,14 +767,74 @@ fn a_reader_can_pin_the_previous_view_during_an_unpublished_transition() {
         read.send((reader.snapshot().count(&name()), reader.view()))
             .unwrap();
     });
+    let checking = service.clone();
+    let (send, receive) = mpsc::channel();
+    let check = std::thread::spawn(move || {
+        send.send((
+            checking.checkpoint(Duration::ZERO),
+            checking.checkpoint(Duration::from_millis(1)),
+        ))
+        .unwrap();
+    });
     let before = pinned.recv_timeout(TIMEOUT);
+    let timed = receive.recv_timeout(TIMEOUT);
     release.send(()).unwrap();
     assert!(submission.join().unwrap().accepted());
+    check.join().unwrap();
+    assert_eq!(timed, Ok((Err(StoreError::Busy), Err(StoreError::Busy))));
     lookup.join().unwrap();
     let (count, pinned) = before.unwrap();
     assert_eq!(count, 0);
     assert_eq!(pinned.snapshot().count(&name()), 0);
     assert_eq!(service.snapshot().count(&name()), 1);
+}
+
+#[test]
+fn checkpoint_deadline_includes_a_stalled_mining_callback() {
+    let (entered, mining) = mpsc::channel();
+    let (release, gate) = mpsc::channel();
+    let gate = Mutex::new(Some(gate));
+    let observer = std::thread::current().id();
+    let service = Arc::new(
+        PersonalService::with_clock(
+            open_store(&StoreConfig::Volatile).unwrap(),
+            ServiceOptions::default(),
+            move || {
+                if std::thread::current().id() != observer
+                    && let Some(gate) = gate.lock().unwrap().take()
+                {
+                    entered.send(()).unwrap();
+                    gate.recv_timeout(TIMEOUT * 2).unwrap();
+                }
+                0
+            },
+        )
+        .unwrap(),
+    );
+    let event = LearningEvent::new(
+        EventId(1),
+        service.view(),
+        contexts()
+            .remove(0)
+            .into_iter()
+            .map(LearningSpan::Default)
+            .collect(),
+    );
+    assert!(service.observe(&event).accepted());
+    mining.recv_timeout(TIMEOUT).unwrap();
+    let checking = service.clone();
+    let (send, receive) = mpsc::channel();
+    let check = std::thread::spawn(move || {
+        send.send(checking.checkpoint(Duration::from_millis(1)))
+            .unwrap();
+    });
+    let timed = receive.recv_timeout(TIMEOUT);
+    release.send(()).unwrap();
+    check.join().unwrap();
+    assert_eq!(timed, Ok(Err(StoreError::Busy)));
+    service.checkpoint(TIMEOUT).unwrap();
+    assert_eq!(service.status().pending_mining, 0);
+    assert!(service.status().pending_fragments > 0);
 }
 
 #[test]

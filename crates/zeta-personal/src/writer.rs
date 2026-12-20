@@ -78,28 +78,29 @@ impl Writer {
 
     /// The service serializes admission and publishes its staged learner only
     /// if this succeeds. No queue entry can be dropped or renumbered afterward.
+    /// Return a rejected batch for disposal outside both critical sections.
     pub fn push(
         &self,
         batch: Batch,
         expected: Receipt,
         strong: bool,
-    ) -> StoreResult<Option<StoreError>> {
+    ) -> Result<Option<StoreError>, (StoreError, Batch)> {
         let mut s = self.state.lock().unwrap();
         if s.stopping {
-            return Err(StoreError::Io);
+            return Err((StoreError::Io, batch));
         }
         if s.progress.read_only {
-            return Err(StoreError::Busy);
+            return Err((StoreError::Busy, batch));
         }
         if strong {
             if s.progress.strong == self.strong_capacity {
                 s.progress.read_only = true;
-                return Err(StoreError::Busy);
+                return Err((StoreError::Busy, batch));
             }
             s.progress.strong += 1;
         } else {
             if s.progress.weak == self.weak_capacity {
-                return Err(StoreError::Busy);
+                return Err((StoreError::Busy, batch));
             }
             s.progress.weak += 1;
         }
@@ -190,11 +191,12 @@ impl Writer {
             .unwrap_or(s.progress.saved.seq);
         let idle = ticket.is_none() && s.queue.is_empty();
         let before = s.flushes;
+        // A later failure or normal shutdown cannot revoke an earlier commit.
+        if ticket.is_some() && s.progress.saved.seq >= seq {
+            return Ok(());
+        }
         if s.stopping {
             return Err(StoreError::Io);
-        }
-        if !idle && s.progress.saved.seq >= seq {
-            return Ok(());
         }
         s.idle_flush |= idle;
         s.retry = s.progress.error.is_some();
