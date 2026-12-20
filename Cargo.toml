@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/zeta-core",
     "crates/zeta-engine",
+    "crates/zeta-personal",
     "crates/zeta-protocol",
     "crates/zeta-rime",
     "crates/zeta-llm",
