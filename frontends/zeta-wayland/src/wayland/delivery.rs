@@ -432,7 +432,7 @@ impl Delivery {
     }
 
     pub fn can_retype(&self, key: &KeyEvent) -> bool {
-        self.letters == LetterRun::Retyping && Self::letter(key)
+        self.letters == LetterRun::Retyping && Self::letter(key) && self.prediction_live()
     }
 
     pub fn forward(&mut self, key: &KeyEvent, empty_hint: bool, stream_key: bool) {
@@ -463,11 +463,15 @@ impl Delivery {
             && self.predictions.len() < zeta_protocol::EDIT_WINDOW
             && next.text.len() <= 4000
         {
-            self.letters = if !stream_key || self.fallback || self.waiting.is_some() {
-                LetterRun::None
-            } else if self.can_retype(key) {
+            let stream_key = stream_key && !self.fallback && self.waiting.is_none();
+            self.letters = if self.correcting() {
+                // Expiry after the IPC check must not turn a correction into
+                // an ordinary prediction with a fresh timestamp.
+                if !stream_key || !self.can_retype(key) {
+                    return;
+                }
                 LetterRun::Confirming
-            } else if !self.predictions.is_empty() {
+            } else if !stream_key || !self.predictions.is_empty() {
                 LetterRun::None
             } else if Self::letter(key) {
                 match self.letters {
@@ -711,6 +715,42 @@ mod tests {
         d.forward(&KeyEvent::from_char('h'), false, true);
         d.predicted_at = Some(Instant::now() - ECHO_TIMEOUT);
         assert!(!d.can_retype(&KeyEvent::from_char('a')));
+        assert!(d.observe(&echo("🙂nh")).is_none());
+        assert_eq!(d.take_external_edit(), Some(2));
+        assert!(d.evidence(false).request().confirmed_before.is_none());
+    }
+
+    #[test]
+    fn delivery_backspace_retyping_expires_after_other_or_an_identical_echo() {
+        for identical in [false, true] {
+            let mut d = correction_candidate();
+            let plain = KeyEvent::special(keysym::BACKSPACE, Default::default());
+            d.forward(&plain, false, true);
+            assert!(d.defer_backspace("🙂n", 5, 5));
+            if identical {
+                d.forward(&KeyEvent::from_char('i'), false, true);
+                assert!(d.observe(&echo("🙂ni")).is_none());
+            }
+            let next = KeyEvent::from_char('h');
+            assert!(d.can_retype(&next));
+            d.predicted_at = Some(Instant::now() - ECHO_TIMEOUT);
+            assert!(!d.can_retype(&next));
+        }
+    }
+
+    #[test]
+    fn delivery_backspace_expiry_at_forward_cannot_authorize_a_fresh_echo() {
+        let mut d = correction_candidate();
+        d.forward(
+            &KeyEvent::special(keysym::BACKSPACE, Default::default()),
+            false,
+            true,
+        );
+        assert!(d.defer_backspace("🙂n", 5, 5));
+        let next = KeyEvent::from_char('h');
+        assert!(d.can_retype(&next));
+        d.predicted_at = Some(Instant::now() - ECHO_TIMEOUT);
+        d.forward(&next, false, true);
         assert!(d.observe(&echo("🙂nh")).is_none());
         assert_eq!(d.take_external_edit(), Some(2));
         assert!(d.evidence(false).request().confirmed_before.is_none());

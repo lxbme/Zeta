@@ -990,6 +990,53 @@ fn delivery_backspace_blocks_unconfirmed_updates_and_voice() {
 }
 
 #[test]
+fn delivery_backspace_expiry_before_ipc_keeps_the_word_local() {
+    let mut kb = Keyboard::new();
+    let daemon = typed_ni(&mut kb, 3);
+    kb.physical(BACKSPACE);
+    kb.gtk_echo("n", ChangeCause::Other);
+    daemon.join().unwrap();
+    let epoch = kb.ime.focus_epoch;
+    std::thread::sleep(Duration::from_millis(250));
+    kb.assert_direct(&[35]);
+    assert!(kb.ime.focus_epoch > epoch);
+    kb.gtk_echo("nh", ChangeCause::InputMethod);
+    kb.assert_direct(&[SPACE]);
+    let request = kb.ime.edit_evidence().request();
+    assert!(request.completed_boundary && request.temporary_preedit);
+}
+
+#[test]
+fn delivery_backspace_rechecks_expiry_during_ipc() {
+    let mut kb = Keyboard::new();
+    let daemon = typed_ni(&mut kb, 5);
+    kb.physical(BACKSPACE);
+    kb.gtk_echo("n", ChangeCause::Other);
+    kb.physical(23);
+    kb.gtk_echo("ni", ChangeCause::InputMethod);
+    let epoch = kb.ime.focus_epoch;
+
+    // Delay the compositor sync after the valid daemon reply. This crosses
+    // the prediction deadline without triggering a socket read timeout.
+    let compositor = kb.compositor(|socket| {
+        std::thread::sleep(Duration::from_millis(250));
+        answer_sync(socket, vec![]);
+    });
+    kb.ime.im_queue = kb.queue.take();
+    kb.key(35, Pressed);
+    kb.queue = kb.ime.im_queue.take();
+    kb.key(35, Released);
+    compositor.join().unwrap();
+    daemon.join().unwrap();
+    assert_eq!(kb.events(), [Key(35, Pressed), Key(35, Released)]);
+    assert!(kb.ime.focus_epoch > epoch);
+    kb.gtk_echo("nih", ChangeCause::InputMethod);
+    kb.physical(SPACE);
+    let request = kb.ime.edit_evidence().request();
+    assert!(request.completed_boundary && request.temporary_preedit);
+}
+
+#[test]
 fn delivery_backspace_rechecks_focus_and_inflight_replies() {
     use zwp_input_method_v2::Event::*;
     for after_other in [false, true] {
