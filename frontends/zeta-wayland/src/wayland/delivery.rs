@@ -89,6 +89,19 @@ struct Waiting {
     deadline: Instant,
 }
 
+/// Provenance of the last forwarded keys. Only a confirmed run of at
+/// least two letters can lose one and still be the same stream word.
+#[derive(Default, PartialEq, Eq)]
+enum LetterRun {
+    #[default]
+    None,
+    One,
+    Several,
+    Deleting,
+    Retyping,
+    Confirming,
+}
+
 /// Only one edit can be in flight. Predictions never become evidence until
 /// the application reports the exact same buffer and collapsed cursor.
 #[derive(Default)]
@@ -100,6 +113,7 @@ pub(super) struct Delivery {
     observed: Option<Echo>,
     predictions: VecDeque<Echo>,
     predicted_at: Option<Instant>,
+    letters: LetterRun,
     waiting: Option<Waiting>,
     last: Option<(u64, u64)>,
     fallback: bool,
@@ -165,6 +179,7 @@ impl Delivery {
         }
         if id.focus_epoch != self.focus_epoch
             || evidence.focus_epoch != self.focus_epoch
+            || self.correcting()
             || self.waiting.is_some()
             || self
                 .observed
@@ -226,6 +241,7 @@ impl Delivery {
         let EngineAction::Commit { text, .. } = &edit.action else {
             return;
         };
+        self.letters = LetterRun::None;
         self.last = Some((edit.id.daemon_epoch, edit.id.op_seq));
         // Display-only commands such as the punctuation toggle edit no text.
         if bytes == 0 && text.is_empty() {
@@ -295,6 +311,25 @@ impl Delivery {
             return result;
         }
 
+        if self.correcting() {
+            // The deletion reported as Other stays at the head of the queue.
+            // A retyped letter can exactly reproduce the pre-Backspace state.
+            // In that case keep both predictions until a distinct new echo.
+            if self.predictions.back() != Some(echo)
+                || echo.before().is_none()
+                || !self.prediction_live()
+                || (self.letters == LetterRun::Retyping && self.observed.as_ref() != Some(echo))
+            {
+                self.forget_echo();
+                self.external_edit = true;
+                return None;
+            }
+            if self.observed.as_ref() == Some(echo) {
+                self.letters = LetterRun::Retyping;
+                return None;
+            }
+            self.letters = LetterRun::None;
+        }
         // Delayed reports can match more than one point in a burst containing
         // Backspace. Consume the earliest possible one, never the newer one.
         if self.observed.as_ref() == Some(echo) {
@@ -329,6 +364,7 @@ impl Delivery {
     }
 
     pub fn invalidate_composition(&mut self) -> u64 {
+        self.letters = LetterRun::None;
         self.focus_epoch = self.focus_epoch.wrapping_add(1);
         if let Some(echo) = &mut self.observed {
             echo.focus_epoch = self.focus_epoch;
@@ -355,7 +391,51 @@ impl Delivery {
             .any(|echo| echo.text == text && echo.cursor == cursor && echo.anchor == anchor)
     }
 
-    pub fn forward(&mut self, key: &KeyEvent, empty_hint: bool) {
+    pub fn correcting(&self) -> bool {
+        matches!(
+            self.letters,
+            LetterRun::Deleting | LetterRun::Retyping | LetterRun::Confirming
+        )
+    }
+
+    pub fn break_letter_run(&mut self) {
+        self.letters = LetterRun::None;
+    }
+
+    pub fn confirmed(&self, evidence: &Evidence) -> bool {
+        !evidence.temporary_preedit && evidence.echo.is_some() && evidence.echo == self.observed
+    }
+
+    fn prediction_live(&self) -> bool {
+        self.predicted_at
+            .is_some_and(|at| at.elapsed() < ECHO_TIMEOUT)
+    }
+
+    pub fn defer_backspace(&mut self, text: &str, cursor: usize, anchor: usize) -> bool {
+        if self.letters == LetterRun::Deleting
+            && self.prediction_live()
+            && self.predictions.back().is_some_and(|echo| {
+                echo.text == text && echo.cursor == cursor && echo.anchor == anchor
+            })
+        {
+            self.letters = LetterRun::Retyping;
+            return true;
+        }
+        false
+    }
+
+    fn letter(key: &KeyEvent) -> bool {
+        key.modifiers == Default::default()
+            && key
+                .as_ascii_char()
+                .is_some_and(|ch| ch.is_ascii_lowercase())
+    }
+
+    pub fn can_retype(&self, key: &KeyEvent) -> bool {
+        self.letters == LetterRun::Retyping && Self::letter(key)
+    }
+
+    pub fn forward(&mut self, key: &KeyEvent, empty_hint: bool, stream_key: bool) {
         let empty = Echo {
             focus_epoch: self.focus_epoch,
             text: String::new(),
@@ -383,6 +463,27 @@ impl Delivery {
             && self.predictions.len() < zeta_protocol::EDIT_WINDOW
             && next.text.len() <= 4000
         {
+            self.letters = if !stream_key || self.fallback || self.waiting.is_some() {
+                LetterRun::None
+            } else if self.can_retype(key) {
+                LetterRun::Confirming
+            } else if !self.predictions.is_empty() {
+                LetterRun::None
+            } else if Self::letter(key) {
+                match self.letters {
+                    LetterRun::One | LetterRun::Several => LetterRun::Several,
+                    _ => LetterRun::One,
+                }
+            } else if self.letters == LetterRun::Several
+                && key.keyval == keysym::BACKSPACE
+                && key.modifiers == Default::default()
+                && base.cursor == next.cursor + 1
+                && next.before().is_some()
+            {
+                LetterRun::Deleting
+            } else {
+                LetterRun::None
+            };
             self.predictions.push_back(next);
             self.predicted_at = Some(Instant::now());
         } else {
@@ -391,6 +492,7 @@ impl Delivery {
     }
 
     pub fn forget_echo(&mut self) {
+        self.letters = LetterRun::None;
         self.observed = None;
         self.predictions.clear();
     }
@@ -544,14 +646,85 @@ mod tests {
         assert_eq!(d.plan(&wrong_len, &d.evidence(false)), DeliveryPlan::Reject);
     }
 
+    fn correction_candidate() -> Delivery {
+        let mut d = ready("🙂");
+        for (ch, text) in [('n', "🙂n"), ('i', "🙂ni")] {
+            d.forward(&KeyEvent::from_char(ch), false, true);
+            assert!(d.observe(&echo(text)).is_none());
+        }
+        d
+    }
+
+    #[test]
+    fn delivery_backspace_only_accepts_one_confirmed_plain_delete() {
+        use zeta_core::KeyModifiers;
+        let key = |modifiers| KeyEvent::special(keysym::BACKSPACE, modifiers);
+        for modifiers in [
+            KeyModifiers {
+                shift: true,
+                ..Default::default()
+            },
+            KeyModifiers {
+                alt: true,
+                ..Default::default()
+            },
+            KeyModifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+        ] {
+            let mut d = correction_candidate();
+            d.forward(&key(modifiers), false, true);
+            assert!(!d.defer_backspace("🙂n", 5, 5));
+        }
+        let plain = key(Default::default());
+        let mut d = ready("🙂ni");
+        d.forward(&plain, false, true);
+        assert!(!d.defer_backspace("🙂n", 5, 5));
+        let mut d = correction_candidate();
+        d.forward(&plain, false, false); // Auto-repeat.
+        assert!(!d.defer_backspace("🙂n", 5, 5));
+        let mut d = correction_candidate();
+        d.forward(&KeyEvent::from_char('h'), false, true);
+        d.forward(&plain, false, true);
+        assert!(!d.defer_backspace("🙂ni", 6, 6));
+    }
+
+    #[test]
+    fn delivery_backspace_pending_report_cannot_refresh_an_expired_prediction() {
+        let mut d = correction_candidate();
+        let plain = KeyEvent::special(keysym::BACKSPACE, Default::default());
+        d.forward(&plain, false, true);
+        d.predicted_at = Some(Instant::now() - ECHO_TIMEOUT);
+        assert!(!d.defer_backspace("🙂n", 5, 5));
+
+        let mut d = correction_candidate();
+        let evidence = d.evidence(false);
+        d.forward(&plain, false, true);
+        assert!(d.defer_backspace("🙂n", 5, 5));
+        for suffix in ["", "ni"] {
+            assert_eq!(
+                d.plan(&edit(1, suffix, "甲"), &evidence),
+                DeliveryPlan::Reject
+            );
+        }
+        d.forward(&KeyEvent::from_char('h'), false, true);
+        d.predicted_at = Some(Instant::now() - ECHO_TIMEOUT);
+        assert!(!d.can_retype(&KeyEvent::from_char('a')));
+        assert!(d.observe(&echo("🙂nh")).is_none());
+        assert_eq!(d.take_external_edit(), Some(2));
+        assert!(d.evidence(false).request().confirmed_before.is_none());
+    }
+
     #[test]
     fn delivery_backspace_waits_for_the_later_matching_echo() {
         let mut d = ready("沉。");
         for ch in "yix".chars() {
-            d.forward(&KeyEvent::from_char(ch), false);
+            d.forward(&KeyEvent::from_char(ch), false, false);
         }
         d.forward(
             &KeyEvent::special(keysym::BACKSPACE, Default::default()),
+            false,
             false,
         );
         for late in ["沉。y", "沉。yi", "沉。yix"] {
@@ -563,9 +736,10 @@ mod tests {
             d.evidence(false).request().confirmed_before.as_deref(),
             Some("沉。yi")
         );
-        d.forward(&KeyEvent::from_char('x'), false);
+        d.forward(&KeyEvent::from_char('x'), false, false);
         d.forward(
             &KeyEvent::special(keysym::BACKSPACE, Default::default()),
+            false,
             false,
         );
         d.observe(&echo("沉。yi"));

@@ -557,6 +557,572 @@ fn delivery_selected_boundary_starts_temporary_preedit_with_the_next_letter() {
     assert_eq!(kb.ime.preedit_text, "hao");
 }
 
+const BACKSPACE: u32 = EVDEV_KEY_BACKSPACE;
+const SPACE: u32 = 57;
+
+impl Keyboard {
+    fn physical(&mut self, code: u32) {
+        self.queue_pair(code);
+        self.ime.drain_keyboard(&self.qh);
+        assert_eq!(self.events(), [Key(code, Pressed), Key(code, Released)]);
+        assert!(self.im_requests.is_empty());
+        assert_eq!(self.ime.cancelled_keys, 0);
+    }
+
+    fn gtk_echo(&mut self, text: &str, cause: ChangeCause) {
+        use zwp_input_method_v2::Event::*;
+        self.im_event(SurroundingText {
+            text: text.into(),
+            cursor: text.len() as u32,
+            anchor: text.len() as u32,
+        });
+        self.im_event(TextChangeCause {
+            cause: WEnum::Value(cause),
+        });
+        self.content_type(ContentPurpose::Normal, ContentHint::empty());
+        self.im_event(Done);
+    }
+}
+
+fn passthrough() -> serde_json::Value {
+    serde_json::json!({"action": {"type": "pass_through", "mode_badge": ""}})
+}
+
+fn greeting() -> serde_json::Value {
+    serde_json::json!({"expected_suffix": "nihao", "action": {
+        "type": "commit", "mode_badge": "", "text": "你好", "delete_before_chars": 5
+    }})
+}
+
+fn corrected_greeting(mut kb: Keyboard, short: bool) -> Keyboard {
+    use ChangeCause::{InputMethod, Other};
+    kb.ime.chromium_client = false;
+    kb.gtk_echo("", InputMethod);
+    let epoch = kb.ime.focus_epoch;
+    let daemon = serve(&mut kb, 9, move |input| {
+        let expected = if short {
+            [
+                Some(""),
+                Some("n"),
+                Some("ni"),
+                None,
+                None,
+                Some("nih"),
+                Some("niha"),
+                Some("nihao"),
+                Some("你好"),
+            ]
+        } else {
+            [
+                Some(""),
+                Some("n"),
+                Some("ni"),
+                Some("nih"),
+                Some("niha"),
+                Some("nihap"),
+                None,
+                Some("nihao"),
+                Some("你好"),
+            ]
+        };
+        assert_eq!(input.focus_epoch, epoch);
+        let backspace_seq = if short { 3 } else { 6 };
+        if input.seq == backspace_seq {
+            assert_eq!(input.key.keyval, keysym::BACKSPACE);
+        }
+        assert_eq!(
+            input.evidence.confirmed_before.as_deref(),
+            expected[input.seq as usize - 1]
+        );
+        assert!(!input.evidence.temporary_preedit);
+        assert!(!input.evidence.completed_boundary);
+        if input.seq == 9 {
+            assert_eq!(input.receipts.len(), 1);
+            assert_eq!(input.receipts[0].outcome, zeta_core::Outcome::Applied);
+            assert_eq!(input.receipts[0].id.op_seq, 8);
+        } else {
+            assert!(input.receipts.is_empty());
+        }
+        if input.seq == 8 {
+            assert_eq!(input.key.keyval, keysym::SPACE);
+            greeting()
+        } else {
+            passthrough()
+        }
+    });
+    let steps = if short {
+        [
+            (49, "n"),
+            (23, "ni"),
+            (BACKSPACE, "n"),
+            (23, "ni"),
+            (35, "nih"),
+            (30, "niha"),
+            (24, "nihao"),
+        ]
+    } else {
+        [
+            (49, "n"),
+            (23, "ni"),
+            (35, "nih"),
+            (30, "niha"),
+            (25, "nihap"),
+            (BACKSPACE, "niha"),
+            (24, "nihao"),
+        ]
+    };
+    for (i, (code, text)) in steps.into_iter().enumerate() {
+        kb.physical(code);
+        kb.gtk_echo(
+            text,
+            if code == BACKSPACE {
+                Other
+            } else {
+                InputMethod
+            },
+        );
+        assert_eq!(kb.ime.focus_epoch, epoch, "epoch after step {}", i + 1);
+        if code == BACKSPACE || (short && i == 3) {
+            assert!(kb.ime.edit_evidence().request().confirmed_before.is_none());
+        }
+    }
+    kb.queue_pair(SPACE);
+    kb.ime.drain_keyboard(&kb.qh);
+    assert!(kb.events().is_empty());
+    assert_eq!(
+        kb.im_requests.iter().map(|r| r.0).collect::<Vec<_>>(),
+        ["delete_surrounding_text", "commit_string", "commit"]
+    );
+    assert_eq!(kb.im_requests[0].1, pack(&[5, 0]));
+    assert_eq!(&kb.im_requests[1].1[4..11], "你好\0".as_bytes());
+    kb.im_requests.clear();
+    kb.im_event(zwp_input_method_v2::Event::Done);
+    kb.gtk_echo("", InputMethod);
+    assert!(kb.ime.delivery.deadline().is_some());
+    kb.gtk_echo("你好", InputMethod);
+    kb.gtk_echo("你好", InputMethod);
+    assert!(kb.ime.delivery.deadline().is_none());
+    kb.physical(F);
+    daemon.join().unwrap();
+    kb
+}
+
+#[test]
+fn delivery_backspace_other_recovers_after_distinct_letter() {
+    corrected_greeting(Keyboard::new(), false);
+}
+
+#[test]
+fn delivery_backspace_retyped_letter_needs_distinct_echo() {
+    corrected_greeting(Keyboard::new(), true);
+}
+
+#[test]
+fn delivery_backspace_preserves_private_echo_guard() {
+    use zwp_input_method_v2::Event::*;
+    let mut kb = Keyboard::new();
+    kb.content_type(ContentPurpose::Password, ContentHint::empty());
+    kb.im_event(Done);
+    kb.assert_direct(&[F, 23, 45, 20, 22, 19, 18]);
+    kb.im_event(Deactivate);
+    kb.im_event(Done);
+    kb.im_event(Activate);
+    kb.content_type(ContentPurpose::Normal, ContentHint::empty());
+    assert_late_reveal_is_private(corrected_greeting(kb, false));
+}
+
+fn typed_ni(kb: &mut Keyboard, count: usize) -> std::thread::JoinHandle<()> {
+    kb.ime.chromium_client = false;
+    kb.gtk_echo("", ChangeCause::InputMethod);
+    let daemon = serve(kb, count, |input| {
+        assert!(input.receipts.is_empty());
+        passthrough()
+    });
+    kb.physical(49);
+    kb.gtk_echo("n", ChangeCause::InputMethod);
+    kb.physical(23);
+    kb.gtk_echo("ni", ChangeCause::InputMethod);
+    daemon
+}
+
+#[test]
+fn delivery_backspace_other_never_authorizes_boundary() {
+    use zwp_input_method_v2::Event::*;
+    for case in [
+        "immediate",
+        "bare done",
+        "silent",
+        "retyped",
+        "lost transport",
+    ] {
+        let mut kb = Keyboard::new();
+        let letter = matches!(case, "silent" | "retyped");
+        let daemon = typed_ni(&mut kb, 3 + usize::from(letter));
+        kb.physical(BACKSPACE);
+        kb.gtk_echo("n", ChangeCause::Other);
+        if letter {
+            kb.physical(23);
+            if case == "retyped" {
+                kb.gtk_echo("ni", ChangeCause::InputMethod);
+                kb.gtk_echo("ni", ChangeCause::InputMethod);
+            }
+        } else if case == "bare done" {
+            kb.im_event(Done);
+        }
+        daemon.join().unwrap();
+        if case == "lost transport" {
+            kb.physical(35);
+        }
+        assert!(kb.ime.edit_evidence().request().confirmed_before.is_none());
+        let epoch = kb.ime.focus_epoch;
+        // An unverified boundary is sent locally. The next request tells
+        // the daemon once that this word has already ended.
+        let daemon = serve(&mut kb, 3, |input| {
+            assert!(input.receipts.is_empty() || input.seq == 3);
+            assert_eq!(input.evidence.completed_boundary, input.seq == 1);
+            assert_eq!(input.evidence.temporary_preedit, input.seq < 3);
+            match input.seq {
+                1 => preview("f"),
+                2 => serde_json::json!({"action": {
+                    "type": "commit", "mode_badge": "", "text": "甲", "delete_before_chars": 0
+                }}),
+                _ => passthrough(),
+            }
+        });
+        kb.physical(SPACE);
+        assert!(case == "lost transport" || kb.ime.focus_epoch > epoch);
+        let raw = match case {
+            "lost transport" => "nh ",
+            "silent" | "retyped" => "ni ",
+            _ => "n ",
+        };
+        kb.gtk_echo(raw, ChangeCause::InputMethod);
+        kb.queue_pair(F);
+        kb.queue_pair(SPACE);
+        kb.ime.drain_keyboard(&kb.qh);
+        assert!(kb.events().is_empty());
+        assert!(
+            !kb.im_requests
+                .iter()
+                .any(|r| r.0 == "delete_surrounding_text")
+        );
+        kb.im_requests.clear();
+        kb.gtk_echo(&format!("{raw}甲"), ChangeCause::InputMethod);
+        kb.physical(F);
+        daemon.join().unwrap();
+    }
+}
+
+#[test]
+fn delivery_backspace_other_rejects_selection_and_stale_echo() {
+    use zwp_input_method_v2::Event::*;
+    for case in [
+        "old",
+        "selection",
+        "cursor",
+        "suffix",
+        "utf8",
+        "accent",
+        "zwj",
+        "missing",
+        "unknown",
+        "no text",
+        "two causes",
+        "two snapshots",
+        "not backspace",
+        "twice",
+    ] {
+        let mut kb = Keyboard::new();
+        let daemon = typed_ni(&mut kb, 3);
+        let epoch = kb.ime.focus_epoch;
+        kb.physical(if case == "not backspace" {
+            F
+        } else {
+            BACKSPACE
+        });
+        daemon.join().unwrap();
+        if case == "two snapshots" {
+            kb.im_event(SurroundingText {
+                text: "ni".into(),
+                cursor: 2,
+                anchor: 1,
+            });
+        }
+        if case == "twice" {
+            kb.gtk_echo("n", ChangeCause::Other);
+        }
+        if case == "two causes" {
+            kb.im_event(TextChangeCause {
+                cause: WEnum::Value(ChangeCause::InputMethod),
+            });
+        }
+        if case != "missing" {
+            kb.im_event(TextChangeCause {
+                cause: if case == "unknown" {
+                    WEnum::Unknown(999)
+                } else {
+                    WEnum::Value(ChangeCause::Other)
+                },
+            });
+        }
+        match case {
+            "old" => kb.echo("ni", 2, 2),
+            "selection" => kb.echo("n", 1, 0),
+            "cursor" => kb.echo("n", 0, 0),
+            "suffix" => kb.echo("nX", 1, 1),
+            "utf8" => kb.echo("🙂", 1, 1),
+            "accent" => kb.echo("n\u{301}", 1, 1),
+            "zwj" => kb.echo("👩‍💻", 4, 4),
+            "no text" => kb.im_event(Done),
+            _ => kb.echo("n", 1, 1),
+        }
+        assert!(kb.ime.focus_epoch > epoch, "{case}");
+        assert!(
+            kb.ime.edit_evidence().request().confirmed_before.is_none(),
+            "{case}"
+        );
+        assert!(kb.events().is_empty());
+        assert!(kb.im_requests.is_empty());
+    }
+}
+
+#[test]
+fn delivery_backspace_requires_an_independent_explicit_letter_echo() {
+    use zwp_input_method_v2::Event::*;
+    for case in [
+        "no letter",
+        "unspecified",
+        "unknown",
+        "suffix",
+        "selection",
+        "old",
+        "other",
+    ] {
+        let mut kb = Keyboard::new();
+        let daemon = typed_ni(&mut kb, if case == "no letter" { 3 } else { 4 });
+        kb.physical(BACKSPACE);
+        kb.gtk_echo("n", ChangeCause::Other);
+        let epoch = kb.ime.focus_epoch;
+        if case != "no letter" {
+            kb.physical(35);
+        }
+        daemon.join().unwrap();
+        if case != "unspecified" {
+            kb.im_event(TextChangeCause {
+                cause: match case {
+                    "unknown" => WEnum::Unknown(999),
+                    "other" => WEnum::Value(ChangeCause::Other),
+                    _ => WEnum::Value(ChangeCause::InputMethod),
+                },
+            });
+        }
+        match case {
+            "no letter" => kb.echo("n", 1, 1),
+            "suffix" => kb.echo("nhX", 2, 2),
+            "selection" => kb.echo("nh", 2, 1),
+            "old" => kb.echo("ni", 2, 2),
+            _ => kb.echo("nh", 2, 2),
+        }
+        assert!(kb.ime.focus_epoch > epoch, "{case}");
+        assert!(
+            kb.ime.edit_evidence().request().confirmed_before.is_none(),
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn delivery_backspace_without_change_causes_keeps_normal_prediction_rules() {
+    // Niri's text-input-v3 client may send only surrounding_text + done.
+    let mut kb = Keyboard::new();
+    kb.ime.chromium_client = false;
+    kb.echo("", 0, 0);
+    let epoch = kb.ime.focus_epoch;
+    let daemon = serve(&mut kb, 6, move |input| {
+        assert_eq!(input.focus_epoch, epoch);
+        let expected = ["", "n", "ni", "n", "ni", "nih"];
+        assert_eq!(
+            input.evidence.confirmed_before.as_deref(),
+            Some(expected[input.seq as usize - 1])
+        );
+        passthrough()
+    });
+    for (code, text) in [
+        (49, "n"),
+        (23, "ni"),
+        (BACKSPACE, "n"),
+        (23, "ni"),
+        (35, "nih"),
+        (30, "niha"),
+    ] {
+        kb.physical(code);
+        kb.echo(text, text.len() as u32, text.len() as u32);
+    }
+    daemon.join().unwrap();
+}
+
+#[test]
+fn delivery_backspace_blocks_unconfirmed_updates_and_voice() {
+    let mut kb = Keyboard::new();
+    let daemon = typed_ni(&mut kb, 3);
+    kb.physical(BACKSPACE);
+    daemon.join().unwrap();
+    kb.gtk_echo("n", ChangeCause::Other);
+    kb.ime.handle_push_response(
+        DaemonResponse::AsyncUpdate {
+            revision: kb.ime.last_revision,
+            preedit: "late".into(),
+            candidates: vec![],
+            selected_index: 0,
+            mode_badge: String::new(),
+        },
+        &kb.qh,
+    );
+    kb.ime.voice.reset(Phase::Confirm("test".into()));
+    kb.ime.prepare_voice_popup();
+    assert!(kb.events().is_empty());
+    assert!(kb.im_requests.is_empty());
+    kb.ime.commit_voice("test");
+    assert!(matches!(kb.ime.voice.phase, Phase::Confirm(_)));
+    assert!(kb.ime.preedit_text.is_empty());
+    assert!(kb.events().is_empty());
+    assert!(kb.im_requests.is_empty());
+}
+
+#[test]
+fn delivery_backspace_rechecks_focus_and_inflight_replies() {
+    use zwp_input_method_v2::Event::*;
+    for after_other in [false, true] {
+        let mut kb = Keyboard::new();
+        let daemon = typed_ni(&mut kb, 3);
+        kb.physical(BACKSPACE);
+        daemon.join().unwrap();
+        if after_other {
+            kb.gtk_echo("n", ChangeCause::Other);
+        }
+        kb.queue_pair(23);
+        kb.im_event(Deactivate);
+        kb.im_event(Activate);
+        kb.content_type(ContentPurpose::Normal, ContentHint::empty());
+        kb.echo("B", 1, 1);
+        kb.ime.drain_keyboard(&kb.qh);
+        assert!(kb.events().is_empty());
+        assert!(kb.im_requests.is_empty());
+        assert_eq!(kb.ime.cancelled_keys, 1);
+        assert_eq!(
+            kb.ime.edit_evidence().request().confirmed_before.as_deref(),
+            Some("B")
+        );
+    }
+    for change in ["selection", "type", "focus"] {
+        let mut kb = Keyboard::new();
+        let daemon = typed_ni(&mut kb, 4);
+        kb.physical(BACKSPACE);
+        kb.gtk_echo("n", ChangeCause::Other);
+        kb.physical(35);
+        kb.gtk_echo("nh", ChangeCause::InputMethod);
+        daemon.join().unwrap();
+        let daemon = serve(&mut kb, 1, |input| {
+            assert_eq!(input.evidence.confirmed_before.as_deref(), Some("nh"));
+            serde_json::json!({"expected_suffix": "nh", "action": {
+                "type": "commit", "mode_badge": "", "text": "你好", "delete_before_chars": 2
+            }})
+        });
+        if change == "selection" {
+            kb.change_during_reply(SPACE, "nh", 2, 1);
+        } else {
+            let id = kb.ime.im.as_ref().unwrap().id().protocol_id();
+            let event = |name| pack(&[id, (8 << 16) | im_event_code(name)]);
+            let private = pack(&[
+                id,
+                (16 << 16) | im_event_code("content_type"),
+                0,
+                ContentPurpose::Password as u32,
+            ]);
+            // The first synchronized Done blocks on FocusIn. Its own sync
+            // must still catch the queued target change before forwarding.
+            let mut batches = vec![[private, event("done")].concat()];
+            if change == "focus" {
+                batches.push([event("deactivate"), event("done")].concat());
+            }
+            batches.push(vec![]);
+            let compositor = kb.sync_batches(batches);
+            kb.ime.im_queue = kb.queue.take();
+            kb.key(SPACE, Pressed);
+            kb.key(SPACE, Released);
+            compositor.join().unwrap();
+        }
+        daemon.join().unwrap();
+        let expected = if change == "focus" {
+            vec![]
+        } else {
+            vec![Key(SPACE, Pressed), Key(SPACE, Released)]
+        };
+        assert_eq!(kb.events(), expected);
+        assert!(kb.im_requests.is_empty());
+        assert_eq!(kb.ime.cancelled_keys, u64::from(change == "focus"));
+    }
+}
+
+#[test]
+fn delivery_backspace_rejects_edits_before_its_followup_letter_is_forwarded() {
+    for commit in [false, true] {
+        let mut kb = Keyboard::new();
+        let daemon = typed_ni(&mut kb, 3);
+        kb.physical(BACKSPACE);
+        kb.gtk_echo("n", ChangeCause::Other);
+        daemon.join().unwrap();
+        let daemon = serve(&mut kb, 2, move |input| {
+            if input.seq == 1 {
+                assert_eq!(input.key.as_ascii_char(), Some('h'));
+                assert!(input.evidence.confirmed_before.is_none());
+                if commit {
+                    return serde_json::json!({"action": {
+                        "type": "commit", "mode_badge": "", "text": "甲", "delete_before_chars": 0
+                    }});
+                }
+                return preview("h");
+            }
+            assert!(input.evidence.completed_boundary);
+            assert!(input.evidence.temporary_preedit);
+            assert_eq!(input.receipts.len(), usize::from(commit));
+            if commit {
+                assert_eq!(input.receipts[0].outcome, zeta_core::Outcome::Rejected);
+            }
+            passthrough()
+        });
+        kb.physical(35);
+        kb.gtk_echo("nh", ChangeCause::InputMethod);
+        kb.physical(SPACE);
+        kb.physical(F);
+        daemon.join().unwrap();
+    }
+}
+
+#[test]
+fn delivery_backspace_drops_recovery_on_reclassification() {
+    use zwp_input_method_v2::Event::*;
+    for purpose in [
+        ContentPurpose::Password,
+        ContentPurpose::Terminal,
+        ContentPurpose::Alpha,
+    ] {
+        let mut kb = Keyboard::new();
+        let daemon = typed_ni(&mut kb, 3);
+        kb.physical(BACKSPACE);
+        kb.gtk_echo("n", ChangeCause::Other);
+        daemon.join().unwrap();
+        let epoch = kb.ime.focus_epoch;
+        kb.content_type(purpose, ContentHint::empty());
+        kb.im_event(Done);
+        assert!(kb.ime.focus_epoch > epoch);
+        assert!(kb.ime.edit_evidence().request().confirmed_before.is_none());
+        if purpose != ContentPurpose::Alpha {
+            kb.assert_direct(&[23, 35, SPACE]);
+        }
+    }
+}
+
 #[test]
 fn delivery_other_change_revokes_an_identical_gtk_snapshot() {
     use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::ChangeCause;

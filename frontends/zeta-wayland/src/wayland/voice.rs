@@ -168,6 +168,7 @@ impl WaylandImeState {
         if !self.active
             || self.restricted()
             || self.has_active_preedit
+            || self.delivery.correcting()
             || matches!(self.voice.phase, Phase::Idle)
         {
             return;
@@ -206,6 +207,10 @@ impl WaylandImeState {
     }
 
     fn commit_voice(&mut self, text: &str) {
+        // Keep the confirmation available until the cursor is verified.
+        if self.delivery.correcting() {
+            return;
+        }
         self.cancel_voice();
         self.last_revision = u64::MAX;
         // Wayland limits each protocol message to 4096 bytes.
@@ -255,7 +260,7 @@ impl WaylandImeState {
                         same_window,
                         self.active,
                         self.restricted(),
-                        self.has_active_preedit,
+                        self.has_active_preedit || self.delivery.correcting(),
                     ) {
                         self.commit_voice(&text);
                     } else {

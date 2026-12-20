@@ -88,9 +88,11 @@ struct PendingImState {
     surrounding_anchor: usize,
     has_surrounding: bool,
     fresh_surrounding: bool,
-    external_change: bool,
+    change_cause: Option<WEnum<ChangeCause>>,
+    ambiguous_change: bool,
     activated: bool,
     field: Field,
+    content_type: Option<(u32, u32)>,
     restricted_since_done: bool,
     // A later ordinary report can enable preedit. Its surrounding text can
     // still contain previously private input.
@@ -119,6 +121,10 @@ impl PendingImState {
                 self.surrounding_cursor,
                 self.surrounding_anchor,
             )
+    }
+
+    fn changing_text(&self) -> bool {
+        self.fresh_surrounding || self.change_cause.is_some() || self.ambiguous_change
     }
 
     // The protocol counts bytes. Never ask the client to erase an unconfirmed
@@ -393,7 +399,7 @@ impl WaylandImeState {
             }
             return;
         }
-        if !self.active || self.restricted() {
+        if !self.active || self.restricted() || self.delivery.correcting() {
             return;
         }
         match resp {
@@ -519,7 +525,7 @@ impl WaylandImeState {
     }
 
     fn commit_preedit(&mut self, preedit: &str, cursor: usize) -> bool {
-        if !self.dispatch_im(true) {
+        if !self.dispatch_im(true) || self.delivery.correcting() {
             return false;
         }
         self.queue_preedit(preedit, cursor);
@@ -683,7 +689,7 @@ impl WaylandImeState {
             .evidence(self.chromium_client || self.pending.hide_context)
     }
 
-    fn guard_reactivated_context(&mut self, activated: bool) {
+    fn guard_reactivated_context(&mut self, activated: bool, external: &mut bool) {
         if !self.guard_echo || !self.active || self.restricted() {
             return;
         }
@@ -700,7 +706,7 @@ impl WaylandImeState {
         if pending.surrounding_text.is_empty() {
             return;
         }
-        if pending.external_change
+        if *external
             || !self.delivery.knows_context(
                 &pending.surrounding_text,
                 pending.surrounding_cursor,
@@ -708,7 +714,7 @@ impl WaylandImeState {
             )
         {
             pending.hide_surrounding();
-            pending.external_change = true;
+            *external = true;
         }
     }
 
@@ -768,7 +774,7 @@ impl WaylandImeState {
         let Some(im) = &self.im else {
             return SendStatus::Rejected;
         };
-        if !self.active || self.restricted() {
+        if !self.active || self.restricted() || self.delivery.correcting() {
             return SendStatus::Rejected;
         }
         if bytes > 0 {
@@ -926,6 +932,15 @@ impl WaylandImeState {
             }
         }
 
+        // An Other deletion is only provisional. A boundary, repeat or
+        // conflicting operation ends it locally, through the original key.
+        let correcting = self.delivery.correcting();
+        if correcting
+            && (is_repeat || self.pending.changing_text() || !self.delivery.can_retype(&key))
+        {
+            self.bypass_key(&key, time, evdev_key);
+            return;
+        }
         let evidence = self.edit_evidence();
         let reply = self.client.verified_key(
             &self.session_id,
@@ -942,7 +957,16 @@ impl WaylandImeState {
             self.bypass_key(&key, time, evdev_key);
             return;
         };
-        if edit.id.focus_epoch != self.focus_epoch || self.pending.unsafe_cursor() {
+        if edit.id.focus_epoch != self.focus_epoch
+            || self.pending.unsafe_cursor()
+            || (self.pending.changing_text()
+                && !matches!(edit.action, EngineAction::PassThrough { .. }))
+            || (correcting
+                && (!self.delivery.can_retype(&key)
+                    || self.pending.changing_text()
+                    || edit.chromium_client
+                    || !matches!(edit.action, EngineAction::PassThrough { .. })))
+        {
             if matches!(edit.action, EngineAction::Commit { .. }) {
                 self.client.queue_receipt(self.delivery.reject(edit.id));
             }
@@ -997,7 +1021,14 @@ impl WaylandImeState {
                     && self.pending.has_surrounding
                     && self.pending.surrounding_text.is_empty()
                     && !self.pending.unsafe_cursor();
-                self.delivery.forward(&key, empty_hint);
+                let stream_key = !is_repeat
+                    && self.vk.is_some()
+                    && !self.has_active_preedit
+                    && !self.chromium_client
+                    && !self.pending.hide_context
+                    && !self.pending.changing_text()
+                    && (key.keyval != keysym::BACKSPACE || self.delivery.confirmed(&evidence));
+                self.delivery.forward(&key, empty_hint, stream_key);
                 self.forward_app_press(time, evdev_key);
             }
             EngineAction::UpdatePreedit {
@@ -1011,6 +1042,7 @@ impl WaylandImeState {
                 hint,
                 ..
             } => {
+                self.delivery.break_letter_run();
                 if !is_repeat {
                     self.grabbed_keys.insert(evdev_key);
                 }
@@ -1327,6 +1359,7 @@ impl Dispatch<ZwpInputMethodV2, ()> for WaylandImeState {
                 {
                     state.voice_changed_context(false);
                 }
+                state.pending.ambiguous_change |= state.pending.fresh_surrounding;
                 state.pending.surrounding_text = text;
                 state.pending.surrounding_cursor = cursor as usize;
                 state.pending.surrounding_anchor = anchor as usize;
@@ -1334,9 +1367,23 @@ impl Dispatch<ZwpInputMethodV2, ()> for WaylandImeState {
                 state.pending.fresh_surrounding = true;
             }
             zwp_input_method_v2::Event::TextChangeCause { cause } => {
-                state.pending.external_change = cause != WEnum::Value(ChangeCause::InputMethod);
+                state.pending.ambiguous_change |=
+                    state.pending.change_cause.replace(cause).is_some();
             }
             zwp_input_method_v2::Event::ContentType { purpose, hint } => {
+                let content_type = (u32::from(purpose), u32::from(hint));
+                if state
+                    .pending
+                    .content_type
+                    .replace(content_type)
+                    .is_some_and(|prev| prev != content_type)
+                {
+                    if state.delivery.correcting() {
+                        state.pending.ambiguous_change = true;
+                    } else {
+                        state.delivery.break_letter_run();
+                    }
+                }
                 state.pending.field = Field::classify(purpose, hint);
                 if state.pending.field != Field::Ordinary {
                     state.active_repeat = None;
@@ -1366,7 +1413,25 @@ impl Dispatch<ZwpInputMethodV2, ()> for WaylandImeState {
                 }
                 state.active = state.pending.active;
                 state.field = state.pending.field;
-                state.guard_reactivated_context(activated);
+                let cause = state.pending.change_cause.take();
+                let ambiguous = std::mem::take(&mut state.pending.ambiguous_change);
+                // GTK marks physical Backspace as Other. Keep the composition
+                // only for the exact local prediction, never as an observation.
+                let deferred = !ambiguous
+                    && cause == Some(WEnum::Value(ChangeCause::Other))
+                    && state.pending.fresh_surrounding
+                    && state.delivery.defer_backspace(
+                        &state.pending.surrounding_text,
+                        state.pending.surrounding_cursor,
+                        state.pending.surrounding_anchor,
+                    );
+                let mut external = ambiguous
+                    || match cause {
+                        Some(WEnum::Value(ChangeCause::InputMethod)) => false,
+                        Some(_) => !deferred,
+                        None => state.delivery.correcting() && state.pending.fresh_surrounding,
+                    };
+                state.guard_reactivated_context(activated, &mut external);
                 if state.active && state.field == Field::Unclassified {
                     state.pending.hide_surrounding();
                     state.cancel_voice();
@@ -1380,10 +1445,7 @@ impl Dispatch<ZwpInputMethodV2, ()> for WaylandImeState {
                 // Done alone can be a preedit/caret update. Only a genuinely
                 // new surrounding_text event may resolve an outstanding edit.
                 let fresh = std::mem::take(&mut state.pending.fresh_surrounding);
-                let external = std::mem::take(&mut state.pending.external_change)
-                    && was_active
-                    && !activated
-                    && !changed_type;
+                let external = external && was_active && !activated && !changed_type;
                 if (fresh || external) && state.active && !state.restricted() {
                     let moved = if external {
                         // GTK can report Other with the *old* cursor while
@@ -1392,7 +1454,18 @@ impl Dispatch<ZwpInputMethodV2, ()> for WaylandImeState {
                         state.finish_uncertain("external text change");
                         state.delivery.forget_echo();
                         Some(state.delivery.invalidate_composition())
+                    } else if deferred {
+                        state.voice_changed_context(false);
+                        state.last_revision = u64::MAX;
+                        state.hide_popup();
+                        None
                     } else {
+                        // Some v3 clients never send text_change_cause.
+                        // Their ordinary echoes still use normal prediction
+                        // rules, but cannot establish a Backspace source.
+                        if cause.is_none() {
+                            state.delivery.break_letter_run();
+                        }
                         let echo = Echo {
                             focus_epoch: state.focus_epoch,
                             text: state.pending.surrounding_text.clone(),
