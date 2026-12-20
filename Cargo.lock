@@ -2701,6 +2701,7 @@ dependencies = [
  "serde_json",
  "toml 0.8.23",
  "url",
+ "zeta-engine",
 ]
 
 [[package]]
@@ -2726,6 +2727,13 @@ dependencies = [
  "zeta-protocol",
  "zeta-rime",
  "zip",
+]
+
+[[package]]
+name = "zeta-engine"
+version = "0.2.1"
+dependencies = [
+ "thiserror",
 ]
 
 [[package]]

@@ -11,3 +11,4 @@ toml.workspace = true
 rusqlite.workspace = true
 dirs.workspace = true
 url = "2"
+zeta-engine = { path = "../zeta-engine" }
