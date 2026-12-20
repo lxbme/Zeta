@@ -28,6 +28,7 @@ const MAX_SEMANTIC_WINDOW_TOKENS: usize = 10;
 
 #[derive(Debug, Clone)]
 pub struct LastCommit {
+    semantic: Option<SemanticSuggestion>,
     pub committed_text: String,
     pub raw_input: String,
     pub chosen_lang: CandidateLang,
@@ -40,10 +41,32 @@ pub struct LastCommit {
     pub timestamp: Instant,
 }
 
+impl LastCommit {
+    // Editor alternatives for a semantic correction include the untouched
+    // suffix. Learning and semantic history address the target token alone.
+    fn decision(&self, text: &str) -> (String, DecisionKind) {
+        if let Some(suggestion) = &self.semantic {
+            let token = if text == suggestion.expected_suffix {
+                Some(&suggestion.original_text)
+            } else if text == suggestion.full_replacement {
+                Some(&suggestion.replacement_text)
+            } else {
+                None
+            };
+            if let Some(token) = token {
+                return (token.clone(), DecisionKind::Semantic(suggestion.token_id));
+            }
+        }
+        (text.to_owned(), DecisionKind::Replacement)
+    }
+}
+
 #[derive(Default)]
 struct DottedPrefix {
     raw: String,
     visible: String,
+    edits: Vec<crate::EditId>,
+    binding_label: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -674,9 +697,29 @@ impl ZetaEngine {
             };
         }
 
-        let ch = event
-            .as_ascii_char()
-            .filter(|_| !self.stream_picker_active && !event.modifiers.has_non_shift());
+        if self.stream_picker_active {
+            if let Some(action) = self.handle_stream_picker_key(event) {
+                return action;
+            }
+            self.stream_picker_active = false;
+            if !event.modifiers.has_non_shift()
+                && let Some(ch) = event.as_ascii_char()
+                && let Some(action) = self.commit_stream_picker_and_append_char(ch)
+            {
+                return action;
+            }
+        }
+        // Dismissing either picker on the original item leaves the letter
+        // unconsumed. Activate its pinned resources before mode dispatch.
+        self.activate_decoder();
+        if self.native.is_none() && !self.pinyin.available() {
+            return EngineAction::PassThrough {
+                mode_badge: "原文直通".into(),
+                llm_trigger: None,
+                semantic_trigger: None,
+            };
+        }
+        let ch = event.as_ascii_char().filter(|_| !event.modifiers.has_non_shift());
         if let Some(ch) = ch
             && (!check_echo || surrounding_before.is_some())
             && let Some(action) = self.restore_literal(ch, surrounding_before)
@@ -710,6 +753,7 @@ impl ZetaEngine {
             prefix.raw.push_str(&label);
             prefix.raw.push('.');
             prefix.visible.push_str(text);
+            prefix.binding_label = self.verified_edits;
             if prefix.raw.len() <= 64 {
                 self.dotted_prefix = Some(prefix);
             }
@@ -787,6 +831,7 @@ impl ZetaEngine {
             return None;
         }
         let delete_before_chars = visible.chars().count();
+        self.stage_restoration();
         self.ctx.observe_backspace(delete_before_chars);
         Some(self.commit_literal(text, delete_before_chars))
     }
@@ -821,23 +866,6 @@ impl ZetaEngine {
         event: &KeyEvent,
         surrounding_before: Option<&str>,
     ) -> EngineAction {
-        // If the post-replace candidate picker is open (triggered via Tab), handle Tab/arrows/- /=/1-9/Space/Return/Esc
-        if self.stream_picker_active {
-            if let Some(action) = self.handle_stream_picker_key(event) {
-                return action;
-            }
-            // Any printable key while a different candidate is highlighted auto-commits that
-            // highlighted candidate together with the new character in ONE atomic replacement!
-            self.stream_picker_active = false;
-            if !event.modifiers.has_non_shift() {
-                if let Some(ch) = event.as_ascii_char() {
-                    if let Some(action) = self.commit_stream_picker_and_append_char(ch) {
-                        return action;
-                    }
-                }
-            }
-        }
-
         // Rehydrate `stream_word` from `surrounding_before` ONLY after a spurious client `reset()`
         // mid-word (prevents `hello` -> `hell 哦` while never gluing a previous line's English word across Enter!).
         if self.stream_word().is_empty() && self.needs_stream_rehydrate {
@@ -1195,6 +1223,7 @@ impl ZetaEngine {
             committed_on_screen.push(boundary_ch);
             let replacement = add_space.then(|| (raw.len(), committed_on_screen.clone()));
             self.last_commit = Some(LastCommit {
+                semantic: None,
                 committed_text: committed_on_screen,
                 raw_input: raw,
                 chosen_lang: CandidateLang::English,
@@ -1265,6 +1294,7 @@ impl ZetaEngine {
         self.stream_picker_active = false;
         self.last_commit_was_semantic_fix = false;
         self.last_commit = Some(LastCommit {
+            semantic: None,
             committed_text: committed.clone(),
             raw_input: raw,
             chosen_lang: top.lang,
@@ -1361,6 +1391,13 @@ impl ZetaEngine {
 
         let mut action = self.apply_stream_alternative_index(target, false)?;
         self.activate_decoder();
+        if self.native.is_none() && !self.pinyin.available() {
+            if let EngineAction::Commit { text, hint, .. } = &mut action {
+                text.push(ch);
+                *hint = None;
+            }
+            return Some(action);
+        }
         let mode = self.effective_input_mode();
         self.composition.advance(InputEvent::Append { ch, mode });
         if let EngineAction::Commit { text, hint, .. } = &mut action {
@@ -1426,21 +1463,15 @@ impl ZetaEngine {
         last.trailing_punct = new_trailing;
         last.timestamp = Instant::now();
 
-        // Update tail of semantic window & record instant 30-min session correction (`予以` -> `语义`)!
-        if let Some(tok) = self.semantic_window.back_mut() {
-            if tok.raw_input.eq_ignore_ascii_case(&raw_clone) {
-                tok.committed_text = next_cand.text.clone();
-                tok.lang = next_cand.lang;
-                tok.trailing_punct = new_trailing;
-            }
-        }
+        let (token, kind) = last.decision(&next_cand.text);
         let kind = if assembled {
             DecisionKind::Reassembled
         } else {
-            DecisionKind::Replacement
+            kind
         };
-        self.stage_choice(&raw_clone, &next_cand.text, kind);
-        self.remember_session_choice(&raw_clone, &next_cand.text, next_cand.lang, assembled);
+        self.update_replaced_token(&kind, &raw_clone, &token, next_cand.lang, new_trailing);
+        self.stage_choice(&raw_clone, &token, kind);
+        self.remember_session_choice(&raw_clone, &token, next_cand.lang, assembled);
         self.stream_picker_active = false;
         self.bump_revision();
 
@@ -1968,6 +1999,7 @@ impl ZetaEngine {
 
         self.last_commit_was_semantic_fix = false;
         self.last_commit = Some(LastCommit {
+            semantic: None,
             committed_text: text.clone(),
             raw_input,
             chosen_lang,
@@ -2141,6 +2173,28 @@ impl ZetaEngine {
             .collect()
     }
 
+    fn update_replaced_token(
+        &mut self,
+        kind: &DecisionKind,
+        raw: &str,
+        text: &str,
+        lang: CandidateLang,
+        trailing: Option<char>,
+    ) {
+        if let DecisionKind::Semantic(id) = kind {
+            if let Some(tok) = self.semantic_window.iter_mut().find(|t| t.id == *id) {
+                tok.committed_text = text.to_owned();
+                tok.lang = lang;
+            }
+        } else if let Some(tok) = self.semantic_window.back_mut()
+            && tok.raw_input.eq_ignore_ascii_case(raw)
+        {
+            tok.committed_text = text.to_owned();
+            tok.lang = lang;
+            tok.trailing_punct = trailing;
+        }
+    }
+
     /// Post-commit Undo & Flip (`Alt+Backspace` by default):
     /// Deletes the just-committed text, switches to the opposite language/alternative using the
     /// preserved raw keystroke sequence, commits replacement, and saves gentle feedback to SQLite.
@@ -2218,23 +2272,18 @@ impl ZetaEngine {
         last.alt_cursor += 1;
         last.timestamp = Instant::now();
 
-        if let Some(tok) = self.semantic_window.back_mut() {
-            if tok.raw_input.eq_ignore_ascii_case(&raw_clone) {
-                tok.committed_text = replacement.text.clone();
-                tok.lang = replacement.lang;
-                tok.trailing_punct = new_trailing;
-            }
-        }
+        let (token, kind) = last.decision(&replacement.text);
+        self.update_replaced_token(&kind, &raw_clone, &token, replacement.lang, new_trailing);
 
         let is_single_punct = raw_clone.len() == 1
             && raw_clone.chars().all(|c| c.is_ascii_punctuation());
         if !is_single_punct {
-            self.stage_choice(&raw_clone, &replacement.text, DecisionKind::Replacement);
+            self.stage_choice(&raw_clone, &token, kind);
             self.record_gentle_correction(
                 app_cat,
                 sub_m,
                 &raw_clone,
-                &replacement.text,
+                &token,
                 replacement.lang,
             );
         }
@@ -2545,11 +2594,10 @@ impl ZetaEngine {
             CandidateLang::English
         };
 
-        // Update semantic window record in place
-        if let Some(tok) = self.semantic_window.iter_mut().find(|t| t.id == sugg.token_id) {
-            tok.committed_text = sugg.replacement_text.clone();
-            tok.lang = new_lang;
-        }
+        let target = self.semantic_window.iter_mut().find(|t| t.id == sugg.token_id)?;
+        let original_lang = target.lang;
+        target.committed_text = sugg.replacement_text.clone();
+        target.lang = new_lang;
 
         self.ctx.observe_backspace(sugg.delete_before_chars);
         self.ctx.observe_committed(&sugg.full_replacement);
@@ -2564,6 +2612,7 @@ impl ZetaEngine {
         // Allow Alt+Backspace to immediately revert this semantic fix if desired
         self.last_commit_was_semantic_fix = true;
         self.last_commit = Some(LastCommit {
+            semantic: Some(sugg.clone()),
             committed_text: sugg.full_replacement.clone(),
             raw_input: sugg.raw_input.clone(),
             chosen_lang: new_lang,
@@ -2579,7 +2628,7 @@ impl ZetaEngine {
                 Candidate {
                     text: sugg.expected_suffix.clone(),
                     raw_input: sugg.raw_input.clone(),
-                    lang: new_lang.opposite(),
+                    lang: original_lang,
                     score: 0.9,
                     source: CandidateSource::RawFallback,
                     comment: Some("原文本".to_string()),
@@ -2761,6 +2810,7 @@ impl ZetaEngine {
             // Populate `last_commit` so `Alt+Backspace` (Undo & Flip) can flip standalone `。` -> `.`
             self.last_commit_was_semantic_fix = false;
             self.last_commit = Some(LastCommit {
+                semantic: None,
                 committed_text: s.clone(),
                 raw_input: raw_s.clone(),
                 chosen_lang: CandidateLang::Chinese,
@@ -4446,6 +4496,7 @@ mod tests {
                 })
                 .collect();
             engine.last_commit = Some(LastCommit {
+                semantic: None,
                 raw_input: "ci".into(),
                 committed_text: "词0".into(),
                 trailing_punct: None,

@@ -89,6 +89,43 @@ struct SessionEntry {
 }
 
 impl SessionEntry {
+    fn deliver_semantic(
+        &mut self,
+        suggestion: zeta_core::SemanticSuggestion,
+        mode: SemanticApplyMode,
+        verified: bool,
+        telemetry: &TelemetryStore,
+        latency_ms: u64,
+    ) {
+        // AsyncCommit has no verified EditId or application receipt. Keep
+        // this as a suggestion until the user's verified acceptance key.
+        if verified || mode == SemanticApplyMode::Suggest {
+            telemetry.record_semantic_outcome(latency_ms, true, false, true);
+            self.emit_async(DaemonResponse::SemanticHint {
+                revision: suggestion.revision,
+                hint: suggestion.hint,
+                mode_badge: "语义建议".to_string(),
+            });
+        } else if let Some(EngineAction::Commit {
+            text,
+            delete_before_chars,
+            mode_badge,
+            hint,
+            ..
+        }) = self.engine.accept_pending_suggestion(None)
+        {
+            telemetry.record_semantic_outcome(latency_ms, true, true, true);
+            self.emit_async(DaemonResponse::AsyncCommit {
+                revision: suggestion.revision,
+                text,
+                delete_before_chars,
+                expected_suffix: suggestion.expected_suffix,
+                mode_badge,
+                hint,
+            });
+        }
+    }
+
     fn emit_async(&mut self, resp: DaemonResponse) {
         if let Some(ref tx) = self.push_tx {
             if tx.send(resp.clone()).is_ok() {
@@ -98,6 +135,17 @@ impl SessionEntry {
         }
         self.async_update = Some(resp);
     }
+}
+
+// Keep a final owner off the input path while old sessions finish. The
+// dictionary and English lexicon can own hundreds of thousands of strings.
+fn retire_resource<T: Send + Sync + 'static>(resource: Arc<T>) {
+    tokio::spawn(async move {
+        while Arc::strong_count(&resource) > 1 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        tokio::task::spawn_blocking(move || drop(resource));
+    });
 }
 
 fn load_dictionary(cfg: &ZetaConfig) -> Result<Option<Arc<zeta_engine::Bundle>>> {
@@ -571,16 +619,20 @@ impl DaemonState {
         match loaded {
             Ok((new_cfg, dictionary, new_lex)) => {
                 let new_llm = self.build_llm_client(&new_cfg).await;
-                let count = {
+                let (count, old_dictionary, old_lexicon) = {
                     let mut rt = self.runtime.write().await;
                     rt.config = new_cfg.clone();
-                    rt.dictionary = dictionary;
-                    rt.lexicon = new_lex.clone();
+                    let old_dictionary = std::mem::replace(&mut rt.dictionary, dictionary);
+                    let old_lexicon = std::mem::replace(&mut rt.lexicon, new_lex.clone());
                     rt.llm = new_llm;
                     rt.reload_count += 1;
                     rt.last_reload_error = None;
-                    rt.reload_count
+                    (rt.reload_count, old_dictionary, old_lexicon)
                 };
+                if let Some(dictionary) = old_dictionary {
+                    retire_resource(dictionary);
+                }
+                retire_resource(old_lexicon);
                 self.propagate_hot_reload(&new_cfg, &new_lex).await;
                 tracing::info!(
                     reload_count = count,
@@ -1751,11 +1803,12 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
                     entry.engine.set_password_field(false);
                 }
 
-                if let Some(win) = maybe_win {
-                    if entry.engine.ctx.window != win && entry.engine.decoder_idle() {
-                        entry.engine.set_window(win);
-                        entry.learning = Default::default();
-                    }
+                if let Some(win) = maybe_win
+                    && entry.engine.ctx.window != win
+                    && entry.engine.decoder_idle()
+                {
+                    entry.engine.set_window(win);
+                    entry.learning = Default::default();
                 }
 
                 // Cancel any in-flight L2 or semantic verification request immediately on new keystroke
@@ -1925,6 +1978,7 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
                         let st = state.clone();
                         let llm_c = llm.clone();
                         let sid = session_id.clone();
+                        let verified = verified.is_some();
                         let sv_cfg = cfg.llm.semantic_verifier.clone();
                         let idle = Duration::from_millis(sv_cfg.idle_ms);
                         let is_cloud = llm_c.is_profile_cloud(&sv_cfg.profile);
@@ -1975,47 +2029,13 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
                                         );
                                         return;
                                     };
-                                    match sv_cfg.apply_mode {
-                                        SemanticApplyMode::Suggest => {
-                                            st.telemetry.record_semantic_outcome(
-                                                outcome.latency_ms,
-                                                true,
-                                                false,
-                                                true,
-                                            );
-                                            sess.emit_async(DaemonResponse::SemanticHint {
-                                                revision: sugg.revision,
-                                                hint: sugg.hint,
-                                                mode_badge: "语义建议".to_string(),
-                                            });
-                                        }
-                                        SemanticApplyMode::AutoApply => {
-                                            let expected_suffix = sugg.expected_suffix.clone();
-                                            if let Some(EngineAction::Commit {
-                                                text,
-                                                delete_before_chars,
-                                                mode_badge,
-                                                hint,
-                                                ..
-                                            }) = sess.engine.accept_pending_suggestion(None)
-                                            {
-                                                st.telemetry.record_semantic_outcome(
-                                                    outcome.latency_ms,
-                                                    true,
-                                                    true,
-                                                    true,
-                                                );
-                                                sess.emit_async(DaemonResponse::AsyncCommit {
-                                                    revision: outcome.revision,
-                                                    text,
-                                                    delete_before_chars,
-                                                    expected_suffix,
-                                                    mode_badge,
-                                                    hint,
-                                                });
-                                            }
-                                        }
-                                    }
+                                    sess.deliver_semantic(
+                                        sugg,
+                                        sv_cfg.apply_mode,
+                                        verified,
+                                        &st.telemetry,
+                                        outcome.latency_ms,
+                                    );
                                 }
                                 Err(LlmError::PrivacyBlocked(reason)) => {
                                     st.telemetry.record_privacy_block(&reason);

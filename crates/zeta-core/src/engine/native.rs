@@ -90,6 +90,8 @@ pub struct ConfirmedChoice {
     /// Aligned to the manual path, never reconstructed from a displayed sentence.
     pub neighbors: Vec<Option<zeta_engine::PathSegment>>,
     pub replaces: Option<EditId>,
+    /// Converted labels reversed by an exact, confirmed literal restoration.
+    pub restores: Vec<EditId>,
 }
 
 struct Bound {
@@ -322,7 +324,26 @@ impl ZetaEngine {
                 .as_ref()
                 .map_or_else(Arc::default, |n| n.paths.clone())
         };
-        let chosen = if assembled {
+        // Undoing a semantic suggestion restores the original target's
+        // canonical choice, including a manually assembled reading.
+        let restored = semantic.and_then(|token| {
+            self.feedback
+                .records
+                .iter()
+                .rev()
+                .find(|r| {
+                    r.token == Some(token)
+                        && r.choice
+                            .chosen
+                            .as_ref()
+                            .is_some_and(|path| path.text == text)
+                })
+                .map(|r| &r.choice)
+        });
+        let explicit = restored.map_or(explicit, |choice| choice.explicit);
+        let chosen = if let Some(original) = restored {
+            original.chosen.clone()
+        } else if assembled {
             let mut input = DecodeInput::new(raw);
             input.fixed = self.fixed_spans().unwrap_or_default();
             self.native
@@ -341,7 +362,7 @@ impl ZetaEngine {
             (Some(native), Some(base), Some(selected)) if assembled => {
                 native.neighbors(base, selected)
             }
-            _ => Vec::new(),
+            _ => restored.map_or_else(Vec::new, |original| original.neighbors.clone()),
         };
         self.feedback.clear_last();
         if !paths.is_empty() || chosen.is_some() || replaces.is_some() {
@@ -354,6 +375,33 @@ impl ZetaEngine {
                     neighbors,
                     explicit,
                     replaces,
+                    restores: Vec::new(),
+                },
+            ));
+        }
+    }
+
+    pub(super) fn stage_restoration(&mut self) {
+        if !self.verified_edits {
+            return;
+        }
+        let restores = if let Some(prefix) = &self.dotted_prefix {
+            prefix.edits.clone()
+        } else {
+            self.feedback.last.iter().cloned().collect()
+        };
+        self.feedback.clear_last();
+        if !restores.is_empty() {
+            self.feedback.draft = Some((
+                self.composition.id(),
+                None,
+                ConfirmedChoice {
+                    paths: Arc::default(),
+                    chosen: None,
+                    neighbors: Vec::new(),
+                    explicit: false,
+                    replaces: None,
+                    restores,
                 },
             ));
         }
@@ -373,6 +421,11 @@ impl ZetaEngine {
         };
         if self.feedback.records.len() == 64 {
             self.feedback.records.pop_front();
+        }
+        if let Some(prefix) = &mut self.dotted_prefix
+            && std::mem::take(&mut prefix.binding_label)
+        {
+            prefix.edits.push(id.clone());
         }
         self.feedback.last = Some(id.clone());
         self.feedback.records.push_back(Bound {

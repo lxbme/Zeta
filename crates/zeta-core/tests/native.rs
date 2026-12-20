@@ -278,3 +278,22 @@ fn native_highlight_uses_a_verified_word_or_picker_prefix() {
     }
     assert!(legacy.highlighted_key().is_none());
 }
+
+#[test]
+fn native_original_picker_item_can_start_another_mode_without_replacing() {
+    let mut e = engine(InputMode::StreamReplace);
+    type_raw(&mut e, "nihao");
+    let first = commit(&mut e, "nihao");
+    e.confirm_edit(&first, Outcome::Applied).unwrap();
+    for key in [zeta_core::keysym::TAB, zeta_core::keysym::LEFT] {
+        e.process_verified_key(&KeyEvent::special(key, Default::default()), 1, Some("你好"));
+    }
+    let next = fixture::bundle("你号\tni hao\t5000\n");
+    e.set_native(next.clone(), Arc::new(EmptyView));
+    e.set_temporary_preedit(true);
+    let action = e.process_verified_key(&KeyEvent::from_char('n'), 1, Some("你好"));
+    assert!(matches!(&action,EngineAction::UpdatePreedit{preedit,..} if preedit=="n"));
+    assert_eq!(e.dictionary_digest(), Some(next.digest()));
+    type_raw(&mut e, "ihao");
+    assert_eq!(e.native_paths()[0].text, "你号");
+}

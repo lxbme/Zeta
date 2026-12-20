@@ -1463,12 +1463,12 @@ pub(crate) fn native_literals(
             let phrase = lexicon.expand_compact_phrase(original, cfg.preserve_case);
             let prior = if phrase.is_some() || lexicon.is_user_word(word) {
                 -1.
-            } else if lexicon.is_strong_tech(word) && (!pinyin || original != word)
-                && (word.len() >= 3 || original != word)
-            {
-                -2.
-            } else if whole && lexicon.contains(word)
-                && (!pinyin || ctx.is_english_sentence_context_before(raw) || raw != word)
+            } else if (lexicon.is_strong_tech(word)
+                && (!pinyin || original != word)
+                && (word.len() >= 3 || original != word))
+                || (whole
+                    && lexicon.contains(word)
+                    && (!pinyin || ctx.is_english_sentence_context_before(raw) || raw != word))
             {
                 -2.
             } else {

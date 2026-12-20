@@ -1,6 +1,6 @@
 //! The daemon, not either decoder, owns the shared personal service.
 //! The same receipt handler is used for idle drains and piggybacked replies.
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -46,15 +46,22 @@ impl Learning {
 
 struct Edit {
     id: EditId,
+    root: u64,
+}
+
+// All edits correcting one decision share the originating barriers and the
+// one currently published event. Receipt delivery can skip predecessors.
+struct Contribution {
     view: Arc<LearningView>,
+    applied_seq: Option<u64>,
     event: Option<EventId>,
-    superseded: bool,
 }
 
 #[derive(Default)]
 pub(crate) struct SessionLearning {
     pub(crate) view: Option<Arc<LearningView>>,
     edits: VecDeque<Edit>,
+    contributions: HashMap<u64, Contribution>,
 }
 
 impl SessionLearning {
@@ -93,65 +100,88 @@ impl SessionLearning {
         let (Some(choice), Some(view)) = (engine.edit_choice(id), self.view.as_ref()) else {
             return;
         };
-        // A correction carries the old view's pause, generation and deletion
-        // barriers, even after a later composition has acquired a new view.
-        let origin = if let Some(old) = &choice.replaces {
-            let Some(edit) = self.edits.iter().find(|edit| &edit.id == old) else {
-                return;
-            };
-            edit.view.clone()
+        let root = if let Some(old) = &choice.replaces {
+            let Some(root) = self.root(old) else { return };
+            root
         } else {
-            view.clone()
+            self.contributions.insert(
+                id.op_seq,
+                Contribution {
+                    view: view.clone(),
+                    applied_seq: None,
+                    event: None,
+                },
+            );
+            id.op_seq
         };
-        if self.edits.len() == EDIT_WINDOW {
-            self.edits.pop_front();
-        }
         self.edits.push_back(Edit {
             id: id.clone(),
-            view: origin,
-            event: None,
-            superseded: false,
+            root,
         });
+        if self.edits.len() > EDIT_WINDOW
+            && let Some(expired) = self.edits.pop_front()
+            && !self.edits.iter().any(|edit| edit.root == expired.root)
+        {
+            self.contributions.remove(&expired.root);
+        }
+    }
+
+    fn root(&self, id: &EditId) -> Option<u64> {
+        self.edits.iter().find(|e| &e.id == id).map(|e| e.root)
     }
 
     fn apply(&mut self, learning: &Learning, id: &EditId, choice: &ConfirmedChoice) {
+        if !choice.restores.is_empty() {
+            // A literal can reverse multiple independently converted domain
+            // labels. Only this Applied permits the prior evidence to change.
+            for target in &choice.restores {
+                self.publish(learning, target, id.op_seq, Vec::new());
+            }
+        } else {
+            self.publish(learning, id, id.op_seq, learning_spans(choice));
+        }
+    }
+
+    fn publish(
+        &mut self,
+        learning: &Learning,
+        target: &EditId,
+        seq: u64,
+        spans: Vec<LearningSpan>,
+    ) {
         let Some(service) = &learning.service else {
             return;
         };
-        let Some(index) = self
-            .edits
-            .iter()
-            .position(|edit| edit.id == *id && !edit.superseded)
-        else {
+        let Some(root) = self.root(target) else {
             return;
         };
-        let previous = choice
-            .replaces
-            .as_ref()
-            .and_then(|old| self.edits.iter().position(|edit| edit.id == *old));
-        let old = previous.and_then(|i| self.edits[i].event);
-        let spans = learning_spans(choice);
-        let event = if spans.iter().all(|s| matches!(s, LearningSpan::Break)) {
-            if let Some(old) = old {
-                let _ = service.undo(old);
-            }
-            None
-        } else {
-            // dispatch_request holds the session map lock from this allocation
-            // until submission. IDs increase across *all* sessions.
-            let event_id = EventId(learning.next.fetch_add(1, Ordering::Relaxed));
-            let event = LearningEvent::new(event_id, self.edits[index].view.clone(), spans);
-            let state = if let Some(old) = old {
-                service.replace(old, &event)
-            } else {
-                service.observe(&event)
-            };
-            state.accepted().then_some(event_id)
+        let Some(active) = self.contributions.get_mut(&root) else {
+            return;
         };
-        if let Some(i) = previous {
-            self.edits[i].superseded = true;
+        if active.applied_seq.is_some_and(|applied| applied >= seq) {
+            return;
         }
-        self.edits[index].event = event;
+        active.applied_seq = Some(seq);
+        if spans.iter().all(|s| matches!(s, LearningSpan::Break)) {
+            if let Some(old) = active.event
+                && service.undo(old).accepted()
+            {
+                active.event = None;
+            }
+            return;
+        }
+        // dispatch_request holds the session lock through submission.
+        // IDs increase across all sessions, independent of client order.
+        let event_id = EventId(learning.next.fetch_add(1, Ordering::Relaxed));
+        let event = LearningEvent::new(event_id, active.view.clone(), spans);
+        let state = if let Some(old) = active.event {
+            service.replace(old, &event)
+        } else {
+            service.observe(&event)
+        };
+        if state.accepted() {
+            active.event = Some(event_id);
+        }
     }
 }
 
@@ -249,22 +279,24 @@ fn learning_spans(choice: &ConfirmedChoice) -> Vec<LearningSpan> {
                     .iter()
                     .any(|s| s.keys == range && s.key.is_some() && s.correction.is_none())
             });
-            // Without a corroborating word boundary, do not turn a long
-            // sequence of individual picks into a stored phrase or sentence.
-            let bounded = !standalone
-                && group.len() >= 3
+            // Independent singles spelling out the default form do not
+            // establish a word. Group only a short, aligned correction or
+            // a range already covered by a trusted single lexical edge.
+            // A neighboring word alone cannot license an arbitrary run.
+            let corrected = ((standalone && group.len() == 2) || group.len() == 3)
                 && baseline.is_some_and(|base| {
-                    edges[start..i]
-                        .iter()
-                        .filter(|picked| {
-                            base.segments
-                                .iter()
-                                .any(|s| s.keys == picked.keys && s.key == picked.key)
-                        })
-                        .count()
-                        <= 1
+                    let mut changes = 0;
+                    for picked in &edges[start..i] {
+                        let Some(original) = base.segments.iter().find(|s| {
+                            s.keys == picked.keys && s.key.is_some() && s.correction.is_none()
+                        }) else {
+                            return false;
+                        };
+                        changes += usize::from(original.key != picked.key);
+                    }
+                    changes >= group.len() - 1
                 });
-            if aligned_word || bounded || (standalone && group.len() <= 3) {
+            if aligned_word || corrected {
                 result.push(LearningSpan::Selected(group));
             } else {
                 result.extend(group.into_iter().map(LearningSpan::Partial));
