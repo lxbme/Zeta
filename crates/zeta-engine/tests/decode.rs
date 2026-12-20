@@ -108,13 +108,26 @@ fn separator() {
         decode(raw, &EmptyView)
             .into_iter()
             .filter(|p| !p.is_literal())
-            .map(|p| p.text)
+            .map(|p| {
+                let reading = p
+                    .segments
+                    .iter()
+                    .flat_map(|s| {
+                        assert_eq!(s.correction, None);
+                        s.key.as_ref().unwrap().reading().iter().copied()
+                    })
+                    .collect::<Vec<_>>();
+                (p.text, reading)
+            })
             .collect::<Vec<_>>()
     };
-    assert_ne!(paths("xian"), paths("xi'an"));
-    assert!(paths("xian").contains(&"先".to_string()));
-    assert_eq!(paths("xi'an"), ["西安"]);
-    assert_eq!(paths("XI'AN"), ["西安"]);
+    let unseparated = paths("xian");
+    let split = ("西安".to_owned(), vec!["xi", "an"]);
+    assert!(unseparated.contains(&("先".to_owned(), vec!["xian"])));
+    assert!(unseparated.contains(&split));
+    for raw in ["xi'an", "XI'AN"] {
+        assert_eq!(paths(raw), std::slice::from_ref(&split));
+    }
 }
 
 #[test]

@@ -24,7 +24,8 @@ pub fn copy_verified(
 
 /// Page through one immutable source version. A stale cursor requires starting
 /// over. The limit bounds each page, while one atomic local batch holds the
-/// complete checked image in memory.
+/// complete checked image in memory. Follow the same pause, drain and staging
+/// store discard instructions as [`copy_verified`].
 pub fn copy_verified_with_limit(
     src: &mut dyn LearningStore,
     empty: &mut dyn LearningStore,
