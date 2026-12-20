@@ -5,11 +5,9 @@ use super::{
 use crate::lexicon::SYLLABLES;
 
 pub(super) struct SyllablePicker {
-    syllables: Vec<&'static str>,
-    prefix: String,
     replacing: bool,
     menu: Menu,
-    history: Vec<(usize, Menu)>,
+    history: Vec<Menu>,
 }
 
 struct Menu {
@@ -65,7 +63,7 @@ impl ZetaEngine {
         let raw = self.active_raw();
         // Leave plain Tab to English completion and popup language switching.
         let shifted = event.modifiers.shift || event.keyval == keysym::ISO_LEFT_TAB;
-        if (!shifted && (!self.preedit.is_empty() || self.lexicon.contains(raw)))
+        if (!shifted && (!self.preedit().is_empty() || self.lexicon.contains(raw)))
             || self.ctx.should_force_english_token(raw, &self.lexicon)
         {
             return None;
@@ -92,11 +90,10 @@ impl ZetaEngine {
         replacing: bool,
     ) -> Option<EngineAction> {
         let menu = self.manual_menu(&syllables, replacing)?;
+        self.composition.begin_selection(syllables);
         Some(self.show_syllable_picker(SyllablePicker {
-            syllables,
             replacing,
             menu,
-            prefix: String::new(),
             history: Vec::new(),
         }))
     }
@@ -166,11 +163,12 @@ impl ZetaEngine {
     }
 
     fn show_syllable_picker(&mut self, picker: SyllablePicker) -> EngineAction {
-        let remaining = &picker.syllables[picker.prefix.chars().count()..];
-        let composition = if picker.prefix.is_empty() {
+        let remaining = self.composition.remaining();
+        let prefix = self.composition.selected_text();
+        let composition = if prefix.is_empty() {
             remaining.join(" ")
         } else {
-            format!("{}  {}", picker.prefix, remaining.join(" "))
+            format!("{prefix}  {}", remaining.join(" "))
         };
         let page = picker.menu.cursor / CANDIDATE_PAGE_SIZE;
         let pages = picker.menu.choices.len().div_ceil(CANDIDATE_PAGE_SIZE);
@@ -201,9 +199,9 @@ impl ZetaEngine {
         self.syllable_picker = Some(picker);
         EngineAction::UpdatePreedit {
             revision: self.bump_revision(),
-            preedit: self.preedit.clone(),
+            preedit: self.preedit().to_owned(),
             composition: Some(composition),
-            cursor: self.preedit.len(),
+            cursor: self.preedit().len(),
             candidates,
             selected_index,
             mode_badge: self.mode_badge(),
@@ -217,6 +215,7 @@ impl ZetaEngine {
     }
 
     fn cancel_syllable_picker(&mut self) -> EngineAction {
+        self.composition.clear_selection();
         self.bump_revision();
         self.make_update_action(None)
     }
@@ -224,11 +223,12 @@ impl ZetaEngine {
     pub(super) fn handle_syllable_picker_key(&mut self, event: &KeyEvent) -> Option<EngineAction> {
         let mut picker = self.syllable_picker.take()?;
         if event.modifiers.has_non_shift() {
+            self.composition.clear_selection();
             return None;
         }
         let menu = &mut picker.menu;
         let total = menu.choices.len();
-        let grid = self.preedit.is_empty() && self.tab_picker_grid;
+        let grid = self.preedit().is_empty() && self.tab_picker_grid;
         if let Some(target) = page_or_grid_target(event, total, menu.cursor, grid) {
             menu.cursor = target;
         } else {
@@ -241,17 +241,16 @@ impl ZetaEngine {
                     menu.cursor = (menu.cursor + total - 1) % total
                 }
                 keysym::BACKSPACE => {
-                    let Some((len, previous)) = picker.history.pop() else {
+                    let Some(previous) = picker.history.pop() else {
                         return Some(self.cancel_syllable_picker());
                     };
-                    picker.prefix.truncate(len);
+                    self.composition.undo_selection();
                     picker.menu = previous;
                 }
                 _ => {
                     let punct = event
                         .as_ascii_char()
                         .filter(|&ch| is_sentence_boundary_punct(ch));
-                    let step = picker.prefix.chars().count();
                     let target = if let Some(ch @ '1'..='9') = event.as_ascii_char() {
                         menu.cursor / CANDIDATE_PAGE_SIZE * CANDIDATE_PAGE_SIZE
                             + (ch as usize - '1' as usize)
@@ -260,10 +259,11 @@ impl ZetaEngine {
                         keysym::SPACE | keysym::RETURN | keysym::KP_ENTER
                     ) || (!picker.replacing
                         && punct.is_some()
-                        && step + menu.choices[menu.cursor].consumed == picker.syllables.len())
+                        && menu.choices[menu.cursor].consumed == self.composition.remaining().len())
                     {
                         menu.cursor
                     } else {
+                        self.composition.clear_selection();
                         if let Some(index) = menu.choices[menu.cursor].alternative
                             && let Some(ch) = event.as_ascii_char()
                         {
@@ -275,34 +275,38 @@ impl ZetaEngine {
                     let Some(choice) = menu.choices.get(target) else {
                         return Some(self.show_syllable_picker(picker));
                     };
+                    let committed_raw = if picker.replacing {
+                        Some(self.last_commit.as_ref()?.raw_input.as_str())
+                    } else {
+                        None
+                    };
+                    self.composition
+                        .select(choice.consumed, &choice.text, committed_raw);
                     if let Some(index) = choice.alternative {
                         if self.last_commit.as_ref()?.alt_cursor == index {
                             return Some(self.cancel_syllable_picker());
                         }
                         return self.apply_stream_alternative_index(index, false);
                     }
-                    let old_len = picker.prefix.len();
-                    picker.prefix.push_str(&choice.text);
-                    let rest = &picker.syllables[step + choice.consumed..];
+                    let rest = self.composition.remaining();
                     if rest.is_empty() {
+                        let text = self.composition.selected_text();
                         if picker.replacing {
                             let last = self.last_commit.as_mut()?;
                             Self::prefer_assembled_word(
                                 &last.raw_input,
-                                &picker.prefix,
+                                &text,
                                 &mut last.alternatives,
                             );
                             return self.apply_stream_alternative_index(0, true);
                         }
-                        return Some(self.commit_assembled_word(picker.prefix, punct));
+                        return Some(self.commit_assembled_word(text, punct));
                     }
                     let Some(next) = self.manual_menu(rest, false) else {
                         return Some(self.cancel_syllable_picker());
                     };
                     menu.cursor = target;
-                    picker
-                        .history
-                        .push((old_len, std::mem::replace(menu, next)));
+                    picker.history.push(std::mem::replace(menu, next));
                 }
             }
         }
@@ -311,13 +315,13 @@ impl ZetaEngine {
 
     fn commit_assembled_word(&mut self, text: String, punct: Option<char>) -> EngineAction {
         let raw = self.active_raw().to_owned();
-        if self.preedit.is_empty() && self.candidates.is_empty() {
+        if self.preedit().is_empty() && self.candidates.is_empty() {
             self.recompute_stream_word();
         }
         self.remember_session_choice(&raw, &text, CandidateLang::Chinese, true);
         Self::prefer_assembled_word(&raw, &text, &mut self.candidates);
         self.selected_index = 0;
-        if self.preedit.is_empty() {
+        if self.preedit().is_empty() {
             self.finalize_stream_word_on_boundary(punct, None)
         } else if let Some(ch) = punct {
             self.handle_composing_key(&KeyEvent::from_char(ch))

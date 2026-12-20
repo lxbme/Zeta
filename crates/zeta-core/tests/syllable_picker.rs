@@ -20,6 +20,7 @@ impl PinyinEngine for Dictionary {
         }
         let words = match raw {
             "linyumo" => vec!["淋雨么".to_string()],
+            "lin'yumo" => vec!["林榆蘑".to_string()],
             "linyu" => vec!["淋雨".to_owned()],
             "yumo" => vec!["雨墨".to_owned()],
             "lin" => ["lin", "🌲", "树林", "临", "临", "林"]
@@ -179,6 +180,9 @@ fn popup_preserves_tab_and_respects_explicit_syllable_separators() {
     } if text == "希安")
     );
     assert_eq!(*dict.deep_queries.lock().unwrap(), ["xi", "an"]);
+    assert_eq!(e.composition().selected_readings(), ["xi", "an"]);
+    assert_eq!(e.composition().selected_spans()[0].keys, 0..2);
+    assert_eq!(e.composition().selected_spans()[1].keys, 3..5);
     type_raw(&mut e, "xi'an");
     assert_eq!(e.candidates()[0].text, "希安");
 }
@@ -220,6 +224,7 @@ fn missing_syllable_and_password_transition_never_commit_a_partial_choice() {
     e.set_password_field(true);
     assert!(!e.is_stream_picker_active());
     assert!(e.active_raw().is_empty());
+    assert!(e.composition().selected_spans().is_empty());
     assert!(matches!(
         press(&mut e, '1' as u32),
         EngineAction::PassThrough { .. }
@@ -341,4 +346,110 @@ fn undoing_a_deep_selection_restores_the_exact_page_and_highlight() {
     page(press(&mut e, keysym::SPACE), "");
     assert!(matches!(press(&mut e, '2' as u32), EngineAction::Commit {
         text, delete_before_chars: 3, ..} if text == "林钰墨"));
+}
+
+#[test]
+fn picker_backtrack() {
+    use zeta_core::engine::composition::{Origin, SelectedSpan};
+
+    let (mut e, _) = engine(InputMode::StreamReplace);
+    type_raw(&mut e, "linyumo");
+    let first = page(press(&mut e, keysym::TAB), "");
+    let second = page(pick(&mut e, &first, "林"), "");
+    page(press(&mut e, '2' as u32), "");
+    assert_eq!(e.composition().selected_readings(), ["lin", "yu"]);
+    assert_eq!(page(press(&mut e, keysym::BACKSPACE), ""), second);
+    assert_eq!(e.composition().selected_readings(), ["lin"]);
+    for _ in 0..5 {
+        page(press(&mut e, keysym::PAGE_DOWN), "");
+    }
+    assert!(e.recent_glossary(1).is_empty());
+    let third = page(press(&mut e, '7' as u32), "");
+    assert!(
+        matches!(pick(&mut e, &third, "墨"), EngineAction::Commit { text, .. } if text == "林钰墨")
+    );
+    assert_eq!(e.composition().selected_readings(), ["lin", "yu", "mo"]);
+    let expected = [(0..3, "林"), (3..5, "钰"), (5..7, "墨")];
+    let spans = e.composition().selected_spans();
+    assert_eq!(spans.len(), expected.len());
+    for (i, (keys, text)) in expected.into_iter().enumerate() {
+        assert_eq!(
+            spans[i],
+            SelectedSpan {
+                keys,
+                syllables: i..i + 1,
+                text: text.into(),
+                origin: Origin::Manual
+            }
+        );
+    }
+}
+
+#[test]
+fn reselecting_an_unchanged_first_character_preserves_its_span() {
+    let (mut e, _) = engine(InputMode::StreamReplace);
+    type_raw(&mut e, "lin'yumo");
+    assert!(
+        matches!(press(&mut e, keysym::SPACE), EngineAction::Commit { text, .. } if text == "林榆蘑")
+    );
+    let first = page(press(&mut e, keysym::TAB), "");
+    page(pick(&mut e, &first, "林"), "");
+    for _ in 0..5 {
+        page(press(&mut e, keysym::PAGE_DOWN), "");
+    }
+    let third = page(press(&mut e, '7' as u32), "");
+    assert!(
+        matches!(pick(&mut e, &third, "墨"), EngineAction::Commit { text, .. } if text == "林钰墨")
+    );
+    let spans = e.composition().selected_spans();
+    assert_eq!(spans[0].text, "林");
+    assert_eq!(spans[0].keys, 0..3);
+    assert_eq!(spans[1].keys, 4..6);
+    assert_eq!(spans[2].keys, 6..8);
+    assert_eq!(e.composition().selected_readings(), ["lin", "yu", "mo"]);
+}
+
+#[test]
+fn verified_post_commit_picker_cannot_replace_or_learn_without_echo() {
+    let (mut e, _) = engine(InputMode::StreamReplace);
+    type_raw(&mut e, "linyumo");
+    press(&mut e, keysym::SPACE);
+    let first = page(press(&mut e, keysym::TAB), "");
+    let second = page(pick(&mut e, &first, "林"), "");
+    assert_eq!(second[0].text, "雨墨");
+    let action = e.process_verified_key(&KeyEvent::from_char(' '), 1, None);
+    assert!(
+        matches!(action, EngineAction::PassThrough { .. }),
+        "{action:?}"
+    );
+    assert!(e.composition().selected_spans().is_empty());
+    assert!(e.recent_glossary(1).is_empty());
+}
+
+#[test]
+fn verified_manual_commit_exposes_the_trace_without_teaching_before_a_receipt() {
+    for mode in [InputMode::PreeditPopup, InputMode::StreamReplace] {
+        let (mut e, _) = engine(mode);
+        let raw = "linyumo";
+        for ch in raw.chars() {
+            e.process_verified_key(&KeyEvent::from_char(ch), 1, None);
+        }
+        let tab = KeyEvent::special(
+            keysym::TAB,
+            KeyModifiers {
+                shift: true,
+                ..Default::default()
+            },
+        );
+        let visible = e.preedit().to_string();
+        let first = page(e.process_verified_key(&tab, 1, Some(raw)), &visible);
+        let selected = first.iter().position(|c| c.text == "林").unwrap();
+        let next = KeyEvent::special('1' as u32 + selected as u32, KeyModifiers::none());
+        page(e.process_verified_key(&next, 1, Some(raw)), &visible);
+        let action = e.process_verified_key(&KeyEvent::from_char('1'), 1, Some(raw));
+        assert!(matches!(action, EngineAction::Commit { text, .. } if text == "林雨墨"));
+        assert_eq!(e.composition().selected_readings(), ["lin", "yu", "mo"]);
+        assert_eq!(e.composition().selected_spans()[1].syllables, 1..3);
+        assert!(e.recent_glossary(1).is_empty());
+    }
 }
