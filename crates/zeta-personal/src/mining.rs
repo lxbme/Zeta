@@ -174,6 +174,11 @@ pub(crate) struct Miner {
     ranks: Map<Rank, ()>,
 }
 
+pub(crate) enum PromotionEnd {
+    Revoked,
+    Settled,
+}
+
 impl Miner {
     pub fn len(&self) -> usize {
         self.pending.size()
@@ -215,11 +220,10 @@ impl Miner {
         false
     }
 
-    fn stronger_shorter_cut(
-        &self,
-        candidate: &Candidate,
-        direct: impl Fn(&LexemeKey) -> usize,
-    ) -> bool {
+    fn qualifies(&self, candidate: &Candidate, direct: impl Fn(&LexemeKey) -> usize) -> bool {
+        if !candidate.stable() {
+            return false;
+        }
         let k = &candidate.key;
         let reading = k.reading();
         let dominates = |syllables: &[&str], text: &str| {
@@ -236,7 +240,7 @@ impl Miner {
                 || direct(&short) + pending.map_or(0, |s| s.support.size())
                     >= 2 * candidate.support.size()
         };
-        k.text()
+        !k.text()
             .char_indices()
             .enumerate()
             .skip(1)
@@ -263,7 +267,7 @@ impl Miner {
             promoted: false,
         });
         c.support.insert_mut(id, boundary);
-        c.promoted = c.stable() && !self.stronger_shorter_cut(&c, direct);
+        c.promoted = self.qualifies(&c, direct);
         if self.pending.size() >= MAX_PENDING {
             let (lowest, _) = self.ranks.first().unwrap();
             if lowest >= &c.rank() {
@@ -287,19 +291,20 @@ impl Miner {
         key: &Arc<LexemeKey>,
         undo: bool,
         oldest_live: Option<EventId>,
-    ) -> bool {
+        direct: impl Fn(&LexemeKey) -> usize,
+    ) -> Option<PromotionEnd> {
         if !self
             .pending
             .get(key)
             .is_some_and(|c| Arc::ptr_eq(key, &c.key))
         {
-            return false;
+            return None;
         }
         let mut c = self.take(key).unwrap();
         if undo || !c.promoted {
             c.support.remove_mut(&id);
         }
-        let revoked = undo && c.promoted && !c.stable();
+        let revoked = undo && c.promoted && !self.qualifies(&c, direct);
         if revoked {
             c.promoted = false;
             while let Some((&first, _)) = c.support.first() {
@@ -314,7 +319,10 @@ impl Miner {
             .is_some_and(|(&event, _)| oldest_live.is_some_and(|min| event >= min))
         {
             self.insert(c);
+        } else if c.promoted {
+            // No live contributor can undo this promotion any longer.
+            return Some(PromotionEnd::Settled);
         }
-        revoked
+        revoked.then_some(PromotionEnd::Revoked)
     }
 }

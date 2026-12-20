@@ -9,7 +9,7 @@ use zeta_engine::{
     Lang, LexemeKey, PathSegment, PersonalHit, PersonalView, SegmentSource, SnapshotId, SyllableId,
 };
 
-use crate::mining::{Miner, MiningJob, MiningResult, Token};
+use crate::mining::{Miner, MiningJob, MiningResult, PromotionEnd, Token};
 use crate::{Batch, Flags, Mutation, Snapshot, StoreError, StoreResult};
 
 const WINDOW: u64 = 30 * 60;
@@ -100,13 +100,23 @@ enum Target {
 struct UsageDays {
     historical: u32,
     live: BTreeMap<u32, usize>,
+    // One reversible promotion can depend on several confirmations. It
+    // contributes recency but is not itself an independent observation.
+    promoted: Option<u32>,
 }
 
 impl UsageDays {
     fn last_day(&self) -> u32 {
-        self.live
-            .last_key_value()
-            .map_or(self.historical, |(&last, _)| self.historical.max(last))
+        let latest = self.live.last_key_value().map_or(0, |(&day, _)| day);
+        self.historical.max(latest).max(self.promoted.unwrap_or(0))
+    }
+}
+
+fn direct_support(usage: &Map<Target, UsageDays>) -> impl Fn(&LexemeKey) -> usize + '_ {
+    move |short| {
+        usage
+            .get(&Target::Word(short.clone()))
+            .map_or(0, |d| d.live.values().sum())
     }
 }
 
@@ -744,10 +754,25 @@ impl Learner {
         }
         let oldest = self.records.first().map(|(&k, _)| k);
         for key in record.fragments.iter().filter_map(Weak::upgrade) {
-            if self.miner.retire(id, &key, net.is_some(), oldest)
-                && let Some(net) = net.as_mut()
-            {
-                net.words.entry((*key).clone()).or_default().explicit -= 1;
+            let Some(end) =
+                self.miner
+                    .retire(id, &key, net.is_some(), oldest, direct_support(&self.usage))
+            else {
+                continue;
+            };
+            let target = Target::Word((*key).clone());
+            let days = self.usage.get_mut(&target).expect("live promotion");
+            let promoted = days.promoted.take().expect("promotion date");
+            match end {
+                PromotionEnd::Settled => days.historical = days.historical.max(promoted),
+                PromotionEnd::Revoked => {
+                    let net = net.as_mut().expect("undo of promotion");
+                    net.words.entry((*key).clone()).or_default().explicit -= 1;
+                    net.restored_days.insert(target.clone(), days.last_day());
+                }
+            }
+            if days.live.is_empty() {
+                self.usage.remove_mut(&target);
             }
         }
         true
@@ -790,7 +815,7 @@ impl Learner {
             } else {
                 days.historical = days.historical.max(at);
             }
-            if days.live.is_empty() {
+            if days.live.is_empty() && days.promoted.is_none() {
                 self.usage.remove_mut(&target);
             }
         }
@@ -858,13 +883,21 @@ impl Learner {
             }
             // Known words also compete through their recent independent
             // confirmations, even when already emitted as a single token.
-            let direct = |short: &LexemeKey| {
-                next.usage
-                    .get(&Target::Word(short.clone()))
-                    .map_or(0, |d| d.live.values().sum())
-            };
-            if let Some((promoted, fragment)) = next.miner.add(result.id, &key, boundary, direct) {
+            if let Some((promoted, fragment)) =
+                next.miner
+                    .add(result.id, &key, boundary, direct_support(&next.usage))
+            {
                 if promoted {
+                    // Promotion is only allowed for absent words. Record its
+                    // actual publication day, which may differ from the day
+                    // of any one supporting confirmation.
+                    next.usage.insert_mut(
+                        Target::Word(key.clone()),
+                        UsageDays {
+                            promoted: Some(day(now)),
+                            ..UsageDays::default()
+                        },
+                    );
                     net.words.insert(
                         key.clone(),
                         Counts {

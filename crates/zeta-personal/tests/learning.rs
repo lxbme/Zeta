@@ -955,3 +955,113 @@ fn known_shorter_lexemes_compete_on_recent_independent_usage() {
         assert_eq!(l.snapshot().count(&name()), 0);
     }
 }
+
+#[test]
+fn undo_after_weaker_cut_becomes_stronger() {
+    for short in [key("林钰", "lin yu"), key("钰墨", "yu mo")] {
+        let mut l = Learner::with_clock(empty(), || 91 * 86_400);
+        for id in 0..6 {
+            observe(&mut l, id, vec![Default(short.clone())]);
+        }
+        let rows = contexts();
+        for (i, row) in rows.iter().enumerate() {
+            defaults(&mut l, 6 + i as u64, row);
+        }
+        assert_eq!(l.snapshot().count(&name()), 0);
+        defaults(&mut l, 9, &rows[0]);
+        assert_eq!(l.snapshot().count(&name()), 1);
+        let d = l.undo(EventId(9));
+        step(&mut l, d);
+        assert_eq!(l.snapshot().count(&name()), 0);
+        assert_eq!(l.snapshot().count(&short), 6);
+        // The surviving support remains usable for later independent input.
+        defaults(&mut l, 10, &rows[0]);
+        assert_eq!(l.snapshot().count(&name()), 1);
+    }
+}
+
+#[test]
+fn undo_of_promoted_word_after_older_legacy_count() {
+    use std::collections::BTreeMap;
+    use zeta_personal::LegacyCount;
+    for contributor in 0..3 {
+        let mut l = Learner::with_clock(empty(), || 91 * 86_400);
+        for (i, row) in contexts().iter().enumerate() {
+            defaults(&mut l, i as u64, row);
+        }
+        assert_eq!(l.snapshot().count(&name()), 1);
+        let imported = BTreeMap::from([(
+            name(),
+            LegacyCount {
+                explicit: 1,
+                last_day: 1,
+            },
+        )]);
+        let d = l.import_legacy(&l.view(), &imported).unwrap();
+        step(&mut l, d);
+        assert_eq!(l.snapshot().count(&name()), 2);
+        let d = l.undo(EventId(contributor));
+        step(&mut l, d);
+        let snapshot = l.snapshot();
+        let surviving = snapshot.entry(&name()).unwrap();
+        assert_eq!(surviving.explicit, 1);
+        assert!(surviving.flags.legacy);
+        assert_eq!(surviving.last_day, 1);
+        assert_eq!(evidence(&*l.view(), &name()), 2.);
+    }
+}
+
+#[test]
+fn mined_and_later_selected_usage_can_be_undone_in_either_order() {
+    use std::collections::BTreeMap;
+    use zeta_personal::LegacyCount;
+
+    for (first, second, expected) in [(3, 1, 91), (1, 3, 92)] {
+        let clock = Arc::new(AtomicU64::new(92 * 86_400 - 1));
+        let now = clock.clone();
+        let mut l = Learner::with_clock(empty(), move || now.load(Ordering::SeqCst));
+        for (id, row) in contexts().iter().enumerate() {
+            defaults(&mut l, id as u64, row);
+        }
+        let imported = BTreeMap::from([(
+            name(),
+            LegacyCount {
+                explicit: 1,
+                last_day: 1,
+            },
+        )]);
+        let d = l.import_legacy(&l.view(), &imported).unwrap();
+        step(&mut l, d);
+        clock.fetch_add(2, Ordering::SeqCst);
+        observe(&mut l, 3, vec![Selected(parts())]);
+        assert_eq!(l.snapshot().count(&name()), 3);
+        let d = l.undo(EventId(first));
+        step(&mut l, d);
+        assert_eq!(l.snapshot().count(&name()), 2);
+        assert_eq!(l.snapshot().entry(&name()).unwrap().last_day, expected);
+        let d = l.undo(EventId(second));
+        step(&mut l, d);
+        assert_eq!(l.snapshot().count(&name()), 1);
+        assert_eq!(l.snapshot().entry(&name()).unwrap().last_day, 1);
+    }
+}
+
+#[test]
+fn expired_mining_proof_preserves_the_promotion_day_on_later_undo() {
+    let clock = Arc::new(AtomicU64::new(92 * 86_400 - 100));
+    let now = clock.clone();
+    let mut l = Learner::with_clock(empty(), move || now.load(Ordering::SeqCst));
+    for (id, row) in contexts().iter().enumerate() {
+        defaults(&mut l, id as u64, row);
+    }
+    clock.fetch_add(101, Ordering::SeqCst);
+    observe(&mut l, 3, vec![Selected(parts())]);
+    clock.fetch_add(1750, Ordering::SeqCst);
+    l.prune();
+    assert!(l.undo(EventId(2)).is_ignored());
+    assert_eq!(l.pending_fragments(), 0);
+    let d = l.undo(EventId(3));
+    step(&mut l, d);
+    assert_eq!(l.snapshot().count(&name()), 1);
+    assert_eq!(l.snapshot().entry(&name()).unwrap().last_day, 91);
+}
