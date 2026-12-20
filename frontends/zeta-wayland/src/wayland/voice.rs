@@ -166,7 +166,7 @@ impl WaylandImeState {
     // the editor to update the caret rectangle before mapping the popup.
     pub(super) fn prepare_voice_popup(&mut self) {
         if !self.active
-            || self.is_password
+            || self.restricted()
             || self.has_active_preedit
             || matches!(self.voice.phase, Phase::Idle)
         {
@@ -194,7 +194,7 @@ impl WaylandImeState {
     pub(super) fn show_voice(&mut self, qh: &QueueHandle<Self>) {
         if self.voice.popup_deadline.is_none()
             && self.active
-            && !self.is_password
+            && !self.restricted()
             && !self.has_active_preedit
             && let Some(content) = self.voice.content()
         {
@@ -254,7 +254,7 @@ impl WaylandImeState {
                     if self.voice.can_commit(
                         same_window,
                         self.active,
-                        self.is_password,
+                        self.restricted(),
                         self.has_active_preedit,
                     ) {
                         self.commit_voice(&text);
@@ -268,6 +268,9 @@ impl WaylandImeState {
     }
 
     fn trigger_voice(&mut self, qh: &QueueHandle<Self>) {
+        if !self.active || self.restricted() {
+            return;
+        }
         match self.voice.phase {
             Phase::Recording if self.voice.config.mode == Mode::Toggle => {
                 self.voice.send(VoiceCommand::Stop);
@@ -308,14 +311,14 @@ impl WaylandImeState {
         }
         if self.voice.start_at.is_some_and(|deadline| now >= deadline) {
             self.voice.start_at = None;
-            if self.active && !self.is_password && !self.has_active_preedit {
+            if self.active && !self.restricted() && !self.has_active_preedit {
                 self.trigger_voice(qh);
             }
         }
     }
 
     pub(super) fn voice_press(&mut self, key: u32, time: u32, qh: &QueueHandle<Self>) -> bool {
-        if !self.voice.config.enabled || !self.active || self.is_password {
+        if !self.voice.config.enabled || !self.active || self.restricted() {
             return false;
         }
         if key == ESC && !matches!(self.voice.phase, Phase::Idle) {
@@ -424,6 +427,8 @@ mod tests {
         ime.shm = Some(registry.bind(4, 1, &qh, ()));
         ime.active = true;
         ime.pending.active = true;
+        ime.field = Field::Ordinary;
+        ime.pending.field = Field::Ordinary;
         ime.serial = 42;
         ime.pending.has_surrounding = true;
         conn.flush().unwrap();
@@ -527,12 +532,14 @@ mod tests {
         let qh = queue.handle();
         let mut ime = WaylandImeState::new(conn, "test".into(), socket, None);
         ime.active = true;
+        ime.field = Field::Ordinary;
+        ime.pending.field = Field::Ordinary;
         ime.voice.config.hotkey = "F8".to_owned().try_into().unwrap();
         assert!(!ime.voice_press(66, 0, &qh));
         ime.voice.config.enabled = true;
-        ime.is_password = true;
+        ime.field = Field::Private;
         assert!(!ime.voice_press(66, 0, &qh));
-        ime.is_password = false;
+        ime.field = Field::Ordinary;
         for mode in [Mode::Hold, Mode::Toggle] {
             ime.voice.config.mode = mode;
             let key = |ime: &mut WaylandImeState, value, state| {
@@ -579,6 +586,8 @@ mod tests {
         let qh = queue.handle();
         let mut ime = WaylandImeState::new(conn, "test".into(), socket, None);
         ime.active = true;
+        ime.field = Field::Ordinary;
+        ime.pending.field = Field::Ordinary;
         ime.voice.config.enabled = true;
         let keymap = xkb::Keymap::new_from_names(
             &ime.xkb_ctx,

@@ -63,6 +63,8 @@ impl Keyboard {
         ime.vk = Some(vk.create_virtual_keyboard(&seat, &qh, ()));
         ime.active = true;
         ime.pending.active = true;
+        ime.field = Field::Ordinary;
+        ime.pending.field = Field::Ordinary;
         ime.chromium_client = true;
         let keymap = xkb::Keymap::new_from_names(
             &ime.xkb_ctx,
@@ -102,6 +104,38 @@ impl Keyboard {
             anchor,
         });
         self.im_event(zwp_input_method_v2::Event::Done);
+    }
+
+    fn content_type(&mut self, purpose: ContentPurpose, hint: ContentHint) {
+        self.im_event(zwp_input_method_v2::Event::ContentType {
+            hint: WEnum::Value(hint),
+            purpose: WEnum::Value(purpose),
+        });
+    }
+
+    fn assert_direct(&mut self, keys: &[u32]) {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("daemon.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        self.ime.client = DaemonClient::new(path);
+        for &key in keys {
+            self.queue_pair(key);
+        }
+        self.ime.drain_keyboard(&self.qh);
+        let expected = keys
+            .iter()
+            .flat_map(|&code| [Key(code, Pressed), Key(code, Released)])
+            .collect::<Vec<_>>();
+        assert_eq!(self.events(), expected);
+        assert!(self.im_requests.is_empty());
+        assert!(self.ime.active_repeat.is_none());
+        assert_eq!(self.ime.cancelled_keys, 0);
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        self.ime.client = DaemonClient::new(PathBuf::new());
     }
 
     fn compositor(
@@ -402,9 +436,15 @@ fn verify_focus_batches(changes: u32, blur: bool) {
     }
     if blur {
         // Reset and the next FocusIn each block on their own request.
-        for name in ["deactivate", "activate"] {
-            batches.push([event(name), event("done")].concat());
-        }
+        batches.push([event("deactivate"), event("done")].concat());
+        batches.push(
+            [
+                event("activate"),
+                pack(&[id, (16 << 16) | im_event_code("content_type"), 0, 0]),
+                event("done"),
+            ]
+            .concat(),
+        );
         batches.push(vec![]);
     } else {
         batches.push(event("done"));
@@ -453,6 +493,7 @@ fn delivery_queued_type_changes_flush_public_raw_once_at_final_serial_or_cancel_
             kb.im_event(Deactivate);
             kb.im_event(Done);
             kb.im_event(Activate);
+            kb.content_type(ContentPurpose::Normal, ContentHint::empty());
         } else {
             kb.im_event(ContentType {
                 hint: WEnum::Value(ContentHint::empty()),
@@ -681,6 +722,7 @@ fn delivery_lost_focus_during_daemon_roundtrip_cancels_press_and_release() {
     kb.im_event(Deactivate);
     kb.im_event(Done);
     kb.im_event(Activate);
+    kb.content_type(ContentPurpose::Normal, ContentHint::empty());
     kb.im_event(SurroundingText {
         text: "B|".into(),
         cursor: 2,
@@ -709,6 +751,294 @@ fn delivery_lost_focus_during_daemon_roundtrip_cancels_press_and_release() {
 }
 
 #[test]
+fn delivery_unclassified_activation_forwards_without_key_ipc() {
+    use zwp_input_method_v2::Event::*;
+    for echo in [None, Some(""), Some("fixture")] {
+        let mut kb = Keyboard::new();
+        kb.echo("previous", 8, 8);
+        kb.im_event(Activate);
+        if let Some(text) = echo {
+            kb.echo(text, text.len() as u32, text.len() as u32);
+        } else {
+            kb.im_event(Done);
+        }
+        assert!(kb.events().is_empty());
+        assert!(kb.im_requests.iter().all(|r| r.0 == "commit"));
+        kb.im_requests.clear();
+        kb.assert_direct(&[49, 23, 35, 30, 24, 57]);
+        kb.echo("fixture", 7, 7);
+        assert!(kb.ime.pending.surrounding_text.is_empty());
+        assert!(!kb.ime.pending.has_surrounding);
+        assert!(
+            kb.ime
+                .delivery
+                .evidence(false)
+                .request()
+                .confirmed_before
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn delivery_classification_is_double_buffered() {
+    use zwp_input_method_v2::Event::*;
+    for (purpose, hint) in [
+        (WEnum::Unknown(99), WEnum::Value(ContentHint::empty())),
+        (
+            WEnum::Value(ContentPurpose::Normal),
+            WEnum::Unknown(1 << 30),
+        ),
+        (
+            WEnum::Value(ContentPurpose::Normal),
+            WEnum::Value(ContentHint::HiddenText),
+        ),
+        (
+            WEnum::Value(ContentPurpose::Terminal),
+            WEnum::Value(ContentHint::SensitiveData),
+        ),
+        (
+            WEnum::Value(ContentPurpose::Pin),
+            WEnum::Value(ContentHint::empty()),
+        ),
+        (
+            WEnum::Value(ContentPurpose::Password),
+            WEnum::Value(ContentHint::empty()),
+        ),
+        (
+            WEnum::Value(ContentPurpose::Email),
+            WEnum::Value(ContentHint::empty()),
+        ),
+        (
+            WEnum::Value(ContentPurpose::Url),
+            WEnum::Value(ContentHint::empty()),
+        ),
+    ] {
+        let mut kb = Keyboard::new();
+        kb.im_event(Activate);
+        kb.im_event(SurroundingText {
+            text: "fixture".into(),
+            cursor: 7,
+            anchor: 7,
+        });
+        kb.im_event(ContentType { purpose, hint });
+        kb.im_event(Done);
+        kb.im_event(Done);
+        assert!(kb.ime.pending.surrounding_text.is_empty());
+        kb.assert_direct(&[F, 57]);
+    }
+    for before in [Some("GTK"), None] {
+        let mut kb = Keyboard::new();
+        kb.im_event(Activate);
+        if let Some(text) = before {
+            kb.im_event(SurroundingText {
+                text: text.into(),
+                cursor: 3,
+                anchor: 3,
+            });
+        }
+        kb.content_type(ContentPurpose::Normal, ContentHint::empty());
+        kb.im_event(Done);
+        kb.im_event(Done);
+        let daemon = serve(&mut kb, 1, move |input| {
+            assert!(!input.evidence.temporary_preedit);
+            assert_eq!(input.evidence.confirmed_before.as_deref(), before);
+            serde_json::json!({"action": {"type": "pass_through", "mode_badge": ""}})
+        });
+        kb.queue_pair(F);
+        kb.ime.drain_keyboard(&kb.qh);
+        daemon.join().unwrap();
+        assert_eq!(kb.events(), [Key(F, Pressed), Key(F, Released)]);
+        assert!(kb.im_requests.is_empty());
+    }
+}
+
+#[test]
+fn delivery_terminal_purpose_keeps_echo_and_noecho_local() {
+    use zwp_input_method_v2::Event::*;
+    for echo in [false, true] {
+        let mut kb = Keyboard::new();
+        kb.im_event(Activate);
+        kb.content_type(ContentPurpose::Terminal, ContentHint::empty());
+        kb.im_event(Done);
+        if echo {
+            kb.echo("prompt", 6, 6);
+        }
+        kb.assert_direct(&[49, 23, 35, 30, 24, 57]);
+        assert!(kb.ime.pending.surrounding_text.is_empty());
+        assert!(kb.ime.edit_evidence().request().confirmed_before.is_none());
+
+        // An explicit normal field in a new activation still gets full input.
+        kb.im_event(Activate);
+        kb.content_type(ContentPurpose::Normal, ContentHint::empty());
+        kb.echo("", 0, 0);
+        let daemon = serve(&mut kb, 1, |input| {
+            assert_eq!(input.evidence.confirmed_before.as_deref(), Some(""));
+            assert!(!input.evidence.temporary_preedit);
+            preview("f")
+        });
+        kb.queue_pair(F);
+        kb.ime.drain_keyboard(&kb.qh);
+        daemon.join().unwrap();
+        assert_eq!(kb.ime.preedit_text, "f");
+    }
+}
+
+#[test]
+fn delivery_activation_requests_type_once() {
+    use zwp_input_method_v2::Event::*;
+    for purpose in [ContentPurpose::Normal, ContentPurpose::Password] {
+        let mut kb = Keyboard::new();
+        kb.im_event(Activate);
+        kb.im_event(Done);
+        kb.im_event(Done);
+        assert!(kb.events().is_empty());
+        assert_eq!(kb.im_requests, [("commit", 1u32.to_ne_bytes().to_vec())]);
+        kb.im_requests.clear();
+        kb.content_type(purpose, ContentHint::empty());
+        kb.im_event(Done);
+        if purpose == ContentPurpose::Password {
+            kb.assert_direct(&[F]);
+        } else {
+            // The tracker may still be catching up with the new window.
+            assert!(!kb.ime.chromium_client);
+            let daemon = serve(&mut kb, 1, |input| {
+                assert!(input.evidence.temporary_preedit);
+                preview("f")
+            });
+            kb.queue_pair(F);
+            kb.ime.drain_keyboard(&kb.qh);
+            daemon.join().unwrap();
+            assert!(kb.events().is_empty());
+            assert_eq!(kb.ime.preedit_text, "f");
+            assert_eq!(
+                kb.im_requests.iter().map(|r| r.0).collect::<Vec<_>>(),
+                ["set_preedit_string", "commit"]
+            );
+        }
+    }
+}
+
+#[test]
+fn delivery_late_type_cannot_upgrade_captured_keys() {
+    use zwp_input_method_v2::Event::*;
+    for (private, queued) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut kb = Keyboard::new();
+        kb.im_event(Activate);
+        if private {
+            kb.content_type(ContentPurpose::Password, ContentHint::empty());
+        }
+        kb.im_event(Done);
+        assert!(kb.events().is_empty());
+        kb.im_requests.clear();
+        if !queued {
+            kb.assert_direct(&[49]);
+        }
+        kb.content_type(ContentPurpose::Normal, ContentHint::empty());
+        if queued {
+            // Ordinary type is only pending. Dispatch follows the Done.
+            kb.queue_pair(49);
+        }
+        kb.im_event(Done);
+        if queued {
+            kb.ime.drain_keyboard(&kb.qh);
+            assert_eq!(kb.events(), [Key(49, Pressed), Key(49, Released)]);
+        }
+        kb.assert_direct(&[23, 57]);
+        kb.echo("fixture", 7, 7);
+        let daemon = serve(&mut kb, 1, |input| {
+            assert!(input.evidence.confirmed_before.is_none());
+            assert!(input.evidence.temporary_preedit);
+            preview("f")
+        });
+        kb.queue_pair(F);
+        kb.ime.drain_keyboard(&kb.qh);
+        daemon.join().unwrap();
+        assert!(kb.events().is_empty());
+        assert_eq!(kb.ime.preedit_text, "f");
+    }
+}
+
+#[test]
+fn delivery_key_before_activation_done_stays_out_of_later_evidence() {
+    use zwp_input_method_v2::Event::*;
+    let mut kb = Keyboard::new();
+    kb.im_event(Activate);
+    kb.content_type(ContentPurpose::Normal, ContentHint::empty());
+    kb.queue_pair(49);
+    kb.im_event(Done);
+    kb.ime.drain_keyboard(&kb.qh);
+    assert_eq!(kb.events(), [Key(49, Pressed), Key(49, Released)]);
+    kb.echo("fixture", 7, 7);
+    assert!(kb.ime.edit_evidence().request().confirmed_before.is_none());
+    assert!(kb.ime.pending.surrounding_text.is_empty());
+}
+
+#[test]
+fn delivery_redacted_context_preserves_selection_safety_and_revokes_old_echo() {
+    use zwp_input_method_v2::Event::*;
+    for private in [true, false] {
+        let mut kb = Keyboard::new();
+        kb.echo("previous", 8, 8);
+        if !private {
+            kb.im_event(Activate);
+        }
+        kb.im_event(SurroundingText {
+            text: "fixture".into(),
+            cursor: 7,
+            anchor: 3,
+        });
+        if private {
+            // Two updates can arrive before the compositor's next Done.
+            kb.content_type(ContentPurpose::Password, ContentHint::empty());
+        } else {
+            kb.im_event(Done);
+        }
+        kb.content_type(ContentPurpose::Normal, ContentHint::empty());
+        kb.im_event(Done);
+        assert!(kb.ime.edit_evidence().request().confirmed_before.is_none());
+        assert!(kb.ime.pending.unsafe_cursor());
+        assert!(kb.events().is_empty());
+        kb.im_requests.clear();
+        kb.assert_direct(&[F, 57]);
+        kb.echo("fixture", 3, 3);
+        assert!(!kb.ime.pending.unsafe_cursor());
+        assert!(kb.ime.pending.surrounding_text.is_empty());
+    }
+}
+
+#[test]
+fn delivery_unclassified_blocks_voice_and_updates() {
+    use zwp_input_method_v2::Event::*;
+    let mut kb = Keyboard::new();
+    kb.ime.voice.config.enabled = true;
+    kb.ime.voice.config.hotkey = "F8".to_owned().try_into().unwrap();
+    kb.ime.voice.reset(Phase::Confirm("fixture".into()));
+    kb.im_event(Activate);
+    kb.im_event(Done);
+    assert!(matches!(kb.ime.voice.phase, Phase::Idle));
+    assert!(kb.events().is_empty());
+    kb.im_requests.clear();
+    kb.assert_direct(&[66, LEFT_ALT, ENTER]);
+    kb.ime.voice.start_at = Some(Instant::now());
+    kb.ime.voice_timer(Instant::now(), &kb.qh);
+    assert!(matches!(kb.ime.voice.phase, Phase::Idle));
+    kb.ime.handle_push_response(
+        DaemonResponse::AsyncUpdate {
+            revision: kb.ime.last_revision,
+            preedit: "late".into(),
+            candidates: vec![],
+            selected_index: 0,
+            mode_badge: String::new(),
+        },
+        &kb.qh,
+    );
+    assert!(kb.events().is_empty());
+    assert!(kb.im_requests.is_empty());
+    assert!(kb.ime.preedit_text.is_empty());
+}
+
+#[test]
 fn delivery_password_discards_context_and_never_sends_a_key() {
     use zwp_input_method_v2::Event::*;
     let mut kb = Keyboard::new();
@@ -728,7 +1058,7 @@ fn delivery_password_discards_context_and_never_sends_a_key() {
         anchor: 7,
     });
     kb.im_event(Done);
-    assert!(kb.ime.is_password);
+    assert_eq!(kb.ime.field, Field::Private);
     assert!(kb.ime.pending.surrounding_text.is_empty());
     assert!(
         kb.ime
@@ -941,17 +1271,17 @@ fn consumed_alt_chords_keep_alt_private_until_a_real_app_shortcut() {
 
 #[test]
 fn left_alt_stays_native_outside_chromium_text_input() {
-    for (active, chromium, password, address) in [
-        (false, true, false, false),
-        (true, false, false, false),
-        (true, true, true, false),
-        (true, true, false, true),
+    for (active, chromium, field) in [
+        (false, true, Field::Ordinary),
+        (true, false, Field::Ordinary),
+        (true, true, Field::Private),
+        (true, true, Field::Address),
+        (true, true, Field::Unclassified),
     ] {
         let mut kb = Keyboard::new();
         kb.ime.active = active;
         kb.ime.chromium_client = chromium;
-        kb.ime.is_password = password;
-        kb.ime.is_address = address;
+        kb.ime.field = field;
         kb.key(LEFT_ALT, Pressed);
         assert_eq!(kb.events(), [Key(LEFT_ALT, Pressed), Mods(kb.alt)]);
         kb.key(LEFT_ALT, Released);

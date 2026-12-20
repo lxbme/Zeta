@@ -48,6 +48,38 @@ use crate::popup::{PopupContent, PopupRenderer};
 const EVDEV_KEY_BACKSPACE: u32 = 14;
 const EVDEV_KEY_LEFT_ALT: u32 = 56;
 
+// The protocol defaults to Normal when no content_type arrives. Some clients
+// omit that event even for password fields, so require an explicit report.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Field {
+    #[default]
+    Unclassified,
+    Ordinary,
+    Private,
+    Address,
+    Terminal,
+}
+
+impl Field {
+    fn classify(purpose: WEnum<ContentPurpose>, hint: WEnum<ContentHint>) -> Self {
+        if !matches!(hint, WEnum::Value(_))
+            || u32::from(hint) & (ContentHint::HiddenText | ContentHint::SensitiveData).bits() != 0
+        {
+            return Self::Private;
+        }
+        match purpose {
+            WEnum::Unknown(_) | WEnum::Value(ContentPurpose::Password | ContentPurpose::Pin) => {
+                Self::Private
+            }
+            WEnum::Value(ContentPurpose::Email | ContentPurpose::Url) => Self::Address,
+            // A terminal can use the same purpose for shell commands and
+            // no-echo password prompts. Wayland does not report PTY echo.
+            WEnum::Value(ContentPurpose::Terminal) => Self::Terminal,
+            WEnum::Value(_) => Self::Ordinary,
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 struct PendingImState {
     active: bool,
@@ -58,12 +90,29 @@ struct PendingImState {
     fresh_surrounding: bool,
     external_change: bool,
     activated: bool,
-    is_password: bool,
-    is_address: bool,
+    field: Field,
+    restricted_since_done: bool,
+    // A later ordinary report can enable preedit. Its surrounding text can
+    // still contain previously private input until a new activation.
+    hide_context: bool,
+    hidden_unsafe_cursor: bool,
 }
 
 impl PendingImState {
+    fn hide_surrounding(&mut self) {
+        self.hidden_unsafe_cursor = self.unsafe_cursor();
+        self.hide_context = true;
+        self.surrounding_text = String::new();
+        self.surrounding_cursor = 0;
+        self.surrounding_anchor = 0;
+        self.has_surrounding = false;
+        self.fresh_surrounding = false;
+    }
+
     fn unsafe_cursor(&self) -> bool {
+        if self.hide_context {
+            return self.hidden_unsafe_cursor;
+        }
         self.has_surrounding
             && !delivery::safe_cursor(
                 &self.surrounding_text,
@@ -154,8 +203,7 @@ pub struct WaylandImeState {
     preedit_text: String,
     deferred_raw: Option<String>,
     has_active_preedit: bool,
-    is_password: bool,
-    is_address: bool,
+    field: Field,
     last_mode_badge: String,
     last_revision: u64,
 
@@ -212,8 +260,7 @@ impl WaylandImeState {
             preedit_text: String::new(),
             deferred_raw: None,
             has_active_preedit: false,
-            is_password: false,
-            is_address: false,
+            field: Field::Unclassified,
             last_mode_badge: "流".to_string(),
             last_revision: 0,
             xkb_ctx: xkb::Context::new(xkb::CONTEXT_NO_FLAGS),
@@ -262,7 +309,7 @@ impl WaylandImeState {
     pub fn cleanup(&mut self) {
         self.finish_uncertain("shutdown");
         self.hide_popup();
-        if self.active && self.has_active_preedit {
+        if self.active && !self.restricted() && self.has_active_preedit {
             if let Some(ref im) = self.im {
                 im.set_preedit_string(String::new(), 0, 0);
                 im.commit(self.serial);
@@ -341,7 +388,7 @@ impl WaylandImeState {
             }
             return;
         }
-        if !self.active || self.is_password || self.is_address {
+        if !self.active || self.restricted() {
             return;
         }
         match resp {
@@ -400,7 +447,7 @@ impl WaylandImeState {
                 if !self.dispatch_im(true) || revision != self.last_revision {
                     return;
                 }
-                let evidence = self.delivery.evidence(self.chromium_client).request();
+                let evidence = self.edit_evidence().request();
                 let before = evidence.confirmed_before.as_deref();
                 let Some(bytes) = self.atomic_delete_bytes(before, delete_before_chars) else {
                     return;
@@ -431,7 +478,7 @@ impl WaylandImeState {
         let Some(mut queue) = self.im_queue.take() else {
             // A nested call during dispatch cannot establish a fresh serial.
             // Leave any pending raw text to the outermost synchronization.
-            return self.active && !self.is_password && !self.is_address;
+            return self.active && !self.restricted();
         };
         let epoch = self.focus_epoch;
         let mut result = if sync {
@@ -463,7 +510,7 @@ impl WaylandImeState {
         } else {
             self.drain_keyboard(&handle);
         }
-        self.focus_epoch == epoch && self.active && !self.is_password && !self.is_address
+        self.focus_epoch == epoch && self.active && !self.restricted()
     }
 
     fn commit_preedit(&mut self, preedit: &str, cursor: usize) -> bool {
@@ -617,7 +664,15 @@ impl WaylandImeState {
     }
 
     fn restricted(&self) -> bool {
-        self.is_password || self.is_address || self.pending.is_password || self.pending.is_address
+        self.field != Field::Ordinary
+            || self.pending.field != Field::Ordinary
+            || self.pending.restricted_since_done
+            || self.pending.activated
+    }
+
+    fn edit_evidence(&self) -> Evidence {
+        self.delivery
+            .evidence(self.chromium_client || self.pending.hide_context)
     }
 
     /// Wayland exposes no handle for delivering a delayed key to a widget
@@ -641,9 +696,9 @@ impl WaylandImeState {
                 .queue_receipt(self.delivery.reject(edit.id.clone()));
         }
         if same_widget {
-            // The widget just switched to a private or address mode. Its
+            // The widget just switched to a restricted mode. Its
             // physical press still belongs here, but cannot go through IME.
-            self.forward_app_press(time, keycode);
+            self.forward_restricted(time, keycode);
         } else if self.target_epoch != target {
             self.cancel_press(keycode);
         } else {
@@ -676,7 +731,7 @@ impl WaylandImeState {
         let Some(im) = &self.im else {
             return SendStatus::Rejected;
         };
-        if !self.active || self.is_password || self.is_address {
+        if !self.active || self.restricted() {
             return SendStatus::Rejected;
         }
         if bytes > 0 {
@@ -747,6 +802,25 @@ impl WaylandImeState {
         }
     }
 
+    fn continues_word(key: &KeyEvent) -> bool {
+        !key.modifiers.has_non_shift()
+            && (key.keyval == keysym::BACKSPACE
+                || key
+                    .as_ascii_char()
+                    .is_some_and(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '\'' | '_' | '-')))
+    }
+
+    fn forward_restricted(&mut self, time: u32, evdev_key: u32) {
+        // Retain only whether a literal word is in progress. A subsequent
+        // ordinary report must not make a suffix independently convertible.
+        let sym = self.keyval_for_evdev(evdev_key);
+        if !keysym::is_modifier(sym) {
+            self.bypass_word =
+                Self::continues_word(&KeyEvent::special(sym, self.current_modifiers()));
+        }
+        self.forward_app_press(time, evdev_key);
+    }
+
     /// Forward the actual press once and keep a bypassed word together.
     fn bypass_key(&mut self, key: &KeyEvent, time: u32, evdev_key: u32) {
         self.last_revision = u64::MAX;
@@ -757,11 +831,7 @@ impl WaylandImeState {
             // later successful request must not resume that stale buffer.
             self.focus_epoch = self.delivery.invalidate_composition();
         }
-        self.bypass_word = !key.modifiers.has_non_shift()
-            && (key.keyval == keysym::BACKSPACE
-                || key.as_ascii_char().is_some_and(|ch| {
-                    ch.is_ascii_alphanumeric() || matches!(ch, '\'' | '_' | '-')
-                }));
+        self.bypass_word = Self::continues_word(key);
         self.delivery.bypassed(key);
         self.forward_app_press(time, evdev_key);
     }
@@ -819,7 +889,7 @@ impl WaylandImeState {
             }
         }
 
-        let evidence = self.delivery.evidence(self.chromium_client);
+        let evidence = self.edit_evidence();
         let reply = self.client.verified_key(
             &self.session_id,
             self.focus_epoch,
@@ -975,13 +1045,15 @@ impl WaylandImeState {
     ) {
         match state {
             WEnum::Value(KeyState::Pressed) => {
+                if self.restricted() {
+                    self.forward_restricted(time, evdev_key);
+                    return;
+                }
                 // Electron treats a lone Alt as a menu toggle. Keep it private
                 // until we know whether Zeta or the application owns the chord.
                 if evdev_key == EVDEV_KEY_LEFT_ALT
                     && self.active
                     && self.chromium_client
-                    && !self.is_password
-                    && !self.is_address
                     && self.keyval_for_evdev(evdev_key) == xkb::keysyms::KEY_Alt_L
                     && self.current_modifiers() == KeyModifiers::none()
                 {
@@ -996,7 +1068,7 @@ impl WaylandImeState {
                 }
                 let target = self.target_epoch;
                 self.process_key_press(evdev_key, time, false, qh);
-                if self.target_epoch != target || self.should_exit {
+                if self.target_epoch != target || self.should_exit || self.restricted() {
                     return;
                 }
                 if !self.popup.is_visible() {
@@ -1193,7 +1265,15 @@ impl Dispatch<ZwpInputMethodV2, ()> for WaylandImeState {
                 cursor,
                 anchor,
             } => {
-                if !state.pending.active || state.pending.is_password || state.pending.is_address {
+                if !state.pending.active {
+                    return;
+                }
+                if state.pending.hide_context {
+                    // Even after a type change, never expose this widget's
+                    // earlier text as evidence. Still honor unsafe selections.
+                    state.pending.hidden_unsafe_cursor =
+                        !delivery::safe_cursor(&text, cursor as usize, anchor as usize);
+                    state.voice_changed_context(false);
                     return;
                 }
                 if state.pending.surrounding_text != text
@@ -1212,20 +1292,11 @@ impl Dispatch<ZwpInputMethodV2, ()> for WaylandImeState {
                 state.pending.external_change = cause != WEnum::Value(ChangeCause::InputMethod);
             }
             zwp_input_method_v2::Event::ContentType { purpose, hint } => {
-                state.pending.is_address = matches!(
-                    purpose,
-                    WEnum::Value(ContentPurpose::Email | ContentPurpose::Url)
-                );
-                state.pending.is_password = matches!(
-                    purpose,
-                    WEnum::Value(ContentPurpose::Password | ContentPurpose::Pin)
-                ) || u32::from(hint)
-                    & (ContentHint::HiddenText | ContentHint::SensitiveData).bits()
-                    != 0;
-                if state.pending.is_password || state.pending.is_address {
-                    state.pending.surrounding_text.clear();
-                    state.pending.has_surrounding = false;
-                    state.pending.fresh_surrounding = false;
+                state.pending.field = Field::classify(purpose, hint);
+                if state.pending.field != Field::Ordinary {
+                    state.active_repeat = None;
+                    state.pending.restricted_since_done = true;
+                    state.pending.hide_surrounding();
                     state.cancel_voice();
                 }
             }
@@ -1233,19 +1304,33 @@ impl Dispatch<ZwpInputMethodV2, ()> for WaylandImeState {
                 state.serial = state.serial.wrapping_add(1);
                 let was_active = state.active;
                 let activated = std::mem::take(&mut state.pending.activated);
-                let changed_type = state.is_address != state.pending.is_address
-                    || state.is_password != state.pending.is_password;
+                // A restriction followed by Normal in the same batch still
+                // revokes the old public echo, even if the final type matches.
+                let restricted = std::mem::take(&mut state.pending.restricted_since_done);
+                let changed_type = state.field != state.pending.field
+                    || (restricted && state.field == Field::Ordinary);
                 if changed_type && was_active && !activated && state.pending.active {
                     // Do not commit from inside Done. A later Done can
                     // supersede its serial or designate a different widget.
-                    if state.has_active_preedit && !state.is_password && !state.is_address {
+                    if state.has_active_preedit && state.field == Field::Ordinary {
                         state.deferred_raw = Some(std::mem::take(&mut state.preedit_text));
                     }
+                    let literal_word = state.field != Field::Ordinary && state.bypass_word;
                     state.reset_context();
+                    state.bypass_word = literal_word;
                 }
                 state.active = state.pending.active;
-                state.is_address = state.pending.is_address;
-                state.is_password = state.pending.is_password;
+                state.field = state.pending.field;
+                if state.active && state.field == Field::Unclassified {
+                    state.pending.hide_surrounding();
+                    state.cancel_voice();
+                    if activated && let Some(im) = &state.im {
+                        // Electron may wait for a text-input done before
+                        // sending content_type. Acknowledge activation once,
+                        // without a string, preedit, deletion or any input.
+                        im.commit(state.serial);
+                    }
+                }
                 // Done alone can be a preedit/caret update. Only a genuinely
                 // new surrounding_text event may resolve an outstanding edit.
                 let fresh = std::mem::take(&mut state.pending.fresh_surrounding);
@@ -1290,7 +1375,7 @@ impl Dispatch<ZwpInputMethodV2, ()> for WaylandImeState {
                         session_id: state.session_id.clone(),
                         app_class: String::new(),
                         app_title: String::new(),
-                        is_password: state.is_password,
+                        is_password: state.field == Field::Private,
                     });
                     state.chromium_client = matches!(
                         focus,
@@ -1330,9 +1415,24 @@ impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for WaylandImeState {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        let restricted = state.restricted();
+        if restricted
+            && state.pending.active
+            && matches!(
+                event,
+                zwp_input_method_keyboard_grab_v2::Event::Key {
+                    state: WEnum::Value(KeyState::Pressed),
+                    ..
+                }
+            )
+        {
+            // A press can precede the very first Done. Its eventual echo
+            // remains private even when that Done classifies the field.
+            state.pending.hide_surrounding();
+        }
         state.keyboard_events.push_back(GrabEvent {
             target: state.target_epoch,
-            restricted: state.restricted(),
+            restricted,
             event,
         });
     }
@@ -1359,7 +1459,7 @@ impl WaylandImeState {
                     continue;
                 }
                 if restricted || self.restricted() {
-                    self.forward_app_press(time, key);
+                    self.forward_restricted(time, key);
                     continue;
                 }
             }
