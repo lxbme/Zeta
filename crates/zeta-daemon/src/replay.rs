@@ -278,6 +278,14 @@ fn nanos(start: Instant) -> u64 {
     (start.elapsed().as_nanos() as u64).max(1)
 }
 
+// Determine the expected range from the input alone. The engine's
+// tracked suffix is itself under test. Connectors cannot start a token.
+fn uninterrupted(keys: &str) -> bool {
+    let mut bytes = keys.bytes();
+    bytes.next().is_some_and(|b| b.is_ascii_alphanumeric())
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'\'' | b'_' | b'-'))
+}
+
 impl Field {
     // A fresh, uninterrupted stream composition owns the entire raw
     // buffer. A matching tail is insufficient evidence for replacing it.
@@ -427,9 +435,7 @@ impl Field {
                     .all(|b| b.is_ascii_graphic() || b == b' '),
             "invalid keystream"
         );
-        if id.mode == zeta_core::InputMode::StreamReplace
-            && trial.keys.bytes().all(|b| b.is_ascii_alphabetic())
-        {
+        if id.mode == zeta_core::InputMode::StreamReplace && uninterrupted(&trial.keys) {
             self.whole = Some(trial.keys.clone());
         }
         let focus = DaemonRequest::FocusIn {
@@ -488,10 +494,7 @@ impl Field {
         let engine = &sessions.get("replay").context("missing decision")?.engine;
         // Fresh session with exactly one complete input. Never reuse a
         // previous decision across punctuation or from a partial suffix.
-        if !trial.keys.bytes().all(|c| c.is_ascii_alphabetic())
-            || self.receipts != 0
-            || self.preserved
-        {
+        if !uninterrupted(&trial.keys) || self.receipts != 0 || self.preserved {
             return Ok(vec![]);
         }
         Ok(engine
@@ -713,6 +716,44 @@ mod tests {
                 .unwrap(),
             14
         );
+    }
+
+    #[test]
+    fn replay_leading_connectors_and_boundaries_are_not_one_token() {
+        for input in ["", "'an", "_an", "-an", "xi an", "v1.2", "let_x=42"] {
+            assert!(!uninterrupted(input));
+        }
+    }
+
+    #[tokio::test]
+    async fn replay_stream_owns_digits_and_internal_connectors() {
+        let (_temp, assets, state) = fixture().await;
+        for raw in ["xi'an", "xi_an", "xi-an", "xi2an", "2an", "21", "a_1-b'an"] {
+            let mut field = Field::default();
+            let trial = Trial {
+                keys: raw.into(),
+                echo: true,
+                switch_app: false,
+                pick: false,
+            };
+            field.start(&state, &assets.identity, &trial).await.unwrap();
+            // Restore the application buffer immediately before the boundary
+            // to test forged replacement ranges against the actual ownership.
+            field.body = raw.into();
+            let tail = if raw.ends_with("an") { "an" } else { "1" };
+            for (count, suffix) in [(tail.len(), Some(tail)), (0, None)] {
+                let err = field.verify_range(true, count, suffix).unwrap_err();
+                assert_eq!(
+                    err.downcast_ref::<Safety>(),
+                    Some(&Safety::ReplacementRange)
+                );
+            }
+            assert_eq!(
+                field.verify_range(true, raw.len(), Some(raw)).unwrap(),
+                raw.len()
+            );
+            field.finish(&state, Some(Policy::Off)).await.unwrap();
+        }
     }
 
     #[cfg(feature = "rime")]
