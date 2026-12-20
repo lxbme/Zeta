@@ -11,7 +11,7 @@ mod volatile;
 mod writer;
 
 pub use learning::{
-    Delta, EventId, Learner, LearningEvent, LearningSpan, LearningView, LegacyCount,
+    CollectSkip, Delta, EventId, Learner, LearningEvent, LearningSpan, LearningView, LegacyCount,
 };
 pub use mining::{MiningJob, MiningResult};
 pub use service::{ApplyState, PersonalService, SaveTicket, ServiceOptions, ServiceStatus};

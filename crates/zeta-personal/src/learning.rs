@@ -10,7 +10,7 @@ use zeta_engine::{
 };
 
 use crate::mining::{Miner, MiningJob, MiningResult, PromotionEnd, Token};
-use crate::{Batch, Flags, Mutation, Snapshot, StoreError, StoreResult};
+use crate::{Batch, Flags, Mutation, Receipt, Snapshot, StoreError, StoreResult};
 
 const WINDOW: u64 = 30 * 60;
 const MAX_EVENTS: usize = 256;
@@ -20,6 +20,15 @@ const MAX_SPANS: usize = 512;
 /// These IDs belong to one learner lifetime and never enter storage.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct EventId(pub u64);
+
+/// Why a collection needed no new write, decided on the admission snapshot.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CollectSkip {
+    Stale,
+    /// The retained word was visible through this receipt. It may still be
+    /// pending on disk, so callers must compare it with the saved watermark.
+    AlreadyRetained(Receipt),
+}
 
 /// One confirmed composition in path order. Align selected syllables and
 /// changed ranges before constructing this list. Never pass whole sentence
@@ -918,16 +927,28 @@ impl Learner {
     /// Deliberate collection. A picker must provide its original view. A
     /// management-page entry can use the view at the start of the operation.
     pub fn collect(&mut self, view: &LearningView, key: LexemeKey) -> Delta {
+        self.collect_checked(view, None, key)
+            .unwrap_or_else(|_| Delta::ignored())
+    }
+
+    pub(crate) fn collect_checked(
+        &mut self,
+        view: &LearningView,
+        original: Option<&LexemeKey>,
+        key: LexemeKey,
+    ) -> Result<Delta, CollectSkip> {
+        let forgotten = |k: &LexemeKey| view.snapshot.barrier(k) != self.snapshot.barrier(k);
         if !self.current(view)
             || !aligned(&key)
-            || view.snapshot.barrier(&key) != self.snapshot.barrier(&key)
+            || forgotten(&key)
+            || original.is_some_and(|source| source != &key && forgotten(source))
         {
-            return Delta::ignored();
+            return Err(CollectSkip::Stale);
         }
         if self.snapshot.entry(&key).is_some_and(|e| e.flags.retained) {
-            return Delta::ignored();
+            return Err(CollectSkip::AlreadyRetained(self.snapshot.meta().receipt()));
         }
-        self.clone().delta(
+        Ok(self.clone().delta(
             true,
             vec![Mutation::Word {
                 key,
@@ -940,7 +961,7 @@ impl Learner {
                 },
             }],
             None,
-        )
+        ))
     }
 
     pub fn forget(&mut self, key: LexemeKey) -> Delta {

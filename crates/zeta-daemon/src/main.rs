@@ -1531,7 +1531,7 @@ async fn personal_action(
     command: PersonalCommand,
     reply: &mut PersonalReply,
 ) -> PersonalResult {
-    use zeta_personal::ApplyState;
+    use zeta_personal::{ApplyState, CollectSkip};
     use PersonalResult::{AlreadyRetained, Invalid, Pending, Rejected, Saved, Stale, Unsaved};
     let mut wait = true;
     let admission = match command {
@@ -1591,13 +1591,7 @@ async fn personal_action(
                 let Some(original) = entry.engine.collection_key() else {
                     return Stale;
                 };
-                let origin = view.snapshot();
-                let current = service.snapshot();
-                // Expire a forgotten offer even if the user trimmed its range.
-                // collect() additionally checks the final key at admission.
-                if origin.meta().generation != current.meta().generation
-                    || origin.barrier(&original) != current.barrier(&original)
-                    || id.daemon_epoch != state.daemon_epoch
+                if id.daemon_epoch != state.daemon_epoch
                     || id.revision != entry.engine.revision()
                     || id.composition_id != entry.engine.composition().id()
                     || &personal_key(&original) != offer
@@ -1607,17 +1601,16 @@ async fn personal_action(
                     return Stale;
                 }
                 wait = false;
-                service.collect(view, word.clone())
+                service.collect_checked(view, Some(&original), word)
             } else {
-                service.collect(&service.view(), word.clone())
+                service.collect_checked(&service.view(), None, word)
             };
-            if admission == ApplyState::Ignored {
-                let snapshot = service.snapshot();
-                if snapshot.entry(&word).is_some_and(|e| e.flags.retained) {
-                    // A duplicate has no new ticket. The entry version is a
-                    // per-key counter, so only a saved snapshot is proof.
+            match admission {
+                Ok(state) => state,
+                Err(CollectSkip::Stale) => return Stale,
+                Err(CollectSkip::AlreadyRetained(observed)) => {
                     let status = service.status();
-                    return if status.saved.seq >= snapshot.meta().seq {
+                    return if status.saved.seq >= observed.seq {
                         AlreadyRetained
                     } else if status.save_error.is_some() {
                         Unsaved
@@ -1626,7 +1619,6 @@ async fn personal_action(
                     };
                 }
             }
-            admission
         }
     };
     match service.poll(admission) {

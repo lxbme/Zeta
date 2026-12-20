@@ -1,6 +1,7 @@
 //! One service per local user. Only admitted transitions change the immutable
 //! views. The writer reports durability and never publishes a replacement view.
 use std::collections::{BTreeMap, VecDeque};
+use std::convert::Infallible;
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -9,8 +10,8 @@ use zeta_engine::{LexemeKey, SnapshotId};
 
 use crate::writer::Writer;
 use crate::{
-    Batch, Delta, EventId, Learner, LearningEvent, LearningStore, LearningView, LegacyCount,
-    MiningJob, Mutation, Receipt, Snapshot, StoreError, StoreResult,
+    Batch, CollectSkip, Delta, EventId, Learner, LearningEvent, LearningStore, LearningView,
+    LegacyCount, MiningJob, Mutation, Receipt, Snapshot, StoreError, StoreResult,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -136,14 +137,21 @@ impl Core {
     }
 
     fn update(&self, prepare: impl FnOnce(&mut Learner) -> Delta) -> ApplyState {
+        let Ok(state) = self.try_update(|l| Ok::<_, Infallible>(prepare(l)));
+        state
+    }
+
+    fn try_update<E>(
+        &self,
+        prepare: impl FnOnce(&mut Learner) -> Result<Delta, E>,
+    ) -> Result<ApplyState, E> {
         let mut front = self.front.lock().unwrap();
         if front.closing {
-            return ApplyState::Rejected(StoreError::Io);
+            return Ok(ApplyState::Rejected(StoreError::Io));
         }
         self.work.lock().unwrap().started += 1;
         let mut next = (*self.learner()).clone();
-        let delta = prepare(&mut next);
-        let state = self.admit(&mut front, next, delta);
+        let state = prepare(&mut next).map(|delta| self.admit(&mut front, next, delta));
         self.work.lock().unwrap().completed += 1;
         self.settled.notify_all();
         state
@@ -386,7 +394,21 @@ impl PersonalService {
     }
 
     pub fn collect(&self, origin: &LearningView, key: LexemeKey) -> ApplyState {
-        self.core.update(|l| l.collect(origin, key))
+        self.collect_checked(origin, None, key)
+            .unwrap_or(ApplyState::Ignored)
+    }
+
+    /// A picker must pass the full original offer even if the user selected
+    /// a subrange or edited its reading. Management uses None. Both deletion
+    /// barriers and duplicate status are checked under the same admission lock.
+    pub fn collect_checked(
+        &self,
+        origin: &LearningView,
+        original: Option<&LexemeKey>,
+        key: LexemeKey,
+    ) -> Result<ApplyState, CollectSkip> {
+        self.core
+            .try_update(|l| l.collect_checked(origin, original, key))
     }
 
     pub fn forget(&self, key: LexemeKey) -> ApplyState {

@@ -430,6 +430,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn personal_expired_subrange_is_not_an_already_retained_duplicate() {
+        let state = native_daemon(InputMode::StreamReplace);
+        let picker = select_menu(&state, InputMode::StreamReplace).await;
+        let key = chinese("你", &["ni"]);
+        let action = PersonalCommand::Collect {
+            key: key.clone(),
+            picker: Some(picker.id),
+        };
+        assert!(matches!(
+            manage(&state, action.clone()).await.result,
+            PersonalResult::Pending | PersonalResult::Saved
+        ));
+        let service = state.learning.service.as_ref().unwrap();
+        service.flush().unwrap();
+        assert_eq!(
+            manage(&state, action.clone()).await.result,
+            PersonalResult::AlreadyRetained
+        );
+
+        // The full candidate is unchanged, but another client has removed
+        // and re-taught the selected prefix since the picker opened.
+        let forget = PersonalCommand::Forget { key: key.clone() };
+        assert_eq!(manage(&state, forget).await.result, PersonalResult::Saved);
+        let teach = PersonalCommand::Collect { key, picker: None };
+        assert_eq!(manage(&state, teach).await.result, PersonalResult::Saved);
+        let before = service.snapshot().meta().receipt();
+        assert_eq!(manage(&state, action).await.result, PersonalResult::Stale);
+        assert_eq!(service.snapshot().meta().receipt(), before);
+    }
+
+    #[tokio::test]
     async fn personal_failed_save_retry_does_not_clear_again() {
         use std::sync::atomic::{AtomicBool, Ordering};
         use zeta_personal::*;

@@ -6,9 +6,10 @@ use std::time::Duration;
 use tempfile::tempdir;
 use zeta_engine::{Bundle, DecodeInput, Decoder, Lang, LexemeKey, Manifest, PersonalView, compile};
 use zeta_personal::{
-    ApplyState, Batch, Cursor, EventId, Exchange, LearningEvent, LearningSpan, LearningStore,
-    LegacyCount, Mutation, Page, PersonalService, Receipt, Reply, ServiceOptions, Snapshot,
-    SqliteStore, StoreConfig, StoreError, StoreResult, SyncError, VolatileStore, open_store,
+    ApplyState, Batch, CollectSkip, Cursor, EventId, Exchange, LearningEvent, LearningSpan,
+    LearningStore, LegacyCount, Mutation, Page, PersonalService, Receipt, Reply, ServiceOptions,
+    Snapshot, SqliteStore, StoreConfig, StoreError, StoreResult, SyncError, VolatileStore,
+    open_store,
 };
 
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -104,6 +105,54 @@ fn delete_race() {
     let reopened = SqliteStore::open(&path).unwrap().load().unwrap();
     assert_eq!(reopened.entry(&k), None);
     assert_ne!(reopened.barrier(&k), 0);
+}
+
+#[test]
+fn personal_forget_between_picker_validation_and_subrange_admission() {
+    let service = PersonalService::new(Box::new(VolatileStore::new().unwrap())).unwrap();
+    let original = name();
+    let prefix = LexemeKey::new(Lang::Chinese, &["lin"], "林").unwrap();
+    let view = service.view();
+    // Freeze the picker just after reading the latest published snapshot.
+    // A second connection can forget the source while the first connection
+    // still owns its session lock. No sleep or scheduler ordering is needed.
+    let checked = service.snapshot();
+    assert_eq!(
+        view.snapshot().barrier(&original),
+        checked.barrier(&original)
+    );
+    let deletion = std::thread::scope(|scope| {
+        scope
+            .spawn(|| service.forget(original.clone()))
+            .join()
+            .unwrap()
+    });
+    assert!(deletion.accepted());
+    assert_ne!(
+        checked.barrier(&original),
+        service.snapshot().barrier(&original)
+    );
+    assert_eq!(
+        checked.barrier(&prefix),
+        service.snapshot().barrier(&prefix)
+    );
+    let result = service.collect_checked(&view, Some(&original), prefix.clone());
+    assert_eq!(result, Err(CollectSkip::Stale));
+    assert!(service.snapshot().entry(&prefix).is_none());
+    service.checkpoint(TIMEOUT).unwrap();
+    assert_eq!(service.status().saved.seq, 1);
+
+    // The same prefix is valid on a fresh offer. Even when already retained,
+    // the expired original must never be acknowledged as a duplicate.
+    let fresh = service.view();
+    let collect = |origin| service.collect_checked(origin, Some(&original), prefix.clone());
+    let receipt = service.save(collect(&fresh).unwrap()).unwrap();
+    assert_eq!(collect(&fresh), Err(CollectSkip::AlreadyRetained(receipt)));
+    assert_eq!(collect(&view), Err(CollectSkip::Stale));
+    service.set_paused(true);
+    assert_eq!(collect(&fresh), Err(CollectSkip::Stale));
+    service.checkpoint(TIMEOUT).unwrap();
+    assert_eq!(service.status().saved, receipt);
 }
 
 #[test]
