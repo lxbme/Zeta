@@ -18,6 +18,12 @@ pub(crate) struct EditLedger {
 }
 
 impl EditLedger {
+    pub(crate) fn pending_commit(&self) -> bool {
+        self.recent
+            .iter()
+            .any(|d| d.outcome.is_none() && matches!(d.reply.action, EngineAction::Commit { .. }))
+    }
+
     pub(crate) fn invalidate_focus(&mut self) {
         // Legacy focus notifications have no epoch and may be repeated.
         // Invalidate the last observed target only once.
@@ -655,6 +661,139 @@ mod tests {
             DaemonResponse::EditReply(edit) => edit,
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[cfg(unix)]
+    async fn subscribe(
+        state: &Arc<DaemonState>,
+        id: &str,
+    ) -> (
+        BufReader<AsyncIpcStream>,
+        tokio::task::JoinHandle<Result<()>>,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sub.sock");
+        let mut listener = AsyncIpcListener::bind(&path).unwrap();
+        let mut stream = AsyncIpcStream::connect(&path).await.unwrap();
+        let handler = tokio::spawn(handle_connection(
+            listener.accept().await.unwrap(),
+            state.clone(),
+        ));
+        let sub = DaemonRequest::Subscribe {
+            session_id: id.to_owned(),
+        };
+        let mut line = serde_json::to_vec(&sub).unwrap();
+        line.push(b'\n');
+        stream.write_all(&line).await.unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut response = String::new();
+        reader.read_line(&mut response).await.unwrap();
+        assert!(matches!(
+            serde_json::from_str(&response).unwrap(),
+            DaemonResponse::Ok { .. }
+        ));
+        (reader, handler)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn edit_v1_reap_preserves_composition_and_replay_with_or_without_subscription() {
+        for mode in [InputMode::StreamReplace, InputMode::PreeditPopup] {
+            for subscribed in [false, true] {
+                let state = native_daemon(mode);
+                let mut sub = if subscribed {
+                    Some(subscribe(&state, "ime").await)
+                } else {
+                    None
+                };
+                send(&state, key(1, 'n', Some(""))).await;
+                let second = key(2, 'i', Some("n"));
+                let displayed = send(&state, second.clone()).await;
+                state
+                    .sessions
+                    .lock()
+                    .await
+                    .get_mut("ime")
+                    .unwrap()
+                    .last_active -= SESSION_IDLE_TTL + Duration::from_secs(1);
+                assert_eq!(state.reap_stale_sessions().await, 0);
+                if let Some((_, handler)) = sub.take() {
+                    handler.abort();
+                    sub = Some(subscribe(&state, "ime").await);
+                }
+                let before = state.telemetry.snapshot(0, 0.0).total_keystrokes;
+                assert_eq!(send(&state, second).await, displayed);
+                assert_eq!(state.telemetry.snapshot(0, 0.0).total_keystrokes, before);
+                for (i, ch) in "hao".chars().enumerate() {
+                    let reply = send(&state, key(3 + i as u64, ch, Some(&"nihao"[..i + 2]))).await;
+                    assert_eq!(
+                        state.sessions.lock().await["ime"].engine.active_raw(),
+                        &"nihao"[..i + 3]
+                    );
+                    if mode == InputMode::PreeditPopup {
+                        assert!(
+                            matches!(reply.action, EngineAction::UpdatePreedit { ref preedit, .. }
+                                         if preedit == &"nihao"[..i+3])
+                        );
+                    }
+                }
+                let original = send(&state, key(6, ' ', Some("nihao"))).await;
+                assert!(
+                    matches!(original.action, EngineAction::Commit {ref text, ..} if text == "你好")
+                );
+                if let Some((_, handler)) = sub {
+                    handler.abort();
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn edit_v1_reap_capacity_only_reclaims_idle_entries() {
+        let state = native_daemon(InputMode::PreeditPopup);
+        let first = send(&state, key(1, 'n', None)).await;
+        let mut idle = key(1, ' ', None);
+        idle.session_id = "idle".into();
+        send(&state, idle).await;
+        for i in 1..MAX_ACTIVE_SESSIONS {
+            let mut input = key(1, 'n', None);
+            input.session_id = format!("busy-{i}");
+            send(&state, input).await;
+        }
+        state.reap_stale_sessions().await;
+        {
+            let sessions = state.sessions.lock().await;
+            assert_eq!(sessions.len(), MAX_ACTIVE_SESSIONS);
+            assert!(!sessions.contains_key("idle"));
+        }
+        let mut extra = key(1, 'x', None);
+        extra.session_id = "extra".into();
+        rejected(&state, extra.clone()).await;
+        assert_eq!(send(&state, key(1, 'n', None)).await, first);
+        let reply = send(&state, key(2, 'i', None)).await;
+        assert!(
+            matches!(reply.action, EngineAction::UpdatePreedit {ref preedit, ..} if preedit == "ni")
+        );
+        let commit = send(&state, key(3, ' ', Some(""))).await;
+        rejected(&state, extra.clone()).await;
+        confirm(&state, &commit, Outcome::Applied).await;
+        send(&state, extra).await;
+        {
+            let sessions = state.sessions.lock().await;
+            assert_eq!(sessions.len(), MAX_ACTIVE_SESSIONS);
+            assert!(!sessions.contains_key("ime"));
+        }
+        let mut finish = key(2, ' ', Some(""));
+        finish.session_id = "extra".into();
+        send(&state, finish).await;
+        state
+            .sessions
+            .lock()
+            .await
+            .get_mut("extra")
+            .unwrap()
+            .last_active -= SESSION_IDLE_TTL + Duration::from_secs(1);
+        assert_eq!(state.reap_stale_sessions().await, 1);
     }
 
     #[tokio::test]

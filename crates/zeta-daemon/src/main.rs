@@ -96,7 +96,25 @@ struct SessionEntry {
     last_key: Instant,
 }
 
+impl Drop for SessionEntry {
+    fn drop(&mut self) {
+        for task in [self.pending_llm.take(), self.pending_semantic.take()]
+            .into_iter()
+            .flatten()
+        {
+            task.abort();
+        }
+    }
+}
+
 impl SessionEntry {
+    fn reclaimable(&self) -> bool {
+        // A live preedit may be held only in this session. An interrupted
+        // stream also needs its suffix guard until the next boundary.
+        self.engine.decoder_idle()
+            && (!self.edits.pending_commit() || self.last_active.elapsed() > SESSION_IDLE_TTL)
+    }
+
     fn deliver_semantic(
         &mut self,
         suggestion: zeta_core::SemanticSuggestion,
@@ -770,40 +788,38 @@ impl DaemonState {
         }
     }
 
+    /// All three admission paths share the limit under the session lock.
+    /// An overloaded client can fall back locally without disrupting a word
+    /// that another client already started, including during resubscription.
+    fn session_for<'a>(
+        &self,
+        sessions: &'a mut HashMap<String, SessionEntry>,
+        id: String,
+        cfg: &ZetaConfig,
+        lex: &Arc<EnglishLexicon>,
+    ) -> Option<&'a mut SessionEntry> {
+        if sessions.len() >= MAX_ACTIVE_SESSIONS && !sessions.contains_key(&id) {
+            let oldest = sessions
+                .iter()
+                .filter(|(_, entry)| entry.reclaimable())
+                .min_by_key(|(_, entry)| entry.last_active)
+                .map(|(id, _)| id.clone())?;
+            sessions.remove(&oldest);
+        }
+        Some(
+            sessions
+                .entry(id)
+                .or_insert_with(|| self.create_session_entry(cfg, lex)),
+        )
+    }
+
     async fn reap_stale_sessions(&self) -> usize {
         let mut sessions = self.sessions.lock().await;
         let before = sessions.len();
         sessions.retain(|_, entry| {
-            let keep = entry.last_active.elapsed() <= SESSION_IDLE_TTL;
-            if !keep {
-                if let Some(h) = entry.pending_llm.take() {
-                    h.abort();
-                }
-                if let Some(h) = entry.pending_semantic.take() {
-                    h.abort();
-                }
-            }
-            keep
+            entry.last_active.elapsed() <= SESSION_IDLE_TTL || !entry.reclaimable()
         });
-        while sessions.len() > MAX_ACTIVE_SESSIONS {
-            let oldest = sessions
-                .iter()
-                .min_by_key(|(_, e)| e.last_active)
-                .map(|(k, _)| k.clone());
-            if let Some(key) = oldest {
-                if let Some(mut removed) = sessions.remove(&key) {
-                    if let Some(h) = removed.pending_llm.take() {
-                        h.abort();
-                    }
-                    if let Some(h) = removed.pending_semantic.take() {
-                        h.abort();
-                    }
-                }
-            } else {
-                break;
-            }
-        }
-        before.saturating_sub(sessions.len())
+        before - sessions.len()
     }
 
     async fn run_doctor(&self) -> DoctorReport {
@@ -1358,9 +1374,9 @@ async fn handle_connection(stream: AsyncIpcStream, state: Arc<DaemonState>) -> R
                         (rt.config.clone(), rt.lexicon.clone())
                     };
                     let mut sessions = state.sessions.lock().await;
-                    let entry = sessions
-                        .entry(session_id.clone())
-                        .or_insert_with(|| state.create_session_entry(&cfg, &lex));
+                    let entry = state
+                        .session_for(&mut sessions, session_id, &cfg, &lex)
+                        .context("session capacity reached")?;
                     entry.last_active = Instant::now();
                     let _ = tx.send(DaemonResponse::VoiceSettings { config: cfg.voice });
                     entry.push_tx = Some(tx);
@@ -1957,14 +1973,7 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
         }
         DaemonRequest::CloseSession { session_id } => {
             let mut sessions = state.sessions.lock().await;
-            if let Some(mut removed) = sessions.remove(&session_id) {
-                if let Some(h) = removed.pending_llm.take() {
-                    h.abort();
-                }
-                if let Some(h) = removed.pending_semantic.take() {
-                    h.abort();
-                }
-            }
+            sessions.remove(&session_id);
             DaemonResponse::OK
         }
         DaemonRequest::FocusIn {
@@ -1985,9 +1994,11 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
                 (rt.config.clone(), rt.lexicon.clone())
             };
             let mut sessions = state.sessions.lock().await;
-            let entry = sessions
-                .entry(session_id)
-                .or_insert_with(|| state.create_session_entry(&cfg, &lex));
+            let Some(entry) = state.session_for(&mut sessions, session_id, &cfg, &lex) else {
+                return DaemonResponse::Error {
+                    message: "session capacity reached".into(),
+                };
+            };
             entry.last_active = Instant::now();
             if let Some(handle) = entry.pending_llm.take() {
                 handle.abort();
@@ -2125,9 +2136,12 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
 
             {
                 let mut sessions = state.sessions.lock().await;
-                let entry = sessions
-                    .entry(session_id.clone())
-                    .or_insert_with(|| state.create_session_entry(&cfg, &lex));
+                let Some(entry) = state.session_for(&mut sessions, session_id.clone(), &cfg, &lex)
+                else {
+                    return DaemonResponse::Error {
+                        message: "session capacity reached".into(),
+                    };
+                };
                 if let Some(input) = &verified {
                     if entry.engine.is_password_field() {
                         return DaemonResponse::Error {
