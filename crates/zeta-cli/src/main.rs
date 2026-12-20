@@ -472,6 +472,26 @@ async fn send_daemon_request(
         .with_context(|| format!("communicating with zeta-daemon at {}", path.display()))
 }
 
+/// Preserve offline legacy administration only for a missing daemon.
+/// Never replay a refused or possibly completed mutation against a local DB.
+async fn legacy_admin(config: &ZetaConfig, req: &DaemonRequest) -> Result<Option<DaemonResponse>> {
+    match send_daemon_request(config, None, req).await {
+        Ok(DaemonResponse::Error { message }) => anyhow::bail!("{message}"),
+        Ok(response) => Ok(Some(response)),
+        Err(error)
+            if error.downcast_ref::<std::io::Error>().is_some_and(|e| {
+                matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                )
+            }) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 async fn cmd_memory(config: &ZetaConfig, action: MemoryCmd) -> Result<()> {
     let db_path = config.resolved_memory_db_path();
     match action {
@@ -508,34 +528,13 @@ async fn cmd_memory(config: &ZetaConfig, action: MemoryCmd) -> Result<()> {
             }
         }
         MemoryCmd::List { limit, json } => {
-            if let Ok(DaemonResponse::MemoryList { entries }) =
-                send_daemon_request(config, None, &DaemonRequest::ListMemory { limit }).await
-            {
-                if json {
-                    println!("{}", serde_json::to_string_pretty(&entries)?);
-                    return Ok(());
-                }
-                if entries.is_empty() {
-                    println!("Memory DB ({}) is empty.", db_path.display());
-                } else {
-                    println!("Memory DB: {}", db_path.display());
-                    for e in entries {
-                        println!(
-                            "  [{}/{}] {:?} -> {:?} ({:?}, count={})",
-                            e.app_category,
-                            e.sub_mode,
-                            e.raw_input,
-                            e.preferred_text,
-                            e.preferred_lang,
-                            e.count
-                        );
-                    }
-                }
-                return Ok(());
-            }
-            let entries = MemoryStore::open_legacy(&db_path)?.list_entries(limit)?;
-            if json {
-                let dtos: Vec<_> = entries
+            let entries = match legacy_admin(config, &DaemonRequest::ListMemory { limit }).await? {
+                Some(DaemonResponse::MemoryList { entries }) => entries,
+                Some(_) => anyhow::bail!("unexpected legacy memory response"),
+                None => MemoryStore::open_legacy_if_present(&db_path)?
+                    .map(|db| db.list_entries(limit))
+                    .transpose()?
+                    .unwrap_or_default()
                     .into_iter()
                     .map(|e| zeta_protocol::MemoryEntryDto {
                         app_category: e.app_category,
@@ -546,8 +545,10 @@ async fn cmd_memory(config: &ZetaConfig, action: MemoryCmd) -> Result<()> {
                         count: e.count,
                         updated_at: e.updated_at,
                     })
-                    .collect();
-                println!("{}", serde_json::to_string_pretty(&dtos)?);
+                    .collect(),
+            };
+            if json {
+                println!("{}", serde_json::to_string_pretty(&entries)?);
                 return Ok(());
             }
             if entries.is_empty() {
@@ -568,22 +569,26 @@ async fn cmd_memory(config: &ZetaConfig, action: MemoryCmd) -> Result<()> {
             }
         }
         MemoryCmd::Forget { raw } => {
-            let n = match send_daemon_request(
-                config,
-                None,
-                &DaemonRequest::ForgetMemory { raw: raw.clone() },
-            )
-            .await
+            let n = match legacy_admin(config, &DaemonRequest::ForgetMemory { raw: raw.clone() })
+                .await?
             {
-                Ok(DaemonResponse::MemoryModified { deleted }) => deleted,
-                _ => MemoryStore::open_legacy(&db_path)?.forget(&raw)?,
+                Some(DaemonResponse::MemoryModified { deleted }) => deleted,
+                Some(_) => anyhow::bail!("unexpected legacy memory response"),
+                None => MemoryStore::open_legacy_if_present(&db_path)?
+                    .map(|db| db.forget(&raw))
+                    .transpose()?
+                    .unwrap_or(0),
             };
             println!("Deleted {n} memory entry(s) for {:?}.", raw);
         }
         MemoryCmd::Clear => {
-            let n = match send_daemon_request(config, None, &DaemonRequest::ClearMemory).await {
-                Ok(DaemonResponse::MemoryModified { deleted }) => deleted,
-                _ => MemoryStore::open_legacy(&db_path)?.clear_all()?,
+            let n = match legacy_admin(config, &DaemonRequest::ClearMemory).await? {
+                Some(DaemonResponse::MemoryModified { deleted }) => deleted,
+                Some(_) => anyhow::bail!("unexpected legacy memory response"),
+                None => MemoryStore::open_legacy_if_present(&db_path)?
+                    .map(|db| db.clear_all())
+                    .transpose()?
+                    .unwrap_or(0),
             };
             println!("Cleared {n} memory entry(s) from {}.", db_path.display());
         }
@@ -1649,5 +1654,86 @@ mod native_tests {
         cfg.general.rime_shared_data_dir = dir.path().join("missing");
         assert!(OfflineDecoder::load(&cfg, false).is_err());
         assert_eq!(OfflineDecoder::load(&cfg, true).unwrap().name(), "mock");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn migration_legacy_admin_daemon_errors_never_trigger_local_fallback() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = ZetaConfig::default();
+        cfg.general.socket_path = Some(dir.path().join("admin.sock"));
+        cfg.general.memory_db_path = Some(dir.path().join("old.db"));
+        let db = MemoryStore::open(&cfg.resolved_memory_db_path()).unwrap();
+        db.record_correction(
+            zeta_core::AppCategory::ChatWriting,
+            zeta_core::SubMode::BilingualAuto,
+            "pr",
+            "PR",
+            zeta_core::CandidateLang::English,
+        )
+        .unwrap();
+        let mut listener =
+            zeta_protocol::ipc::AsyncIpcListener::bind(&cfg.resolved_socket_path()).unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..3 {
+                let mut reader = tokio::io::BufReader::new(listener.accept().await.unwrap());
+                reader.read_line(&mut String::new()).await.unwrap();
+                let mut bytes = serde_json::to_vec(&DaemonResponse::Error {
+                    message: "legacy unavailable".into(),
+                })
+                .unwrap();
+                bytes.push(b'\n');
+                reader.get_mut().write_all(&bytes).await.unwrap();
+            }
+            listener.cleanup();
+        });
+        for cmd in [
+            MemoryCmd::List {
+                limit: 10,
+                json: true,
+            },
+            MemoryCmd::Forget { raw: "pr".into() },
+            MemoryCmd::Clear,
+        ] {
+            assert!(
+                cmd_memory(&cfg, cmd)
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("legacy unavailable")
+            );
+        }
+        server.await.unwrap();
+        assert_eq!(db.list_entries(10).unwrap().len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn migration_legacy_admin_offline_distinguishes_missing_and_invalid() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = ZetaConfig::default();
+        cfg.general.socket_path = Some(dir.path().join("absent.sock"));
+        let path = dir.path().join("old.db");
+        cfg.general.memory_db_path = Some(path.clone());
+        cmd_memory(&cfg, MemoryCmd::Clear).await.unwrap();
+        assert!(!path.exists());
+        std::fs::write(&path, b"invalid").unwrap();
+        assert!(cmd_memory(&cfg, MemoryCmd::Clear).await.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"invalid");
+        std::fs::remove_file(&path).unwrap();
+        let db = MemoryStore::open(&path).unwrap();
+        db.record_correction(
+            zeta_core::AppCategory::ChatWriting,
+            zeta_core::SubMode::BilingualAuto,
+            "pr",
+            "PR",
+            zeta_core::CandidateLang::English,
+        )
+        .unwrap();
+        cmd_memory(&cfg, MemoryCmd::Forget { raw: "pr".into() })
+            .await
+            .unwrap();
+        assert!(db.list_entries(10).unwrap().is_empty());
     }
 }

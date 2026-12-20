@@ -111,6 +111,16 @@ impl MemoryStore {
         Ok(store)
     }
 
+    /// Only a missing path is an empty profile. A broken link, denial or
+    /// unsupported schema must be reported to the administrator.
+    pub fn open_legacy_if_present(path: &Path) -> Result<Option<Self>> {
+        match path.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+            Ok(_) => Self::open_legacy(path).map(Some),
+        }
+    }
+
     fn read_only(path: &Path) -> rusqlite::Result<Connection> {
         Connection::open_with_flags(
             path,
@@ -135,20 +145,24 @@ impl MemoryStore {
         )?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
-            let lang: String = row.get(4)?;
-            let preferred_lang = CandidateLang::from_str_lossy(&lang);
-            anyhow::ensure!(preferred_lang.as_str() == lang, "invalid legacy language");
-            visit(MemoryRecord {
-                app_category: row.get(0)?,
-                sub_mode: row.get(1)?,
-                raw_input: row.get(2)?,
-                preferred_text: row.get(3)?,
-                preferred_lang,
-                count: row.get(5)?,
-                updated_at: row.get(6)?,
-            })?;
+            visit(Self::record(row)?)?;
         }
         Ok(())
+    }
+
+    fn record(row: &rusqlite::Row<'_>) -> Result<MemoryRecord> {
+        let lang: String = row.get(4)?;
+        let preferred_lang = CandidateLang::from_str_lossy(&lang);
+        anyhow::ensure!(preferred_lang.as_str() == lang, "invalid legacy language");
+        Ok(MemoryRecord {
+            app_category: row.get(0)?,
+            sub_mode: row.get(1)?,
+            raw_input: row.get(2)?,
+            preferred_text: row.get(3)?,
+            preferred_lang,
+            count: row.get(5)?,
+            updated_at: row.get(6)?,
+        })
     }
 
     fn index_preferences(&self) -> Result<()> {
@@ -323,57 +337,59 @@ impl MemoryStore {
     }
 
     pub fn list_entries(&self, limit: usize) -> Result<Vec<MemoryRecord>> {
-        let conn = self.conn.lock().unwrap();
+        if let Some(path) = &self.read_only_path {
+            Self::list(&Self::read_only(path)?, limit)
+        } else {
+            Self::list(&self.conn.lock().unwrap(), limit)
+        }
+    }
+
+    fn list(conn: &Connection, limit: usize) -> Result<Vec<MemoryRecord>> {
         let mut stmt = conn.prepare(
             "SELECT app_category, sub_mode, raw_input, preferred_text, preferred_lang, count, updated_at
              FROM corrections
              ORDER BY updated_at DESC
              LIMIT ?1",
         )?;
-        let rows = stmt.query_map(params![limit as i64], |row| {
-            let lang: String = row.get(4)?;
-            Ok(MemoryRecord {
-                app_category: row.get(0)?,
-                sub_mode: row.get(1)?,
-                raw_input: row.get(2)?,
-                preferred_text: row.get(3)?,
-                preferred_lang: CandidateLang::from_str_lossy(&lang),
-                count: row.get(5)?,
-                updated_at: row.get(6)?,
-            })
-        })?;
+        let mut rows = stmt.query(params![limit as i64])?;
         let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
+        while let Some(row) = rows.next()? {
+            out.push(Self::record(row)?);
         }
         Ok(out)
     }
 
     /// Only an explicit legacy administration command may change the old file.
     fn delete(&self, raw: Option<String>) -> Result<usize> {
-        let conn = self.conn.lock().unwrap();
-        let write;
+        let mut conn = self.conn.lock().unwrap();
+        let mut write;
         let db = if let Some(path) = self.read_only_path.as_ref() {
             write = Connection::open_with_flags(
                 path,
                 OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
             )?;
-            &write
+            &mut write
         } else {
-            &*conn
+            &mut *conn
         };
-        if let Some(raw) = raw {
-            let n = db.execute("DELETE FROM corrections WHERE raw_input = ?1", [&raw])?;
-            self.preferences
-                .write()
-                .unwrap()
-                .retain(|(_, key), _| key != &raw);
-            Ok(n)
-        } else {
-            let n = db.execute("DELETE FROM corrections", [])?;
-            self.preferences.write().unwrap().clear();
-            Ok(n)
+        let tx = db.transaction()?;
+        if self.read_only_path.is_some() {
+            // The current file may have replaced the verified startup DB.
+            // Validate and mutate the very same snapshot.
+            Self::scan(&tx, |_| Ok(()))?;
         }
+        let n = match &raw {
+            Some(raw) => tx.execute("DELETE FROM corrections WHERE raw_input = ?1", [raw])?,
+            None => tx.execute("DELETE FROM corrections", [])?,
+        };
+        tx.commit()?;
+        let mut index = self.preferences.write().unwrap();
+        if let Some(raw) = raw {
+            index.retain(|(_, key), _| key != &raw);
+        } else {
+            index.clear();
+        }
+        Ok(n)
     }
 
     pub fn forget(&self, raw_input: &str) -> Result<usize> {
@@ -466,5 +482,61 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), original);
         assert_eq!(legacy.forget("pr").unwrap(), 1);
         assert!(read().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn migration_legacy_admin_uses_current_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.db");
+        let seed = |raw: &str| {
+            let db = MemoryStore::open(&path).unwrap();
+            db.record_correction(
+                AppCategory::ChatWriting,
+                SubMode::BilingualAuto,
+                raw,
+                "PR",
+                CandidateLang::English,
+            )
+            .unwrap();
+        };
+        seed("old");
+        let legacy = MemoryStore::open_legacy(&path).unwrap();
+        std::fs::rename(&path, dir.path().join("retired.db")).unwrap();
+        seed("new");
+        assert_eq!(legacy.list_entries(10).unwrap()[0].raw_input, "new");
+        assert_eq!(legacy.forget("new").unwrap(), 1);
+        assert!(legacy.list_entries(10).unwrap().is_empty());
+        assert_eq!(
+            MemoryStore::open_legacy(&dir.path().join("retired.db"))
+                .unwrap()
+                .list_entries(10)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn migration_legacy_unknown_language_is_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.db");
+        let writable = MemoryStore::open(&path).unwrap();
+        let db = MemoryStore::open_legacy(&path).unwrap();
+        writable.conn.lock().unwrap().execute("INSERT INTO corrections VALUES('chat_writing','bilingual_auto','pr','PR','unknown',1,1)",[]).unwrap();
+        assert!(MemoryStore::open_legacy(&path).is_err());
+        assert!(db.list_entries(10).is_err());
+        assert!(db.forget("pr").is_err());
+        assert!(db.clear_all().is_err());
+        assert_eq!(
+            writable
+                .conn
+                .lock()
+                .unwrap()
+                .query_row("SELECT count(*) FROM corrections", [], |row| row
+                    .get::<_, u32>(0))
+                .unwrap(),
+            1
+        );
     }
 }

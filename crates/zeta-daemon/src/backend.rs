@@ -7,10 +7,10 @@ use zeta_core::{
     CandidateLang, DecoderKind, MemoryEntry, PinyinEngine,
     hybrid::{RimeMatches, RimeView},
 };
-use zeta_engine::Bundle;
-use zeta_personal::LearningView;
+use zeta_engine::{Bundle, Lang, LexemeKey, SYLLABLES};
+use zeta_personal::{LearningView, Snapshot};
 
-use crate::migration::exact_words;
+use crate::migration::{canonical_spelling, exact_words};
 
 pub(crate) struct Assets<'a> {
     pub dictionary: Option<&'a Arc<Bundle>>,
@@ -55,6 +55,57 @@ pub(crate) struct Compatibility {
     pub view: Arc<LearningView>,
 }
 
+/// A deleted key may no longer occur in either lexical index. Check all
+/// possible exact readings of the old spelling against durable barriers.
+/// This check can only veto a bias. It never teaches or chooses a reading.
+fn forgotten(snapshot: &Snapshot, raw: &str, lang: Lang, text: &str) -> bool {
+    if !snapshot.has_barriers() {
+        return false;
+    }
+    if raw.len() > 256 {
+        return true;
+    }
+    let Some(raw) = canonical_spelling(raw) else {
+        return false;
+    };
+    fn visit(
+        snapshot: &Snapshot,
+        raw: &str,
+        lang: Lang,
+        text: &str,
+        reading: &mut Vec<&'static str>,
+        budget: &mut usize,
+    ) -> bool {
+        if raw.is_empty() {
+            return LexemeKey::new(lang, reading, text).is_ok_and(|k| snapshot.barrier(&k) != 0);
+        }
+        for end in 1..=raw.len().min(6) {
+            let Ok(id) = SYLLABLES.binary_search(&&raw[..end]) else {
+                continue;
+            };
+            if *budget == 0 {
+                return true;
+            }
+            *budget -= 1;
+            reading.push(SYLLABLES[id]);
+            if visit(
+                snapshot,
+                raw[end..].trim_start_matches('\''),
+                lang,
+                text,
+                reading,
+                budget,
+            ) {
+                return true;
+            }
+            reading.pop();
+        }
+        false
+    }
+    let mut budget = 4096;
+    visit(snapshot, &raw, lang, text, &mut Vec::new(), &mut budget)
+}
+
 impl RimeView for Compatibility {
     fn lookup(&self, raw: &str, legacy: Option<MemoryEntry>) -> RimeMatches {
         let snapshot = self.view.snapshot();
@@ -74,17 +125,17 @@ impl RimeView for Compatibility {
                 return false;
             }
             if entry.preferred_lang != CandidateLang::Chinese {
-                return !entry.preferred_text.chars().all(zeta_core::context::is_han);
+                return !entry.preferred_text.chars().all(zeta_core::context::is_han)
+                    && !forgotten(&snapshot, raw, Lang::English, &entry.preferred_text);
             }
-            if snapshot.meta().legacy_suppressed() {
-                return false;
-            }
-            match unique.get(&entry.preferred_text) {
-                Some(Some((key, _))) => snapshot.entry(key).is_none() && snapshot.barrier(key) == 0,
-                // A profile without a dictionary can still use its original
-                // preferences until there might be a forgotten lexical key.
-                _ => snapshot.meta().seq == 0,
-            }
+            !snapshot.meta().legacy_suppressed()
+                && !forgotten(&snapshot, raw, Lang::Chinese, &entry.preferred_text)
+                && !unique
+                    .get(&entry.preferred_text)
+                    .is_some_and(|item| match item {
+                        Some((key, _)) => snapshot.entry(key).is_some(),
+                        None => true, // Competing readings cannot establish a unique bias.
+                    })
         });
         RimeMatches {
             legacy,

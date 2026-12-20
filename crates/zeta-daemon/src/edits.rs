@@ -1753,4 +1753,130 @@ mod tests {
             }
         }
     }
+
+    fn old_word(state: &DaemonState, raw: &str, text: &str, lang: zeta_core::CandidateLang) {
+        for _ in 0..4 {
+            state
+                .memory
+                .record_correction(
+                    zeta_core::AppCategory::ChatWriting,
+                    zeta_core::SubMode::BilingualAuto,
+                    raw,
+                    text,
+                    lang,
+                )
+                .unwrap();
+        }
+    }
+
+    async fn old_choice(state: &Arc<DaemonState>, session: &str, raw: &str) -> String {
+        for (i, c) in raw.chars().chain([' ']).enumerate() {
+            let mut event = key(i as u64 + 1, c, Some(raw));
+            event.session_id = session.into();
+            let reply = send(state, event).await;
+            if c == ' ' {
+                return match reply.action {
+                    EngineAction::Commit { text, .. } => text.trim().to_owned(),
+                    EngineAction::PassThrough { .. } => raw.to_owned(),
+                    other => panic!("{other:?}"),
+                };
+            }
+        }
+        unreachable!()
+    }
+
+    #[tokio::test]
+    async fn migration_legacy_english_forget_survives_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("personal-v1.db");
+        let key = zeta_engine::LexemeKey::new(zeta_engine::Lang::English, &["li"], "Li").unwrap();
+        for initial in [true, false] {
+            let mut state = picker_state(false);
+            let service = zeta_personal::PersonalService::new(Box::new(
+                zeta_personal::SqliteStore::open(&path).unwrap(),
+            ))
+            .unwrap();
+            Arc::get_mut(&mut state).unwrap().learning = learning::Learning::new(service);
+            let service = state.learning.service.as_ref().unwrap();
+            old_word(&state, "li", "Li", zeta_core::CandidateLang::English);
+            old_word(&state, "pr", "PR", zeta_core::CandidateLang::English);
+            old_word(&state, "ma", "Ma", zeta_core::CandidateLang::English);
+            if initial {
+                assert_eq!(old_choice(&state, "old", "li").await, "Li");
+                service
+                    .save(service.collect(&service.view(), key.clone()))
+                    .unwrap();
+                service.save(service.forget(key.clone())).unwrap();
+            }
+            assert_ne!(old_choice(&state, "forgotten", "li").await, "Li");
+            assert_eq!(old_choice(&state, "other", "pr").await, "PR");
+            assert_eq!(old_choice(&state, "other-valid", "ma").await, "Ma");
+            service.shutdown().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn migration_legacy_without_package_uses_only_relevant_deletions() {
+        let state = picker_state(false);
+        state.runtime.write().await.dictionary = None;
+        seed_legacy(&state);
+        old_word(&state, "pr", "PR", zeta_core::CandidateLang::English);
+        let service = state.learning.service.as_ref().unwrap();
+        let picked = select_words(&state, InputMode::StreamReplace, "ni", &["拟"]).await;
+        confirm(&state, &picked, Outcome::Applied).await;
+        assert_eq!(old_choice(&state, "after-learning", "nihao").await, "拟好");
+        service.save(service.forget(homophone("你好"))).unwrap();
+        assert_eq!(
+            old_choice(&state, "after-unrelated-delete", "nihao").await,
+            "拟好"
+        );
+        service.save(service.forget(homophone("拟好"))).unwrap();
+        assert_eq!(old_choice(&state, "forgotten", "nihao").await, "你好");
+        assert_eq!(old_choice(&state, "english", "pr").await, "PR");
+        service.save(service.clear()).unwrap();
+        assert_eq!(old_choice(&state, "cleared", "pr").await, "pr");
+    }
+
+    #[tokio::test]
+    async fn migration_legacy_admin_unavailable_is_an_error() {
+        let mut state = daemon();
+        Arc::get_mut(&mut state).unwrap().legacy_error = Some(LegacyIssue::Unavailable(
+            "legacy database unreadable or invalid",
+        ));
+        for request in [
+            DaemonRequest::ListMemory { limit: 10 },
+            DaemonRequest::ForgetMemory { raw: "test".into() },
+            DaemonRequest::ClearMemory,
+        ] {
+            assert!(matches!(
+                dispatch_request(request, &state).await,
+                DaemonResponse::Error { .. }
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn migration_legacy_admin_missing_is_empty_until_profile_appears() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing.db");
+        let mut state = daemon();
+        let st = Arc::get_mut(&mut state).unwrap();
+        st.runtime.get_mut().config.general.memory_db_path = Some(path.clone());
+        st.legacy_error = Some(LegacyIssue::Missing);
+        assert!(
+            matches!(dispatch_request(DaemonRequest::ListMemory{limit:10},&state).await,
+            DaemonResponse::MemoryList{entries} if entries.is_empty())
+        );
+        assert!(matches!(
+            dispatch_request(DaemonRequest::ClearMemory, &state).await,
+            DaemonResponse::MemoryModified { deleted: 0 }
+        ));
+        assert!(!path.exists());
+        std::fs::write(&path, b"corrupt").unwrap();
+        assert!(matches!(
+            dispatch_request(DaemonRequest::ClearMemory, &state).await,
+            DaemonResponse::Error { .. }
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), b"corrupt");
+    }
 }

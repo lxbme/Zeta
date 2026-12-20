@@ -13,13 +13,7 @@ use zeta_protocol::MigrationCounts;
 
 type Matches = BTreeMap<LexemeKey, f32>;
 
-/// Search *all* canonical readings of an exact spelling. A short syllable
-/// may also start a longer one. Never stop at the highest ranked reading.
-pub(crate) fn exact_words(
-    raw: &str,
-    bundle: Option<&Bundle>,
-    view: &dyn PersonalView,
-) -> Option<Matches> {
+pub(crate) fn canonical_spelling(raw: &str) -> Option<String> {
     if raw.is_empty() || raw.len() > 256 {
         return None;
     }
@@ -30,6 +24,17 @@ pub(crate) fn exact_words(
     {
         return None;
     }
+    Some(raw)
+}
+
+/// Search *all* canonical readings of an exact spelling. A short syllable
+/// may also start a longer one. Never stop at the highest ranked reading.
+pub(crate) fn exact_words(
+    raw: &str,
+    bundle: Option<&Bundle>,
+    view: &dyn PersonalView,
+) -> Option<Matches> {
+    let raw = canonical_spelling(raw)?;
     let mut search = Search {
         bundle,
         view,

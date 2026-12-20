@@ -191,6 +191,21 @@ impl RuntimeBundle {
     }
 }
 
+#[derive(Clone, Copy)]
+enum LegacyIssue {
+    Missing,
+    Unavailable(&'static str),
+}
+
+impl LegacyIssue {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::Missing => "legacy database absent",
+            Self::Unavailable(reason) => reason,
+        }
+    }
+}
+
 struct DaemonState {
     learning: learning::Learning,
     daemon_epoch: u64,
@@ -199,7 +214,7 @@ struct DaemonState {
     pinyin: Arc<dyn PinyinEngine>,
     rime_assets: Option<(PathBuf, String)>,
     memory: Arc<MemoryStore>,
-    legacy_error: Option<&'static str>,
+    legacy_error: Option<LegacyIssue>,
     telemetry: Arc<TelemetryStore>,
     sidecar: Arc<ManagedLlamaSidecar>,
     assets: Arc<ManagedAssetInstaller>,
@@ -995,13 +1010,16 @@ impl DaemonState {
             } else {
                 CheckSeverity::Ok
             },
-            detail: self.legacy_error.map(str::to_owned).unwrap_or_else(|| {
-                format!(
-                    "{} entry(s) at {}",
-                    mem_count,
-                    cfg.resolved_memory_db_path().display()
-                )
-            }),
+            detail: self
+                .legacy_error
+                .map(|issue| issue.reason().to_owned())
+                .unwrap_or_else(|| {
+                    format!(
+                        "{} entry(s) at {}",
+                        mem_count,
+                        cfg.resolved_memory_db_path().display()
+                    )
+                }),
             hint: None,
         });
 
@@ -1158,19 +1176,17 @@ async fn main() -> Result<()> {
     let (memory, legacy_error) = if store.is_err() {
         (
             MemoryStore::open_in_memory()?,
-            Some("unsafe legacy database path"),
-        )
-    } else if !db_path.exists() {
-        (
-            MemoryStore::open_in_memory()?,
-            Some("legacy database absent"),
+            Some(LegacyIssue::Unavailable("unsafe legacy database path")),
         )
     } else {
-        match MemoryStore::open_legacy(&db_path) {
-            Ok(store) => (store, None),
+        match MemoryStore::open_legacy_if_present(&db_path) {
+            Ok(Some(store)) => (store, None),
+            Ok(None) => (MemoryStore::open_in_memory()?, Some(LegacyIssue::Missing)),
             Err(_) => (
                 MemoryStore::open_in_memory()?,
-                Some("legacy database unreadable or invalid"),
+                Some(LegacyIssue::Unavailable(
+                    "legacy database unreadable or invalid",
+                )),
             ),
         }
     };
@@ -1385,6 +1401,35 @@ async fn handle_connection(stream: AsyncIpcStream, state: Arc<DaemonState>) -> R
 }
 
 async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> DaemonResponse {
+    if let Some(issue) = state.legacy_error
+        && matches!(
+            req,
+            DaemonRequest::ListMemory { .. }
+                | DaemonRequest::ForgetMemory { .. }
+                | DaemonRequest::ClearMemory
+        )
+    {
+        return match issue {
+            LegacyIssue::Unavailable(reason) => DaemonResponse::Error {
+                message: reason.into(),
+            },
+            LegacyIssue::Missing => {
+                let path = state.runtime.read().await.config.resolved_memory_db_path();
+                if !matches!(path.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+                {
+                    DaemonResponse::Error {
+                        message: "legacy database changed, restart before managing it".into(),
+                    }
+                } else if matches!(req, DaemonRequest::ListMemory { .. }) {
+                    DaemonResponse::MemoryList {
+                        entries: Vec::new(),
+                    }
+                } else {
+                    DaemonResponse::MemoryModified { deleted: 0 }
+                }
+            }
+        };
+    }
     match req {
         DaemonRequest::Ping => {
             let rt = state.runtime.read().await;
@@ -1472,9 +1517,9 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
             report: state.run_doctor().await,
         },
         DaemonRequest::MigrateMemory { apply } => {
-            if let Some(reason) = state.legacy_error {
+            if let Some(issue) = state.legacy_error {
                 return DaemonResponse::Error {
-                    message: reason.into(),
+                    message: issue.reason().into(),
                 };
             }
             let Some(bundle) = state.runtime.read().await.dictionary.clone() else {

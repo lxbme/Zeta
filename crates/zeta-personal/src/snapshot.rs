@@ -136,6 +136,11 @@ impl Snapshot {
         self.pairs.get(left).into_iter().flat_map(BTreeMap::values)
     }
 
+    /// Skip compatibility reading checks when there have been no deletions.
+    pub fn has_barriers(&self) -> bool {
+        !self.barriers.is_empty()
+    }
+
     /// Pending work must match the originating store ID, generation and
     /// barrier *exactly* for each affected key (including both ends of links).
     /// An explicit re-teach does not erase the previous deletion barrier.
