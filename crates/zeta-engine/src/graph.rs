@@ -62,6 +62,13 @@ impl Edge {
         }
     }
 
+    pub fn text<'a>(&'a self, bundle: &'a Bundle) -> &'a str {
+        match &self.term {
+            Term::Literal(text, _) => text,
+            _ => self.key(bundle).expect("validated word edge").text(),
+        }
+    }
+
     pub fn literal(&self) -> Option<(&str, f32)> {
         match &self.term {
             Term::Literal(text, prior) => Some((text, *prior)),
@@ -111,7 +118,7 @@ impl Incoming {
         {
             if span.keys.end == end {
                 column.edges.push(Edge {
-                    from: anchor(&input.raw, span.keys.start),
+                    from: anchor(&input.raw, span.keys.start, literals.floor(span.keys.start))?,
                     term: bundle
                         .word_id(&span.key)
                         .map_or_else(|| Term::Personal(Box::new(span.key.clone())), Term::Base),

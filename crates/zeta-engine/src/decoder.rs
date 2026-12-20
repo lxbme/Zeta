@@ -471,6 +471,47 @@ impl Chart {
             })
     }
 
+    // A frequent corrected homograph can outrank an exact reading beyond
+    // the display limit. Compare retained exact histories without allocating
+    // or copying their paths. A different last word usually rules one out.
+    fn has_exact_surface(&self, bundle: &Bundle, input: &DecodeInput, surface: &str) -> bool {
+        let end = input.raw.len();
+        for (state, word) in self.columns[end].iter().enumerate() {
+            if word.traces[0].edit > 0. {
+                break;
+            }
+            if !surface.ends_with(word.edge.text(bundle)) {
+                continue;
+            }
+            'history: for rank in 0..word.traces.len() {
+                let mut back = Back { end, state, rank };
+                let mut remaining = surface;
+                let mut right = None;
+                while back.end > 0 {
+                    let edge = &self.state(back).edge;
+                    let text = edge.text(bundle);
+                    let left = mixed::language(edge.key(bundle), text);
+                    if mixed::space_between(left, right, input.auto_space_cjk_latin) {
+                        let Some(prefix) = remaining.strip_suffix(' ') else {
+                            continue 'history;
+                        };
+                        remaining = prefix;
+                    }
+                    let Some(prefix) = remaining.strip_suffix(text) else {
+                        continue 'history;
+                    };
+                    remaining = prefix;
+                    right = left;
+                    back = self.trace(back).previous;
+                }
+                if remaining.is_empty() {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     fn finish(&self, bundle: &Bundle, input: &DecodeInput) -> Vec<PathCandidate> {
         let end = input.raw.len();
         // Merge sorted lists lazily. Only a few of the possible width²
@@ -509,6 +550,9 @@ impl Chart {
             if !result
                 .iter()
                 .any(|p: &PathCandidate| p.text == candidate.text)
+                && (is_exact
+                    || exact.is_none()
+                    || !self.has_exact_surface(bundle, input, &candidate.text))
             {
                 result.push(candidate);
                 has_exact |= is_exact;
@@ -552,9 +596,7 @@ impl Chart {
                 edge.from + usize::from(key.is_some() && input.raw.as_bytes()[edge.from] == b'\'');
             segments.push(PathSegment {
                 keys: start..back.end,
-                text: key
-                    .map_or_else(|| edge.literal().unwrap().0, LexemeKey::text)
-                    .to_owned(),
+                text: edge.text(bundle).to_owned(),
                 key: key.cloned(),
                 correction: edge.correction,
                 source: edge.source,
@@ -563,7 +605,7 @@ impl Chart {
             back = trace.previous;
         }
         segments.reverse();
-        let text = mixed::render(&segments, input.auto_space_cjk_latin);
+        let text = mixed::render(&segments, input);
         if text == input.raw && input.fixed.is_empty() {
             return PathCandidate {
                 score,

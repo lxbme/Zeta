@@ -21,4 +21,4 @@ pub use key::{KeyError, Lang, LexemeKey};
 pub use mixed::LiteralSpan;
 pub use model::Model;
 pub use syllables::{SYLLABLES, SyllableId};
-pub use view::{EmptyView, PersonalHit, PersonalView};
+pub use view::{EmptyView, PersonalHit, PersonalView, SnapshotId};

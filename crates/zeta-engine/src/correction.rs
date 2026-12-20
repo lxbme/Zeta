@@ -120,10 +120,12 @@ pub(crate) fn incoming(
             _ => break,
         };
         let start = floor + offset;
-        let from = anchor(raw, start);
-        if i == 0 || (start > 0 && from == 0) {
+        if i == 0 {
             continue;
         }
+        let Some(from) = anchor(raw, start, floor) else {
+            continue;
+        };
         let typed = &buf[6 - i..];
         let spelling = std::str::from_utf8(typed).unwrap();
         let hits = EDITS.get(spelling).map_or(&[][..], Vec::as_slice);

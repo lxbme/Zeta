@@ -3,7 +3,7 @@
 
 use std::ops::Range;
 
-use crate::{DecodeInput, Lang, PathSegment};
+use crate::{DecodeInput, Lang, LexemeKey, PathSegment};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct LiteralSpan {
@@ -197,18 +197,39 @@ pub(crate) fn case_boundary(raw: &str) -> bool {
         .any(|w| w[0].is_ascii_lowercase() && w[1].is_ascii_uppercase())
 }
 
-pub(crate) fn render(segments: &[PathSegment], auto_space: bool) -> String {
+pub(crate) fn language(key: Option<&LexemeKey>, text: &str) -> Option<Lang> {
+    match key {
+        Some(key) => Some(key.lang()),
+        None if text == "'" || text.starts_with(punctuation) => None,
+        None => Some(Lang::English),
+    }
+}
+
+pub(crate) fn space_between(left: Option<Lang>, right: Option<Lang>, auto_space: bool) -> bool {
+    match (left, right) {
+        (Some(Lang::English), Some(Lang::English)) => true,
+        (Some(l), Some(r)) => auto_space && l != r,
+        _ => false,
+    }
+}
+
+pub(crate) fn render(segments: &[PathSegment], input: &DecodeInput) -> String {
+    // Technical fragments alone do not imply word breaks in an identifier.
+    if input.literals.is_empty()
+        && input.fixed.is_empty()
+        && case_boundary(&input.raw)
+        && !segments
+            .iter()
+            .any(|s| s.key.as_ref().is_some_and(|k| k.lang() == Lang::Chinese))
+    {
+        return input.raw.clone();
+    }
+    let auto_space = input.auto_space_cjk_latin;
     let mut output = String::new();
     let mut previous = None;
     for s in segments {
-        let language = match &s.key {
-            Some(key) => Some(key.lang()),
-            None if s.text.starts_with(punctuation) => None,
-            None => Some(Lang::English),
-        };
-        if let (Some(left), Some(right)) = (previous, language)
-            && ((auto_space && left != right) || (left == Lang::English && right == Lang::English))
-        {
+        let language = language(s.key.as_ref(), &s.text);
+        if space_between(previous, language, auto_space) {
             output.push(' ');
         }
         output.push_str(&s.text);

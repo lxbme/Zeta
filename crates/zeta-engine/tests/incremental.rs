@@ -5,15 +5,27 @@ use std::sync::{Arc, OnceLock};
 use tempfile::tempdir;
 use zeta_engine::{
     Bundle, Correction, DecodeInput, Decoder, EmptyView, FixedSpan, Lang, LexemeKey, LiteralSpan,
-    Manifest, PersonalHit, PersonalView, SegmentSource, SyllableId, compile,
+    Manifest, PersonalHit, PersonalView, SegmentSource, SnapshotId, SyllableId, compile,
 };
+
+fn fixture(words: &str) -> Arc<Bundle> {
+    let dir = tempdir().unwrap();
+    let path = |name| dir.path().join(name);
+    fs::write(path("words"), words).unwrap();
+    fs::write(
+        path("manifest"),
+        "[[sources]]\npath='words'\nformat='lexicon'\n",
+    )
+    .unwrap();
+    let report = compile(&Manifest::load(&path("manifest")).unwrap(), &path("out")).unwrap();
+    assert!(report.sources.iter().all(|s| s.rejected.is_empty()));
+    Arc::new(Bundle::open(&path("out")).unwrap())
+}
 
 fn bundle() -> Arc<Bundle> {
     static BUNDLE: OnceLock<Arc<Bundle>> = OnceLock::new();
     BUNDLE
         .get_or_init(|| {
-            let dir = tempdir().unwrap();
-            let path = |name| dir.path().join(name);
             let mut words = concat!(
                 include_str!("data/lexicon.tsv"),
                 "\n",
@@ -27,16 +39,7 @@ fn bundle() -> Arc<Bundle> {
                 "青".repeat(29),
                 ["qing"; 29].join(" ")
             ));
-            fs::write(path("words"), words).unwrap();
-            fs::write(
-                path("manifest"),
-                "[[sources]]\npath='words'\nformat='lexicon'\n",
-            )
-            .unwrap();
-            let report =
-                compile(&Manifest::load(&path("manifest")).unwrap(), &path("out")).unwrap();
-            assert!(report.sources.iter().all(|s| s.rejected.is_empty()));
-            Arc::new(Bundle::open(&path("out")).unwrap())
+            fixture(&words)
         })
         .clone()
 }
@@ -231,12 +234,16 @@ fn literal_prior_and_invalid_boundaries() {
 }
 
 struct View {
+    id: Option<SnapshotId>,
     word: LexemeKey,
     version: u64,
     visits: AtomicUsize,
 }
 
 impl PersonalView for View {
+    fn snapshot_id(&self) -> Option<SnapshotId> {
+        self.id
+    }
     fn version(&self) -> u64 {
         self.version
     }
@@ -267,6 +274,7 @@ impl PersonalView for View {
 #[test]
 fn reuses_prefixes_and_invalidates_context() {
     let mut view = View {
+        id: Some(SnapshotId::new()),
         word: key("蒸蒸日上", &["zheng", "zheng", "ri", "shang"]),
         version: 1,
         visits: AtomicUsize::new(0),
@@ -295,6 +303,7 @@ fn reuses_prefixes_and_invalidates_context() {
 #[test]
 fn english_lexical_surface_does_not_duplicate_raw() {
     let view = View {
+        id: Some(SnapshotId::new()),
         word: LexemeKey::new(Lang::English, &["ku", "li"], "kuli").unwrap(),
         version: 1,
         visits: AtomicUsize::new(0),
@@ -328,6 +337,7 @@ fn protected_url_in_mixed_context() {
 #[test]
 fn reset_and_equal_version_snapshot_replacement() {
     let make_view = |text| View {
+        id: Some(SnapshotId::new()),
         word: key(text, &["zhen", "zhen"]),
         version: 2,
         visits: AtomicUsize::new(0),
@@ -388,4 +398,149 @@ fn many_possible_corrections_never_displace_an_exact_long_word() {
     assert_eq!(paths[0].text, "青".repeat(29));
     assert!(paths[0].segments[0].correction.is_none());
     assert_eq!(paths.last().unwrap().text, input.raw);
+}
+
+#[test]
+fn in_place_snapshot_replacement_must_invalidate() {
+    let make_view = |text| View {
+        id: Some(SnapshotId::new()),
+        word: key(text, &["zhen", "zhen"]),
+        version: 7,
+        visits: AtomicUsize::new(0),
+    };
+    let mut view = Box::new(make_view("珍珍"));
+    let mut d = Decoder::new(bundle());
+    let input = DecodeInput::new("zhenzhen");
+    assert_eq!(d.update(&input, &*view)[0].text, "珍珍");
+    *view = make_view("真真");
+    assert_eq!(d.update(&input, &*view)[0].text, "真真");
+}
+
+fn protected_quote(raw: &str, fixed: bool, expected: &str, edit: Option<Correction>) {
+    let mut d = Decoder::new(bundle());
+    let mut input = DecodeInput::new(raw);
+    d.update(&input, &EmptyView);
+    input.literals.push(LiteralSpan {
+        passthrough: true,
+        ..literal(2..3, "")
+    });
+    if fixed {
+        input.fixed.push(FixedSpan {
+            keys: 3..5,
+            key: key("案", &["an"]),
+        });
+    }
+    let paths = d.update(&input, &EmptyView);
+    assert_eq!(paths[0].text, expected);
+    assert_eq!(paths, d.decode(&input, &EmptyView));
+    for path in paths.iter().filter(|p| !p.is_literal()) {
+        assert_eq!(path.segments[1].text, "'");
+        assert_eq!(path.segments[1].keys, 2..3);
+        assert_eq!(path.segments[2].keys.start, 3);
+    }
+    assert_eq!(paths[0].segments[2].correction, edit);
+    if fixed {
+        assert_eq!(paths[0].segments[2].source, SegmentSource::Fixed);
+    }
+}
+
+#[test]
+fn protected_quote_precedes_exact_word() {
+    protected_quote("xi'an", false, "西'安", None);
+}
+
+#[test]
+fn protected_quote_precedes_corrected_word() {
+    protected_quote("xi'na", false, "西'安", Some(Correction::Transposed));
+}
+
+#[test]
+fn protected_quote_precedes_fixed_word() {
+    protected_quote("xi'an", true, "西'案", None);
+}
+
+#[test]
+fn exact_reading_survives_a_stronger_corrected_homograph() {
+    let b = fixture("陈\tchen\t1\n陈\tcheng\t1000000\n我\two\t42\n");
+    let mut d = Decoder::new(b);
+    for (raw, expected) in [
+        ("chen", "陈"),
+        ("wochen", "我陈"),
+        ("chenwo", "陈我"),
+        ("wochenlog", "我陈 log"),
+        ("logchenwo", "log 陈我"),
+    ] {
+        for limit in [1, 2, 9] {
+            let mut input = DecodeInput::new(raw);
+            input.limit = limit;
+            let paths = d.update(&input, &EmptyView);
+            assert_eq!(paths.iter().filter(|p| p.text == expected).count(), 1);
+            let segment = paths
+                .iter()
+                .find(|p| p.text == expected)
+                .unwrap()
+                .segments
+                .iter()
+                .find(|s| s.text == "陈")
+                .unwrap();
+            assert_eq!(segment.key.as_ref().unwrap().reading(), ["chen"]);
+            assert_eq!(segment.correction, None);
+        }
+    }
+}
+
+#[test]
+fn keep_latin_identifiers_intact_unless_explicitly_interpreted() {
+    let mut d = Decoder::new(bundle());
+    for raw in ["getLog", "gitLog", "gitCodeReview"] {
+        let paths = d.update(&DecodeInput::new(raw), &EmptyView);
+        assert_eq!(paths.len(), 1, "{raw}");
+        assert_eq!(paths[0].text, raw);
+        assert!(paths[0].is_literal());
+    }
+    let mut input = DecodeInput::new("gitLog");
+    input.literals.push(literal(0..6, "git log"));
+    assert_eq!(d.update(&input, &EmptyView)[0].text, "git log");
+    assert_eq!(best("shangchuandaoGithub"), "上传到 Github");
+}
+
+#[test]
+fn unknown_snapshot_identity_disables_reuse() {
+    let mut view = View {
+        id: None,
+        word: key("珍珍", &["zhen", "zhen"]),
+        version: 6,
+        visits: AtomicUsize::new(0),
+    };
+    let mut d = Decoder::new(bundle());
+    let input = DecodeInput::new("zhenzhen");
+    assert_eq!(d.update(&input, &view)[0].text, "珍珍");
+    view.word = key("真真", &["zhen", "zhen"]);
+    assert_eq!(d.update(&input, &view)[0].text, "真真");
+}
+
+#[test]
+fn snapshot_identity_is_process_unique() {
+    let id = SnapshotId::new();
+    assert_ne!(id.get(), 0);
+    assert_ne!(id, SnapshotId::default());
+    assert_ne!(Some(id), EmptyView.snapshot_id());
+}
+
+#[test]
+fn leading_quote_must_be_explicitly_protected() {
+    let mut d = Decoder::new(bundle());
+    let mut input = DecodeInput::new("'an");
+    input.fixed.push(FixedSpan {
+        keys: 1..3,
+        key: key("案", &["an"]),
+    });
+    assert!(d.update(&input, &EmptyView)[0].is_literal());
+    input.literals.push(LiteralSpan {
+        passthrough: true,
+        ..literal(0..1, "")
+    });
+    assert_eq!(d.update(&input, &EmptyView)[0].text, "'案");
+    input.literals.clear();
+    assert!(d.update(&input, &EmptyView)[0].is_literal());
 }

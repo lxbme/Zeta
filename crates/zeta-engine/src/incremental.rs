@@ -2,13 +2,13 @@
 //! columns can start arbitrarily far before an edit, including in long words.
 
 use crate::mixed::Literals;
-use crate::{DecodeInput, PersonalView};
+use crate::{DecodeInput, PersonalView, SnapshotId};
 
 pub(crate) struct Revision {
     input: DecodeInput,
     literals: Literals,
     version: u64,
-    view: usize,
+    snapshot_id: Option<SnapshotId>,
 }
 
 impl Revision {
@@ -23,7 +23,7 @@ impl Revision {
             },
             literals,
             version: view.version(),
-            view: std::ptr::from_ref(view).cast::<()>() as usize,
+            snapshot_id: view.snapshot_id(),
         }
     }
 
@@ -35,7 +35,8 @@ impl Revision {
     ) -> usize {
         let old = &self.input;
         if self.version != view.version()
-            || self.view != std::ptr::from_ref(view).cast::<()>() as usize
+            || self.snapshot_id.is_none()
+            || self.snapshot_id != view.snapshot_id()
             || old.previous != input.previous
             || old.language != input.language
             || old.limit != input.limit
