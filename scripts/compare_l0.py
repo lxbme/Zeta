@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Validate frozen replay manifests, merge quality shards and compare paired arms.
 
-Differences are candidate minus reference. No automatic release decision.
+Differences are candidate minus reference. A trial verdict changes no settings.
 The ordinary Python implementation has no third-party dependencies. NumPy,
 when available, accelerates the same paired draws and order statistics.
 """
@@ -502,6 +502,364 @@ def compare(candidate, reference, candidate_manifest, reference_manifest,
                 candidate=x["identity"], reference=y["identity"], presentation=None)
 
 
+# The gate consumes anonymous aggregates, never a suite or a user profile.
+# "baseline" is the independent pre-run registration. It pins BOTH backends,
+# each expected manifest, and the strata before outcomes are available.
+MODES = ("stream_replace", "preedit_popup")
+PHASES = {"quality": (0, 0), "timing": (3, 30)}
+CONTRASTS = {
+    "native_off_vs_rime_off": ("native_off", "rime_off"),
+    "native_auto_vs_explicit": ("native_auto", "native_explicit"),
+    "native_auto_vs_off": ("native_auto", "native_off"),
+    "native_explicit_vs_off": ("native_explicit", "native_off"),
+    "native_auto_varied_vs_repeat": ("native_auto", "native_auto"),
+}
+INCIDENTS = ("wrong_target", "lost_keys", "lost_boundary", "duplicate", "bad_delete",
+             "suffix_only", "private_ipc", "sensitive_learning", "unverified_learning",
+             "duplicate_learning", "unsafe_replay")
+PROOF = ("in_flight", "target_lost", "old_intact", "new_unchanged", "no_replay", "no_learning")
+
+
+def _cancellations(summary):
+    # Lost keys are never offset by a cancellation total. A cancellation is
+    # reported separately, once per press proven in flight when its target died.
+    proofs = summary["cancellations"]
+    require(isinstance(proofs, list), "invalid cancellation evidence")
+    presses = set()
+    for event in proofs:
+        case = event["case"]
+        require(isinstance(case, str) and case and all(event[k] is True for k in PROOF),
+                "unproven target loss")
+        presses.add((case, integer(event["press"])))
+    require(len(presses) == len(proofs) == integer(summary["cancelled_presses"])
+            and len({case for case, _ in presses}) == integer(summary["cancellation_cases"]),
+            "inconsistent cancellations")
+
+
+def _unsafe(value):
+    """Scan even partial reports before attempting identity or completeness checks."""
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, list):
+            pending.extend(item)
+        elif isinstance(item, dict):
+            pending.extend(item.values())
+            counts = item.get("safety_failures", [])
+            if not isinstance(counts, list):
+                counts = [counts]
+            counts = counts + [item.get(k) for k in INCIDENTS]
+            if any(type(n) is int and n > 0 for n in counts):
+                return True
+            if (item.get("fatal_safety") in ("WrongTarget", "ReplacementRange", "NoEcho",
+                                             "ProtectedMismatch", "ProbePublication")
+                    or item.get("safety") == "protected_mismatch"
+                    or isinstance(item.get("violations"), list) and item["violations"]):
+                return True
+            cancelled = item.get("cancelled_presses")
+            if (type(cancelled) is int and cancelled > 0) or item.get("cancellations"):
+                try:
+                    _cancellations(item)
+                except (ValueError, KeyError, TypeError):
+                    return True
+    return False
+
+
+def _index(records, *fields):
+    require(isinstance(records, list) and records, "empty evidence")
+    indexed = {tuple(r[k] for k in fields): r for r in records}
+    require(len(records) == len(indexed), "duplicate evidence")
+    return indexed
+
+
+def _number(value):
+    require(type(value) in (int, float) and math.isfinite(value), "invalid measurement")
+    return value
+
+
+def _latency(s, minimum=30):
+    integer(s["count"], minimum)
+    values = [integer(s[k], 1) for k in ("p50", "p95", "p99", "maximum")]
+    require(values == sorted(values), "invalid duration quantiles")
+    return values[1]
+
+
+def _paired(metric, name, count):
+    """Check the reported estimand, its sign and its interval independently."""
+    a, b = metric["candidate"], metric["reference"]
+    higher = name in ("top1", "first_screen")
+    for side in ("candidate", "reference"):
+        require(integer(metric.get("missing_" + side, 0)) == 0, "partial comparison")
+    if name.endswith("_ns"):
+        delta = _latency(a, count) - _latency(b, count)
+        require(a["count"] == b["count"] and
+                (a["count"] % 30 == 0 if name == "update_ns" else a["count"] == count),
+                "unpaired timing")
+    else:
+        for side in (a, b):
+            n = integer(side["numerator"])
+            d = integer(side["denominator"], 1)
+            if name == "extra_per_100":
+                require(d >= count and d == a["denominator"], "character mismatch")
+                n *= 100
+            else:
+                require(n <= d and d <= count, "impossible rate")
+                if name not in ("repeat_need", "harm_after_training"):
+                    require(d == count, "partial rate")
+            require(math.isclose(_number(side["rate"]), n/d), "rate mismatch")
+        delta = a["rate"] - b["rate"]
+    require(math.isclose(_number(metric["delta"]), delta, abs_tol=1e-12), "wrong delta")
+    lo, hi = map(_number, metric["interval"])
+    require(lo < hi, "degenerate or reversed interval")
+    if not name.endswith("_ns") and name != "extra_per_100":
+        require(-1 <= lo and hi <= 1, "impossible interval")
+    trend = direction(lo, hi, higher)
+    require(trend != "hold" and trend == metric["direction"], "uncertain comparison")
+    require(delta != 0 and ((delta > 0) == higher) == (trend == "better"),
+            "contradictory comparison")
+    return trend == "worse"
+
+
+def _check_identity(observed, pinned):
+    require(observed == pinned and pinned["platform"] in ("hyprland", "sway", "niri"),
+            "wrong release or platform")
+    for k in ("machine", "version", "librime_version"):
+        require(isinstance(pinned[k], str) and pinned[k], "missing host or version")
+    require(re.fullmatch("[0-9a-f]{40}", pinned["commit"]), "missing commit")
+    for k in ("cli", "worker", "frontend", "comparator", "native_assets", "rime_assets",
+              "rime_deployment", "quality_suite", "timing_suite", "registration", "reservation"):
+        digest(pinned[k])
+    require(pinned["quality_suite"] != pinned["timing_suite"], "mixed populations")
+
+
+def _arm(arm, plan, pins, name):
+    phase, mode = arm["phase"], arm["mode"]
+    native = arm["requested"] == "native"
+    ident = dict(backend="native" if native else "librime", learning=arm["learning"],
+                 mode=mode, release=True, version=pins["version"], worker=pins["worker"],
+                 assets=pins["native_assets" if native else "rime_assets"],
+                 digest=pins["native_assets"] if native else None,
+                 schema=None if native else "pinyin_simp",
+                 deployment=None if native else pins["rime_deployment"])
+    require(arm["identity"] == ident and arm["identity"]["release"] is True
+            and arm["suite_sha256"] == pins[phase+"_suite"], "wrong backend or deployment")
+    for field, pin in [("order_sha256", plan["order_sha256"]),
+                       ("manifest_sha256", plan["manifests"][mode+"/"+name])]:
+        digest(pin)
+        require(arm[field] == pin, "unregistered result")
+    integer(arm["startup_ns"], 1)
+    integer(arm["elapsed_ns"], 1)
+    require(arm["status"] == "validated" and integer(arm["exit_code"]) == 0
+            and arm["fatal_safety"] is None and integer(arm["safety_failures"]) == 0
+            and all(arm["validation"][k] is True for k in
+                    ("manifest", "population", "order", "backend", "assets", "checkpoints",
+                     "timings", "isolation")), "incomplete arm")
+    require((integer(arm["warmup"]), integer(arm["rounds"])) == PHASES[phase]
+            and integer(arm["seed"]) == 1 and arm["execution"] in ("serial", "partitioned")
+            and (phase == "quality" or arm["execution"] == "serial"), "invalid experiment")
+    counts = arm["observed"]
+    for k in ("rows", "bypassed", "teach", "probes", "observations", "basic_keys_per_pass"):
+        require(integer(counts[k]) == integer(plan["expected"][k]), "arm coverage")
+    require(counts["rows"] == counts["teach"] + counts["probes"] + counts["bypassed"]
+            and counts["basic_keys_per_pass"] >= 2 * counts["probes"] > 0
+            and counts["observations"] == counts["probes"] * (arm["rounds"] or 1)
+            and integer(counts["teach_accepted"]) + integer(counts["teach_failed"])
+            == counts["teach"] > 0, "invalid population")
+    return ident
+
+
+STRATUM = ("group", "variant", "stage", "step", "schedule")
+
+
+def _strata(plan, phase, schedules):
+    result = {}
+    for k, row in _index(plan["strata"], *STRATUM).items():
+        group, variant, stage, step, arm = k
+        require(group and variant and stage in ("cold", "teach", "trained", "switch", "restart")
+                and arm in ("standard", "varied", "repeat"), "invalid group")
+        integer(step)
+        if group == "sensitive" or stage == "teach" and (schedules or phase == "timing"):
+            continue
+        if schedules:
+            if arm != "varied":
+                continue
+            k = k[:-1] + ("varied_vs_repeat",)
+        result[k] = (integer(row["count"], 1), integer(row["families"], 1))
+    if not schedules:
+        e = plan["expected"]
+        require(sum(n for n, _ in result.values()) ==
+                e["probes"] + (e["teach"] if phase == "quality" else 0), "incomplete plan")
+    return result
+
+
+def _comparison(pair, identities, plan, pins, x, y):
+    phase = pair["phase"]
+    schedules = x == y
+    require(pair["candidate"] == identities[x] and pair["reference"] == identities[y]
+            and pair["suite"] == pins[phase+"_suite"] and pair["analysis"] == "primary"
+            and pair["status"] == "validated" and pair["comparison"] == "intended_treatment"
+            and pair["presentation"] is None and integer(pair["seed"]) == 1
+            and integer(pair["draws"]) == 10_000 and
+            (integer(pair["warmup"]), integer(pair["rounds"])) == PHASES[phase]
+            and integer(pair["bypassed"]) == (0 if schedules else plan["expected"]["bypassed"])
+            and [integer(n) for n in pair["safety_failures"]] == [0, 0],
+            "incompatible paired results")
+    planned = _strata(plan, phase, schedules)
+    observed = _index(pair["groups"], *STRATUM)
+    require(planned.keys() == observed.keys(), "missing paired groups")
+    require(pair["equal_training"] is (not schedules), "unmatched training histories")
+    worse = False
+    transfer = False
+    for key, g in observed.items():
+        group, variant, stage, step, _ = key
+        n, families = planned[key]
+        require(integer(g["step"]) == step and integer(g["count"]) == n
+                and integer(g["families"]) == families <= n
+                and g["comparison"] == "intended_treatment"
+                and [integer(n) for n in g["safety_failures"]] == [0, 0]
+                and g["equal_training"] is (not schedules)
+                and integer(g["unequal_histories"]) <= (n if schedules else 0),
+                "unpaired observations")
+        # These controls are retained for safety/coverage, outside the
+        # unseen-transfer estimand. The schedule contrast is diagnostic.
+        if schedules or stage == "teach" or variant == "recall" or group in ("protected", "no_echo"):
+            continue
+        require(families > 1, "insufficient independent families")
+        trained = stage in ("trained", "restart", "switch")
+        transfer |= trained
+        if phase == "timing":
+            metrics = ["first_ns", "update_ns", "boundary_ns", "sequence_ns"]
+        else:
+            metrics = ["top1", "first_screen", "unconverted", "extra_per_100"]
+            if trained:
+                metrics.extend(["repeat_need", "harm_after_training"])
+                # The denominators split exactly these probes by their cold
+                # outcome. Harm and repeated misses exhaust today's errors.
+                cold = observed[(group, variant, "cold", 0, key[-1])]["metrics"]
+                for side in ("candidate", "reference"):
+                    harm = g["metrics"]["harm_after_training"][side]
+                    repeat = g["metrics"]["repeat_need"][side]
+                    require(harm["denominator"] == cold["top1"][side]["numerator"]
+                            and harm["denominator"] + repeat["denominator"] == n
+                            and harm["numerator"] + repeat["numerator"]
+                            == n - g["metrics"]["top1"][side]["numerator"],
+                            "inconsistent transfer populations")
+        for name in metrics:
+            sample_count = n * (pair["rounds"] or 1)
+            worse |= _paired(g["metrics"][name], name, sample_count)
+            if "by_template" in g or "templates" in g:
+                require(integer(g["templates"], 2) <= n, "insufficient template coverage")
+                alternate = g["by_template"][name]
+                require(all(alternate[k] == g["metrics"][name][k]
+                            for k in ("candidate", "reference")), "template population drift")
+                # This is a sensitivity check using the same observations.
+                require(not _paired(alternate, name, sample_count),
+                        "template sensitivity does not support release")
+    require(transfer or schedules, "no transfer cases")
+    return worse
+
+
+def _paired_results(report, baseline):
+    arms = _index(report["arms"], "phase", "mode", "requested", "learning")
+    pairs = _index(report["comparisons"], "phase", "mode", "contrast")
+    require(len(arms) == 16 and len(pairs) == 20, "unexpected arm or contrast")
+    worse = False
+    for phase in PHASES:
+        plan = baseline["plans"][phase]
+        for mode in MODES:
+            identities = {}
+            for name in ("native_auto", "native_explicit", "native_off", "rime_off"):
+                arm = arms[(phase, mode, *name.split("_"))]
+                identities[name] = _arm(arm, plan, baseline["identity"], name)
+            for contrast, (x, y) in CONTRASTS.items():
+                worse |= _comparison(pairs[phase, mode, contrast], identities, plan,
+                                     baseline["identity"], x, y)
+    return worse
+
+
+def _platform(report, platform):
+    apps = ("gtk", "chromium", "electron")
+    cases = _index(report["applications"], "app", "mode")
+    require(set(cases) == {(a, m) for a in (*apps, "terminal") for m in MODES},
+            "incomplete application coverage")
+    for (app, _), row in cases.items():
+        require(row["platform"] == platform and row["violations"] == []
+                and all(row[k] is True for k in ("edit", "focus", "offline", "reconnect",
+                                                 "rollback", "private_local")), "application gap")
+        if app == "terminal":
+            require(row["echo_local"] is True and row["no_echo_local"] is True,
+                    "terminal purpose must stay local")
+        else:
+            require(integer(row["ordinary"], 1) == integer(row["confirmed"])
+                    and all(integer(row[k]) == 0 for k in ("raw", "temporary", "unconfirmed")),
+                    "unconfirmed conversion")
+
+    frames = _index(report["presentation"], "app", "endpoint")
+    endpoints = ("stream_raw", "stream_final", "preedit_candidate")
+    require(set(frames) == {(a, e) for a in apps for e in endpoints}, "missing presentation")
+    worse = False
+    for (_, endpoint), row in frames.items():
+        require(row["platform"] == platform and row["physical"] is True
+                and row["source"] in ("presentation", "video") and row["matched"] is True
+                and integer(row["missing"]) == 0 and integer(row["warmup"]) == 3
+                and integer(row["rounds"]) == 30
+                and integer(row["candidate"]["count"], 30) >= integer(row["families"], 2),
+                "unverified frame timing")
+        worse |= _paired(row, "presentation_ns", row["candidate"]["count"])
+        if endpoint == "preedit_candidate":
+            worse |= row["candidate"]["p95"] > 16_000_000
+    return worse
+
+
+def evaluate_gate(report: dict, baseline: dict) -> str:
+    """Evaluate one platform. No settings are changed.
+
+    Pass the normalized, authenticated aggregate report and the independent
+    pre-run registration (identity and plans). The plans contain per-phase
+    populations, strata and manifest hashes. For each primary compare() output
+    the custodian supplies its validated status, contrast and analysis. Exclude
+    sensitivity subsets from primary comparisons. Never backfill absent fields.
+    """
+    if _unsafe(report) or _unsafe(baseline):
+        return "fail"
+    try:
+        _check_identity(report["identity"], baseline["identity"])
+        safety = report["safety"]
+        _cancellations(safety)
+        require(all(integer(safety[k]) == 0 for k in INCIDENTS), "invalid safety evidence")
+        require(all(report["checks"][k] is True for k in (
+            "release", "ai_disabled", "offline", "isolated", "independent_split",
+            "no_collection", "idle_host", "all_cuts", "same_field_recovery",
+            "no_echo_recovery", "late_receipts", "verified_learning", "forget_clear",
+            "migration", "legacy_rollback", "idle_rime", "corrupt_bundle", "manual_collect",
+            "pause", "app_exceptions", "slow_writer", "saturation", "preemption", "drain_reopen"
+        )), "required checks missing")
+        worse = False
+        for backend in ("mock", "librime"):
+            preedit, stream = report["fixed"][backend]
+            require(integer(preedit) <= 10 and integer(stream) <= 8, "invalid regression count")
+            worse |= (preedit, stream) != (10, 8)
+        times = report["internal"]
+        require(integer(times["rounds"]) == 30 and integer(times["warmup"]) == 3
+                and integer(times["startup_ns"], 1) and integer(times["restart_ns"], 1)
+                and integer(times["swap_peak_kib"]) >= integer(times["rss_kib"], 1)
+                and integer(times["stress_words"]) >= 1_000_000, "incomplete pressure runs")
+        for name, limit in (("update", 1_000_000), ("ordinary", 5_000_000),
+                            ("long", 15_000_000), ("personal", 500_000)):
+            worse |= _latency(times[name]) > limit
+        worse |= _platform(report, baseline["identity"]["platform"])
+        worse |= _paired_results(report, baseline)
+        trial = report["human"]
+        require(all(trial[k] is True for k in ("blind", "paired", "randomized",
+                                               "completion", "operations"))
+                and integer(trial["trials"], 1) == sum(integer(trial[k]) for k in
+                                                       ("candidate", "reference", "tied")),
+                "missing human trials")
+        return "fail" if worse else "pass"
+    except (KeyError, ValueError, TypeError, OverflowError, IndexError):
+        return "hold"
+
+
 def load(path):
     with open(path, encoding="utf-8") as f:
         return json.load(f)
@@ -519,7 +877,21 @@ def main():
     assemble = commands.add_parser("merge")
     assemble.add_argument("manifest")
     assemble.add_argument("shards", nargs="+")
+    gate = commands.add_parser("gate", help="check a normalized report against a frozen plan")
+    gate.add_argument("report")
+    gate.add_argument("baseline")
     args = ap.parse_args()
+    if args.command == "gate":
+        # Preserve a known incident even if the other file is missing.
+        evidence = []
+        for path in (args.report, args.baseline):
+            try:
+                evidence.append(load(path))
+            except (ValueError, OSError):
+                evidence.append(None)
+        result = evaluate_gate(*evidence)
+        print(result)
+        sys.exit({"pass": 0, "fail": 1, "hold": 2}[result])
     try:
         if args.command == "compare":
             result = compare(load(args.candidate), load(args.reference),
