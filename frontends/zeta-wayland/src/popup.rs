@@ -104,6 +104,14 @@ pub enum PopupContent {
 }
 
 impl PopupContent {
+    /// Use the same measured heading in both row and grid layouts. Changing
+    /// this line never changes the candidates or the application preedit.
+    pub fn set_heading(&mut self, heading: Option<String>) {
+        if let Self::Candidates { composition, .. } = self {
+            *composition = heading;
+        }
+    }
+
     /// Parses engine/daemon hint strings into structured, label-free visual segments
     /// (SF-style vector icon + crisp vector arrow + uniform keycap chips).
     pub fn from_hint(raw: &str, is_semantic_suggestion: bool) -> Self {
@@ -1906,6 +1914,14 @@ mod tests {
             }
             let (_, with_heading, _, _, _) = render_capsule_argb(&theme, &content, 120).unwrap();
             assert!(with_heading > height);
+            content.set_heading(Some(
+                "收录 你好  ni hao  ·  ←→ 起点 · ↑↓ 终点 · R 改读音 · ↵ 确认 · Esc 取消".into(),
+            ));
+            for scale in [120, 160] {
+                let (_, h, pw, ph, bytes) = render_capsule_argb(&theme, &content, scale).unwrap();
+                assert!(h > height);
+                assert_eq!(bytes.len(), (pw * ph * 4) as usize);
+            }
         }
         // 3×3 grid is much taller and narrower than a 9-item single-row horizontal bar.
         assert!(gh > rh * 2, "expected 3x3 grid height ({gh}) > 2x row height ({rh})");

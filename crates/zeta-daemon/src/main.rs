@@ -35,7 +35,12 @@ use zeta_core::{
     ZetaConfig, ZetaEngine, builtin_model_catalog, default_models_dir, detect_system_ram_gb,
     find_llama_server_bin, keysym,
 };
+use zeta_engine::{Lang, LexemeKey};
 use zeta_llm::{LlmClient, LlmError};
+use zeta_protocol::{
+    PersonalCommand, PersonalEntry, PersonalKey, PersonalLanguage, PersonalReply, PersonalResult,
+    PersonalStatus,
+};
 use zeta_protocol::ipc::{AsyncIpcListener, AsyncIpcStream};
 use zeta_protocol::{
     AssetInstallKind, CheckSeverity, ConfigSummary, DaemonRequest, DaemonResponse, DoctorCheck,
@@ -1001,25 +1006,29 @@ impl DaemonState {
         });
 
         // 7. Memory DB
-        let mem_count = self.memory.list_entries(1000).map(|v| v.len()).unwrap_or(0);
+        let legacy = match self.legacy_error {
+            Some(issue) => Err(issue.reason()),
+            None => self
+                .memory
+                .list_entries(1000)
+                .map(|rows| rows.len())
+                .map_err(|_| "legacy database unreadable or invalid"),
+        };
         checks.push(DoctorCheck {
             id: "memory_db".into(),
             title: "SQLite Correction Memory".into(),
-            status: if self.legacy_error.is_some() {
+            status: if legacy.is_err() {
                 CheckSeverity::Warn
             } else {
                 CheckSeverity::Ok
             },
-            detail: self
-                .legacy_error
-                .map(|issue| issue.reason().to_owned())
-                .unwrap_or_else(|| {
-                    format!(
-                        "{} entry(s) at {}",
-                        mem_count,
-                        cfg.resolved_memory_db_path().display()
-                    )
-                }),
+            detail: match legacy {
+                Ok(n) => format!(
+                    "{n} legacy entry(s) at {}",
+                    cfg.resolved_memory_db_path().display()
+                ),
+                Err(reason) => reason.into(),
+            },
             hint: None,
         });
 
@@ -1400,6 +1409,242 @@ async fn handle_connection(stream: AsyncIpcStream, state: Arc<DaemonState>) -> R
     Ok(())
 }
 
+fn personal_key(key: &LexemeKey) -> PersonalKey {
+    PersonalKey {
+        lang: match key.lang() {
+            Lang::Chinese => PersonalLanguage::Chinese,
+            Lang::English => PersonalLanguage::English,
+        },
+        reading: key.reading().iter().map(|s| s.to_string()).collect(),
+        text: key.text().into(),
+    }
+}
+
+fn checked_key(key: &PersonalKey) -> Option<LexemeKey> {
+    let lang = match key.lang {
+        PersonalLanguage::Chinese => Lang::Chinese,
+        PersonalLanguage::English => Lang::English,
+    };
+    if key.reading.len() > 512
+        || key.reading.iter().any(|s| s.len() > 12)
+        || (lang == Lang::Chinese
+            && (key.text.chars().count() != key.reading.len()
+                || !key.text.chars().all(zeta_core::context::is_han)))
+        || (lang == Lang::English && key.text.len() > 512)
+    {
+        return None;
+    }
+    let reading = key.reading.iter().map(String::as_str).collect::<Vec<_>>();
+    LexemeKey::new(lang, &reading, &key.text).ok()
+}
+
+fn personal_page(
+    snapshot: &zeta_personal::Snapshot,
+    limit: usize,
+    cursor: Option<String>,
+    reply: &mut PersonalReply,
+) -> Result<(), PersonalResult> {
+    use zeta_personal::{Cursor, Row, RowKey};
+    if !(1..=200).contains(&limit) {
+        return Err(PersonalResult::Invalid);
+    }
+    let source = snapshot.meta().receipt();
+    let cursor = if let Some(token) = cursor {
+        let (store, generation, seq, ordinal, last): ([u8; 16], u64, u64, u64, PersonalKey) =
+            serde_json::from_str(&token).map_err(|_| PersonalResult::Stale)?;
+        if store != source.store_id
+            || generation != source.generation
+            || seq != source.seq
+            || ordinal == u64::MAX
+        {
+            return Err(PersonalResult::Stale);
+        }
+        let key = checked_key(&last).ok_or(PersonalResult::Stale)?;
+        Cursor::After {
+            source,
+            ordinal,
+            key: RowKey::Word(key),
+        }
+    } else {
+        Cursor::Start
+    };
+    // Words sort before all links and barriers. Look ahead one word so the
+    // final page never advertises an empty continuation into those records.
+    let page = snapshot
+        .export(&cursor, limit + 1)
+        .map_err(|_| PersonalResult::Stale)?;
+    for row in page.rows {
+        let Row::Word(entry) = row else { break };
+        if reply.entries.len() == limit {
+            let last = &reply.entries.last().unwrap().key;
+            reply.next = Some(
+                serde_json::to_string(&(
+                    source.store_id,
+                    source.generation,
+                    source.seq,
+                    page.ordinal.checked_add(1).ok_or(PersonalResult::Stale)?,
+                    last,
+                ))
+                .map_err(|_| PersonalResult::Invalid)?,
+            );
+            break;
+        }
+        reply.entries.push(PersonalEntry {
+            key: personal_key(&entry.key),
+            explicit: entry.explicit,
+            ordinary: entry.ordinary,
+            retained: entry.flags.retained,
+            legacy: entry.flags.legacy,
+            mined: entry.flags.mined,
+        });
+    }
+    Ok(())
+}
+
+async fn personal_request(state: &DaemonState, command: PersonalCommand) -> PersonalReply {
+    let mut reply = PersonalReply {
+        result: PersonalResult::Unavailable,
+        entries: vec![],
+        next: None,
+        status: None,
+    };
+    let Some(service) = state.learning.service.as_ref() else {
+        return reply;
+    };
+    reply.result = personal_action(state, service, command, &mut reply).await;
+    let status = service.status();
+    reply.status = Some(PersonalStatus {
+        visible: status.visible.seq.to_string(),
+        saved: status.saved.seq.to_string(),
+        pending_writes: status.pending_writes,
+        pending_mining: status.pending_mining,
+        paused: status.paused,
+        read_only: status.read_only,
+        save_error: status.save_error.is_some(),
+    });
+    reply
+}
+
+async fn personal_action(
+    state: &DaemonState,
+    service: &Arc<zeta_personal::PersonalService>,
+    command: PersonalCommand,
+    reply: &mut PersonalReply,
+) -> PersonalResult {
+    use zeta_personal::ApplyState;
+    use PersonalResult::{AlreadyRetained, Invalid, Pending, Rejected, Saved, Stale, Unsaved};
+    let mut wait = true;
+    let admission = match command {
+        PersonalCommand::List { limit, cursor } => {
+            return match personal_page(&service.snapshot(), limit, cursor, reply) {
+                Ok(()) => PersonalResult::Ok,
+                Err(error) => error,
+            };
+        }
+        PersonalCommand::Status { retry_save } => {
+            if retry_save {
+                // Drain previously admitted writes. A failed Clear must never
+                // run a second time against newly learned entries.
+                let service = service.clone();
+                if !matches!(
+                    tokio::task::spawn_blocking(move || service.flush()).await,
+                    Ok(Ok(()))
+                ) {
+                    return Unsaved;
+                }
+            }
+            return PersonalResult::Ok;
+        }
+        PersonalCommand::Pause { paused } => {
+            service.set_paused(paused);
+            return if service.status().paused == paused {
+                PersonalResult::Ok
+            } else {
+                Rejected
+            };
+        }
+        PersonalCommand::Forget { key } => {
+            let Some(key) = checked_key(&key) else {
+                return Invalid;
+            };
+            service.forget(key)
+        }
+        PersonalCommand::Clear => service.clear(),
+        PersonalCommand::Collect { key, picker } => {
+            let Some(word) = checked_key(&key) else {
+                return Invalid;
+            };
+            let admission = if let Some(id) = picker {
+                // The foreground path validates the exact displayed decision.
+                // Only a contiguous subrange and its deliberate reading edit
+                // are allowed. No Commit, edit receipt or selection is made.
+                let sessions = state.sessions.lock().await;
+                let Some(entry) = sessions.get(&id.session_id) else {
+                    return Stale;
+                };
+                let Some(offer) = entry.edits.offered(&id) else {
+                    return Stale;
+                };
+                let Some(view) = entry.learning.view.as_ref() else {
+                    return Stale;
+                };
+                let Some(original) = entry.engine.collection_key() else {
+                    return Stale;
+                };
+                let origin = view.snapshot();
+                let current = service.snapshot();
+                // Expire a forgotten offer even if the user trimmed its range.
+                // collect() additionally checks the final key at admission.
+                if origin.meta().generation != current.meta().generation
+                    || origin.barrier(&original) != current.barrier(&original)
+                    || id.daemon_epoch != state.daemon_epoch
+                    || id.revision != entry.engine.revision()
+                    || id.composition_id != entry.engine.composition().id()
+                    || &personal_key(&original) != offer
+                    || offer.lang != key.lang
+                    || !offer.text.contains(&key.text)
+                {
+                    return Stale;
+                }
+                wait = false;
+                service.collect(view, word.clone())
+            } else {
+                service.collect(&service.view(), word.clone())
+            };
+            if admission == ApplyState::Ignored {
+                let snapshot = service.snapshot();
+                if snapshot.entry(&word).is_some_and(|e| e.flags.retained) {
+                    // A duplicate has no new ticket. The entry version is a
+                    // per-key counter, so only a saved snapshot is proof.
+                    let status = service.status();
+                    return if status.saved.seq >= snapshot.meta().seq {
+                        AlreadyRetained
+                    } else if status.save_error.is_some() {
+                        Unsaved
+                    } else {
+                        Pending
+                    };
+                }
+            }
+            admission
+        }
+    };
+    match service.poll(admission) {
+        ApplyState::Rejected(_) | ApplyState::Transient => Rejected,
+        ApplyState::Ignored => Stale,
+        ApplyState::Saved(_) => Saved,
+        ApplyState::Visible(_) if !wait => Pending,
+        ApplyState::Unsaved(..) if !wait => Unsaved,
+        _ => {
+            let service = service.clone();
+            match tokio::task::spawn_blocking(move || service.save(admission)).await {
+                Ok(Ok(_)) => Saved,
+                _ => Unsaved,
+            }
+        }
+    }
+}
+
 async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> DaemonResponse {
     if let Some(issue) = state.legacy_error
         && matches!(
@@ -1516,6 +1761,9 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
         DaemonRequest::Doctor => DaemonResponse::Doctor {
             report: state.run_doctor().await,
         },
+        DaemonRequest::Personal { command } => {
+            DaemonResponse::Personal(personal_request(state, command).await)
+        }
         DaemonRequest::MigrateMemory { apply } => {
             if let Some(issue) = state.legacy_error {
                 return DaemonResponse::Error {

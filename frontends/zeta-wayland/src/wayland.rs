@@ -37,7 +37,11 @@ use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::zwp_virtual_keyboar
 use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1;
 use xkbcommon::xkb;
 use zeta_core::{EngineAction, KeyEvent, KeyModifiers, TabPickerLayout, keysym};
-use zeta_protocol::{DaemonRequest, DaemonResponse, EditReply};
+use zeta_core::ZetaEngine;
+use zeta_protocol::{
+    DaemonRequest, DaemonResponse, EditReply, PersonalCommand, PersonalKey, PersonalLanguage,
+    PersonalResult,
+};
 
 use delivery::{Delivery, DeliveryPlan, Echo, Evidence};
 
@@ -167,7 +171,134 @@ struct GrabEvent {
     event: zwp_input_method_keyboard_grab_v2::Event,
 }
 
+/// Only the visible, verified candidate can be collected. The range and
+/// reading editor live exclusively in the popup, never in the application.
+struct Collection {
+    id: zeta_core::EditId,
+    word: PersonalKey,
+    heading: Option<String>,
+    range: Option<std::ops::Range<usize>>,
+    reading: Option<String>,
+    message: Option<&'static str>,
+}
+
+enum CollectionAction {
+    Show,
+    Confirm(PersonalKey),
+    Continue,
+}
+
+impl Collection {
+    fn selected(&self, range: &std::ops::Range<usize>) -> PersonalKey {
+        let mut key = self.word.clone();
+        if key.lang == PersonalLanguage::Chinese {
+            key.text = key
+                .text
+                .chars()
+                .skip(range.start)
+                .take(range.len())
+                .collect();
+            key.reading = key.reading[range.clone()].to_vec();
+        }
+        if let Some(value) = &self.reading {
+            key.reading = value.split_whitespace().map(String::from).collect();
+        }
+        key
+    }
+
+    fn action(&mut self, key: &KeyEvent) -> CollectionAction {
+        if ZetaEngine::collect_shortcut().matches(key) {
+            self.range = Some(0..self.word.reading.len());
+            self.reading = None;
+            self.message = None;
+            return CollectionAction::Show;
+        }
+        let Some(range) = &mut self.range else {
+            return CollectionAction::Continue;
+        };
+        if key.modifiers.has_non_shift() {
+            return CollectionAction::Continue;
+        }
+        self.message = None;
+        match key.keyval {
+            keysym::ESCAPE => {
+                self.range = None;
+                self.reading = None;
+            }
+            keysym::RETURN | keysym::KP_ENTER => {
+                let word = self.selected(self.range.as_ref().unwrap());
+                return CollectionAction::Confirm(word);
+            }
+            _ if self.reading.is_some() => {
+                let value = self.reading.as_mut().unwrap();
+                if key.keyval == keysym::BACKSPACE {
+                    value.pop();
+                } else if let Some(c) = key.as_ascii_char() {
+                    if value.len() < self.word.reading.len() * 8 {
+                        if c.is_ascii_alphabetic() {
+                            value.push(c.to_ascii_lowercase());
+                        } else if c == ' ' || c == '\'' {
+                            value.push(' ');
+                        }
+                    }
+                } else {
+                    return CollectionAction::Continue;
+                }
+            }
+            keysym::LEFT if self.word.lang == PersonalLanguage::Chinese => {
+                range.start = range.start.saturating_sub(1);
+            }
+            keysym::RIGHT if self.word.lang == PersonalLanguage::Chinese => {
+                range.start = (range.start + 1).min(range.end - 1);
+            }
+            keysym::UP if self.word.lang == PersonalLanguage::Chinese => {
+                range.end = (range.end - 1).max(range.start + 1);
+            }
+            keysym::DOWN if self.word.lang == PersonalLanguage::Chinese => {
+                range.end = (range.end + 1).min(self.word.reading.len());
+            }
+            _ if matches!(key.as_ascii_char(), Some('r' | 'R')) => {
+                self.reading = Some(String::new());
+            }
+            _ => return CollectionAction::Continue,
+        }
+        CollectionAction::Show
+    }
+
+    fn label(&self, hints: bool) -> Option<String> {
+        if let Some(range) = &self.range {
+            let word = self.selected(range);
+            let reading = match &self.reading {
+                Some(value) => format!("{value}│"),
+                None => word.reading.join(" "),
+            };
+            let help = if self.reading.is_some() {
+                "空格分音节"
+            } else if self.word.lang == PersonalLanguage::Chinese && self.word.reading.len() > 1 {
+                "←→ 起点 · ↑↓ 终点 · R 改读音"
+            } else {
+                "R 改读音"
+            };
+            let hint = self.message.unwrap_or(help);
+            return Some(format!(
+                "收录 {}  {}  ·  {hint} · ↵ 确认 · Esc 取消",
+                word.text, reading
+            ));
+        }
+        let hint = match self.message {
+            Some(message) => message.to_owned(),
+            None if hints => format!("{} 收录", ZetaEngine::COLLECT_SHORTCUT),
+            None => return self.heading.clone(),
+        };
+        Some(match &self.heading {
+            Some(heading) => format!("{heading}  ·  {hint}"),
+            None => hint,
+        })
+    }
+}
+
 pub struct WaylandImeState {
+    collection: Option<Collection>,
     pub conn: Connection,
     pub session_id: String,
     pub client: DaemonClient,
@@ -239,6 +370,7 @@ impl WaylandImeState {
         Self {
             conn,
             session_id,
+            collection: None,
             voice: voice::Voice::default(),
             voice_socket: socket_path.clone(),
             voice_keys: HashSet::new(),
@@ -542,7 +674,130 @@ impl WaylandImeState {
         }
     }
 
+    fn show_candidates(
+        &mut self,
+        id: zeta_core::EditId,
+        offer: Option<PersonalKey>,
+        mut content: PopupContent,
+        qh: &QueueHandle<Self>,
+    ) {
+        let collection = offer.and_then(|word| {
+            let PopupContent::Candidates {
+                composition,
+                selected_index,
+                candidates,
+                ..
+            } = &content
+            else {
+                return None;
+            };
+            if candidates.get(*selected_index)?.text != word.text
+                || word.reading.is_empty()
+                || (word.lang == PersonalLanguage::Chinese
+                    && word.text.chars().count() != word.reading.len())
+            {
+                return None;
+            }
+            Some(Collection {
+                id,
+                word,
+                heading: composition.clone(),
+                range: None,
+                reading: None,
+                message: None,
+            })
+        });
+        if let Some(menu) = &collection {
+            content.set_heading(menu.label(self.popup.theme.show_shortcut_hints));
+        }
+        self.show_popup(&content, qh);
+        if self.popup.is_visible() {
+            self.collection = collection;
+        }
+    }
+
+    fn collection_press(&mut self, code: u32, time: u32, qh: &QueueHandle<Self>) -> bool {
+        if self.collection.is_none()
+            || !self.active
+            || self.restricted()
+            || self.bypass_word
+            || self.delivery.correcting()
+            || self.pending.unsafe_cursor()
+            || self.pending.changing_text()
+        {
+            return false;
+        }
+        let sym = self.keyval_for_evdev(code);
+        if keysym::is_modifier(sym) {
+            return false;
+        }
+        let key = KeyEvent::special(sym, self.current_modifiers());
+        let mut menu = self.collection.take().unwrap();
+        let action = menu.action(&key);
+        if matches!(action, CollectionAction::Continue) {
+            return false;
+        }
+        // Recheck the focus and any pending field classification before
+        // exposing a reading or passing a confirmed action to the daemon.
+        if !self.check_target(self.target_epoch, time, code, None) {
+            return true;
+        }
+        if menu.id.focus_epoch != self.focus_epoch
+            || self.pending.unsafe_cursor()
+            || self.pending.changing_text()
+            || self.delivery.correcting()
+            || self.bypass_word
+        {
+            return false;
+        }
+        self.grabbed_keys.insert(code);
+        self.active_repeat = None;
+        if let CollectionAction::Confirm(key) = action {
+            let response = self.client.request(&DaemonRequest::Personal {
+                command: PersonalCommand::Collect {
+                    key,
+                    picker: Some(menu.id.clone()),
+                },
+            });
+            // An uncertain save must not repeat the operation, inject Return,
+            // or repaint a menu in another field.
+            if !self.dispatch_im(true)
+                || menu.id.focus_epoch != self.focus_epoch
+                || self.pending.changing_text()
+                || self.pending.unsafe_cursor()
+            {
+                return true;
+            }
+            let result = match response {
+                Some(DaemonResponse::Personal(reply)) => Some(reply.result),
+                _ => None,
+            };
+            menu.message = Some(match result {
+                Some(PersonalResult::Saved) => "已收录并保存",
+                Some(PersonalResult::Pending) => "已收录，等待保存",
+                Some(PersonalResult::AlreadyRetained) => "已收录过此词",
+                Some(PersonalResult::Unsaved) => "已生效，保存失败，请在词库中重试",
+                Some(PersonalResult::Invalid) => "读音无效，请用退格修改",
+                Some(PersonalResult::Stale) => "候选已失效，请重新选择",
+                Some(_) => "无法收录，请检查词库状态",
+                None => "收录结果未知，请检查个人词库",
+            });
+            if result != Some(PersonalResult::Invalid) {
+                menu.range = None;
+                menu.reading = None;
+            }
+        }
+        if let Some(mut content @ PopupContent::Candidates { .. }) = self.popup.last_content.clone()
+        {
+            content.set_heading(menu.label(self.popup.theme.show_shortcut_hints));
+            self.show_popup(&content, qh);
+            self.collection = Some(menu);
+        }
+        true
+    }
+
     fn hide_popup(&mut self) {
+        self.collection = None;
         if self.popup.is_visible() {
             self.popup.hide();
             let _ = self.conn.flush();
@@ -550,6 +805,11 @@ impl WaylandImeState {
     }
 
     fn show_popup(&mut self, content: &PopupContent, qh: &QueueHandle<Self>) {
+        self.collection = None;
+        self.render_popup(content, qh);
+    }
+
+    fn render_popup(&mut self, content: &PopupContent, qh: &QueueHandle<Self>) {
         if let (Some(comp), Some(shm), Some(im)) = (&self.compositor, &self.shm, &self.im) {
             self.popup.show(
                 content,
@@ -577,7 +837,7 @@ impl WaylandImeState {
         self.popup.scale_120 = scale_120;
         if self.popup.is_visible() {
             if let Some(content) = self.popup.last_content.clone() {
-                self.show_popup(&content, qh);
+                self.render_popup(&content, qh);
             }
         }
     }
@@ -1060,8 +1320,10 @@ impl WaylandImeState {
                     let (page_label, show_page_keys) = extract_page_info(hint.as_deref());
                     let grid = preedit.is_empty()
                         && self.popup.theme.tab_picker_layout == TabPickerLayout::Grid;
-                    self.show_popup(
-                        &PopupContent::Candidates {
+                    self.show_candidates(
+                        edit.id,
+                        edit.collect,
+                        PopupContent::Candidates {
                             composition,
                             candidates,
                             selected_index,
@@ -1091,8 +1353,10 @@ impl WaylandImeState {
 
                 if !candidates.is_empty() {
                     let (page_label, show_page_keys) = extract_page_info(hint.as_deref());
-                    self.show_popup(
-                        &PopupContent::Candidates {
+                    self.show_candidates(
+                        edit.id,
+                        edit.collect,
+                        PopupContent::Candidates {
                             composition: None,
                             candidates,
                             selected_index,
@@ -1140,6 +1404,9 @@ impl WaylandImeState {
                     return;
                 }
                 if evdev_key == EVDEV_KEY_LEFT_ALT && self.deferred_left_alt.is_some() {
+                    return;
+                }
+                if self.collection_press(evdev_key, time, qh) {
                     return;
                 }
                 let target = self.target_epoch;

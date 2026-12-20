@@ -531,6 +531,7 @@ mod tests {
             preserved_boundary: false,
             chromium_client: false,
             next_preedit: None,
+            collect: None,
         }
     }
 

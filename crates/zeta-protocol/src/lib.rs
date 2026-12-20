@@ -342,6 +342,95 @@ pub struct VerifiedKey {
     pub receipts: Vec<EditReceipt>,
 }
 
+/// Stable semantic keys. Each reading item is a complete Mandarin syllable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PersonalLanguage {
+    Chinese,
+    English,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PersonalKey {
+    pub lang: PersonalLanguage,
+    pub reading: Vec<String>,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PersonalCommand {
+    List {
+        #[serde(default = "default_memory_limit")]
+        limit: usize,
+        #[serde(default)]
+        cursor: Option<String>,
+    },
+    Collect {
+        key: PersonalKey,
+        /// Only Wayland supplies this. The daemon verifies the original offer.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        picker: Option<EditId>,
+    },
+    Forget {
+        key: PersonalKey,
+    },
+    Clear,
+    Pause {
+        paused: bool,
+    },
+    Status {
+        /// Retry admitted writes only. Never resubmit a deletion or clear.
+        #[serde(default)]
+        retry_save: bool,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PersonalEntry {
+    pub key: PersonalKey,
+    pub explicit: u32,
+    pub ordinary: u32,
+    pub retained: bool,
+    pub legacy: bool,
+    pub mined: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PersonalStatus {
+    /// Decimal strings preserve sequence numbers in JavaScript.
+    pub visible: String,
+    pub saved: String,
+    pub pending_writes: usize,
+    pub pending_mining: usize,
+    pub paused: bool,
+    pub read_only: bool,
+    pub save_error: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PersonalResult {
+    Ok,
+    Saved,
+    Pending,
+    Unsaved,
+    AlreadyRetained,
+    Stale,
+    Invalid,
+    Rejected,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PersonalReply {
+    pub result: PersonalResult,
+    pub status: Option<PersonalStatus>,
+    pub entries: Vec<PersonalEntry>,
+    pub next: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EditReply {
     pub id: EditId,
@@ -353,6 +442,8 @@ pub struct EditReply {
     /// A picker commit can also start the next popup composition.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_preedit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collect: Option<PersonalKey>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -422,6 +513,9 @@ pub enum DaemonRequest {
         persist: bool,
     },
     Doctor,
+    Personal {
+        command: PersonalCommand,
+    },
     ListMemory {
         #[serde(default = "default_memory_limit")]
         limit: usize,
@@ -560,6 +654,7 @@ pub enum DaemonResponse {
     Doctor {
         report: DoctorReport,
     },
+    Personal(PersonalReply),
     MemoryList {
         entries: Vec<MemoryEntryDto>,
     },
@@ -613,6 +708,39 @@ impl DaemonResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn personal_wire_is_additive_and_defaults_to_fifty() {
+        let wire = r#"{"op":"personal","command":{"action":"list"}}"#;
+        assert!(matches!(
+            serde_json::from_str::<DaemonRequest>(wire).unwrap(),
+            DaemonRequest::Personal {
+                command: PersonalCommand::List {
+                    limit: 50,
+                    cursor: None
+                }
+            }
+        ));
+        for wire in [
+            r#"{"op":"list_memory","limit":12}"#,
+            r#"{"op":"get_user_words"}"#,
+            r#"{"op":"forget_memory","raw":"ni"}"#,
+            r#"{"op":"clear_memory"}"#,
+        ] {
+            let req: DaemonRequest = serde_json::from_str(wire).unwrap();
+            assert_eq!(serde_json::to_string(&req).unwrap(), wire);
+        }
+        let wire = r#"{"op":"personal","command":{"action":"collect","key":{"lang":"chinese","text":"行","reading":["hang"]}}}"#;
+        let command = serde_json::from_str::<DaemonRequest>(wire).unwrap();
+        let DaemonRequest::Personal {
+            command: PersonalCommand::Collect { key, picker: None },
+        } = command
+        else {
+            panic!()
+        };
+        assert_eq!(key.reading, ["hang"]);
+        assert!(serde_json::from_str::<DaemonRequest>(&wire.replace("chinese", "mixed")).is_err());
+    }
 
     #[test]
     fn edit_v1_legacy() {

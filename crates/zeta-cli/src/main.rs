@@ -17,6 +17,7 @@ use zeta_core::{
 };
 use zeta_llm::LlmClient;
 use zeta_protocol::ipc::async_roundtrip;
+use zeta_protocol::{PersonalCommand, PersonalKey, PersonalLanguage, PersonalResult};
 use zeta_protocol::{
     CheckSeverity, DaemonRequest, DaemonResponse, DoctorCheck, DoctorReport, LocalBackendMode,
     PROTOCOL_VERSION, RuntimeBackend, RuntimeConfigPatch,
@@ -73,7 +74,16 @@ enum Commands {
         #[arg(long)]
         jsonl: bool,
     },
-    /// Inspect or clean local SQLite correction memory
+    /// Manage the local personal dictionary through the running daemon.
+    Personal {
+        #[arg(long, global = true)]
+        socket: Option<PathBuf>,
+        #[arg(long, global = true)]
+        json: bool,
+        #[command(subcommand)]
+        action: PersonalCmd,
+    },
+    /// Inspect legacy corrections or migrate them to the personal dictionary
     Memory {
         #[command(subcommand)]
         action: MemoryCmd,
@@ -254,16 +264,16 @@ enum MemoryCmd {
         #[arg(long)]
         json: bool,
     },
-    /// List recent learned correction entries
+    /// List recent legacy corrections only
     List {
         #[arg(short, long, default_value_t = 30)]
         limit: usize,
         #[arg(long)]
         json: bool,
     },
-    /// Forget all entries for a raw input key
+    /// Forget all legacy entries for this raw input across scenarios
     Forget { raw: String },
-    /// Clear the entire correction memory table
+    /// Clear the legacy correction table only
     Clear,
 }
 
@@ -418,6 +428,11 @@ async fn main() -> Result<()> {
         } => cmd_init(&config, cli.config, check, fetch_dict, !no_wanxiang, socket, json).await,
         Commands::Models { action } => cmd_models(&config, action).await,
         Commands::Theme { action } => cmd_theme(&config, action).await,
+        Commands::Personal {
+            socket,
+            json,
+            action,
+        } => cmd_personal(&config, socket, json, action).await,
         Commands::Memory { action } => cmd_memory(&config, action).await,
         Commands::Sandbox {
             app_class,
@@ -470,6 +485,129 @@ async fn send_daemon_request(
     async_roundtrip(&path, req)
         .await
         .with_context(|| format!("communicating with zeta-daemon at {}", path.display()))
+}
+
+#[derive(Subcommand, Debug)]
+enum PersonalCmd {
+    /// List a page. Use the returned cursor to continue.
+    List {
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        #[arg(long)]
+        cursor: Option<String>,
+    },
+    /// Retain a word without changing its usage counts.
+    Collect(DictionaryWord),
+    /// Remove only the specified language, reading and word, including its links.
+    Forget(DictionaryWord),
+    /// Clear all personal entries and links. Leaves legacy data and user_words.txt intact.
+    Clear,
+    /// Suspend automatic learning for this daemon. Manual collection remains enabled.
+    Pause,
+    /// Resume automatic learning.
+    Resume,
+    /// Inspect local storage. Retry failed writes without repeating a mutation.
+    Status {
+        #[arg(long)]
+        retry_save: bool,
+    },
+}
+
+#[derive(clap::Args, Debug)]
+struct DictionaryWord {
+    /// Surface text.
+    text: String,
+    /// Complete syllables separated by spaces or apostrophes, e.g. "ni hao".
+    reading: String,
+    #[arg(long, default_value = "chinese", value_parser = ["chinese", "english"])]
+    lang: String,
+}
+
+impl DictionaryWord {
+    fn key(self) -> PersonalKey {
+        PersonalKey {
+            lang: if self.lang == "english" {
+                PersonalLanguage::English
+            } else {
+                PersonalLanguage::Chinese
+            },
+            text: self.text,
+            reading: self
+                .reading
+                .split_whitespace()
+                .flat_map(|part| part.split('\''))
+                .map(str::to_owned)
+                .collect(),
+        }
+    }
+}
+
+async fn cmd_personal(
+    config: &ZetaConfig,
+    socket: Option<PathBuf>,
+    json: bool,
+    action: PersonalCmd,
+) -> Result<()> {
+    let command = match action {
+        PersonalCmd::List { limit, cursor } => PersonalCommand::List { limit, cursor },
+        PersonalCmd::Collect(word) => PersonalCommand::Collect {
+            key: word.key(),
+            picker: None,
+        },
+        PersonalCmd::Forget(word) => PersonalCommand::Forget { key: word.key() },
+        PersonalCmd::Clear => PersonalCommand::Clear,
+        PersonalCmd::Pause => PersonalCommand::Pause { paused: true },
+        PersonalCmd::Resume => PersonalCommand::Pause { paused: false },
+        PersonalCmd::Status { retry_save } => PersonalCommand::Status { retry_save },
+    };
+    let DaemonResponse::Personal(reply) =
+        send_daemon_request(config, socket, &DaemonRequest::Personal { command })
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!("personal request failed, check daemon and status before retrying")
+            })?
+    else {
+        bail!("personal commands require a compatible daemon");
+    };
+    if json {
+        println!("{}", serde_json::to_string(&reply)?);
+    } else {
+        for e in &reply.entries {
+            println!(
+                "{}\t{}\t{:?}\texplicit={} ordinary={} retained={}",
+                e.key.text,
+                e.key.reading.join(" "),
+                e.key.lang,
+                e.explicit,
+                e.ordinary,
+                e.retained
+            );
+        }
+        if let Some(next) = &reply.next {
+            println!("Next cursor: {next}");
+        }
+        if let Some(s) = &reply.status {
+            println!(
+                "{:?} | paused={} visible={} saved={} pending={} read_only={} save_error={}",
+                reply.result,
+                s.paused,
+                s.visible,
+                s.saved,
+                s.pending_writes,
+                s.read_only,
+                s.save_error
+            );
+        }
+    }
+    match reply.result {
+        PersonalResult::Ok | PersonalResult::Saved | PersonalResult::AlreadyRetained => Ok(()),
+        PersonalResult::Pending => bail!("effective, save pending"),
+        PersonalResult::Unsaved => bail!("effective but unsaved, use personal status --retry-save"),
+        PersonalResult::Stale => bail!("stale snapshot, refresh the list"),
+        PersonalResult::Invalid => bail!("invalid word, reading or page size (1–200)"),
+        PersonalResult::Rejected => bail!("changes rejected, check personal status"),
+        PersonalResult::Unavailable => bail!("local personal storage unavailable"),
+    }
 }
 
 /// Preserve offline legacy administration only for a missing daemon.
@@ -552,9 +690,9 @@ async fn cmd_memory(config: &ZetaConfig, action: MemoryCmd) -> Result<()> {
                 return Ok(());
             }
             if entries.is_empty() {
-                println!("Memory DB ({}) is empty.", db_path.display());
+                println!("Legacy memory DB ({}) is empty.", db_path.display());
             } else {
-                println!("Memory DB: {}", db_path.display());
+                println!("Legacy memory DB: {}", db_path.display());
                 for e in entries {
                     println!(
                         "  [{}/{}] {:?} -> {:?} ({:?}, count={})",
@@ -579,7 +717,7 @@ async fn cmd_memory(config: &ZetaConfig, action: MemoryCmd) -> Result<()> {
                     .transpose()?
                     .unwrap_or(0),
             };
-            println!("Deleted {n} memory entry(s) for {:?}.", raw);
+            println!("Deleted {n} legacy memory entry(s).");
         }
         MemoryCmd::Clear => {
             let n = match legacy_admin(config, &DaemonRequest::ClearMemory).await? {
@@ -590,7 +728,10 @@ async fn cmd_memory(config: &ZetaConfig, action: MemoryCmd) -> Result<()> {
                     .transpose()?
                     .unwrap_or(0),
             };
-            println!("Cleared {n} memory entry(s) from {}.", db_path.display());
+            println!(
+                "Cleared {n} legacy memory entry(s) from {}.",
+                db_path.display()
+            );
         }
     }
     Ok(())
@@ -1735,5 +1876,37 @@ mod native_tests {
             .await
             .unwrap();
         assert!(db.list_entries(10).unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod personal_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn personal_cli_is_daemon_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = ZetaConfig::default();
+        config.general.memory_db_path = Some(dir.path().join("legacy.db"));
+        #[cfg(unix)]
+        let socket = dir.path().join("absent.sock");
+        #[cfg(windows)]
+        let socket = PathBuf::from(format!(r"\\.\pipe\zeta-absent-{}", std::process::id()));
+        let cli = Cli::try_parse_from([
+            "zeta-cli", "personal", "collect", "你好", "ni'hao", "--json",
+        ])
+        .unwrap();
+        let Commands::Personal {
+            action, json: true, ..
+        } = cli.command
+        else {
+            panic!()
+        };
+        assert!(
+            cmd_personal(&config, Some(socket), true, action)
+                .await
+                .is_err()
+        );
+        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
     }
 }

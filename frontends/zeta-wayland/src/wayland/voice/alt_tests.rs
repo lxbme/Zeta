@@ -2257,3 +2257,124 @@ fn alt_shortcuts_fail_open_without_a_daemon() {
         ]
     );
 }
+
+#[test]
+fn personal_picker_only_sends_management_with_no_editor_events() {
+    let mut kb = Keyboard::new();
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("daemon.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    kb.ime.client = DaemonClient::new(path);
+    let id = zeta_core::EditId {
+        daemon_epoch: 7,
+        session_id: "test".into(),
+        focus_epoch: kb.ime.focus_epoch,
+        composition_id: 4,
+        revision: 9,
+        op_seq: 12,
+    };
+    kb.ime.popup.last_content = Some(PopupContent::Candidates {
+        composition: None,
+        candidates: vec![],
+        selected_index: 0,
+        page_label: None,
+        show_page_keys: false,
+        grid: false,
+    });
+    kb.ime.collection = Some(Collection {
+        id: id.clone(),
+        word: PersonalKey {
+            lang: PersonalLanguage::Chinese,
+            text: "你好".into(),
+            reading: vec!["ni".into(), "hao".into()],
+        },
+        heading: None,
+        range: None,
+        reading: None,
+        message: None,
+    });
+    let ctrl_shift = {
+        let map = kb.ime.xkb_state.as_ref().unwrap().get_keymap();
+        (1 << map.mod_get_index(xkb::MOD_NAME_CTRL)) | (1 << map.mod_get_index(xkb::MOD_NAME_SHIFT))
+    };
+    let shortcut = |kb: &mut Keyboard| {
+        kb.ime
+            .xkb_state
+            .as_mut()
+            .unwrap()
+            .update_mask(ctrl_shift, 0, 0, 0, 0, 0);
+        kb.key(31, Pressed);
+        kb.key(31, Released);
+        kb.ime
+            .xkb_state
+            .as_mut()
+            .unwrap()
+            .update_mask(0, 0, 0, 0, 0, 0);
+    };
+    shortcut(&mut kb);
+    assert!(
+        kb.ime
+            .collection
+            .as_ref()
+            .unwrap()
+            .label(true)
+            .unwrap()
+            .contains("ni hao")
+    );
+    kb.key(ESC, Pressed);
+    kb.key(ESC, Released);
+    assert!(kb.ime.collection.as_ref().unwrap().range.is_none());
+    shortcut(&mut kb);
+    kb.key(106, Pressed); // Right trims the first syllable.
+    kb.key(106, Released);
+    // Rewrite the reading in the menu, including a local typo and backspace.
+    for code in [19, 35, 30, 23, 14, 24] {
+        // R h a i Backspace o
+        kb.key(code, Pressed);
+        kb.key(code, Released);
+    }
+    assert_eq!(
+        kb.ime.collection.as_ref().unwrap().reading.as_deref(),
+        Some("hao")
+    );
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    listener.set_nonblocking(false).unwrap();
+    let server = std::thread::spawn(move || {
+        let mut stream = BufReader::new(listener.accept().unwrap().0);
+        let mut line = String::new();
+        stream.read_line(&mut line).unwrap();
+        let DaemonRequest::Personal {
+            command: PersonalCommand::Collect { key, picker },
+        } = serde_json::from_str(&line).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(picker, Some(id));
+        assert_eq!(key.text, "好");
+        assert_eq!(key.reading, ["hao"]);
+        writeln!(
+            stream.get_mut(),
+            "{}",
+            serde_json::json!({
+                "op":"personal", "result":"pending", "entries":[], "next":null, "status":null
+            })
+        )
+        .unwrap();
+    });
+    kb.key(ENTER, Pressed);
+    kb.key(ENTER, Released);
+    server.join().unwrap();
+    assert!(kb.events().is_empty());
+    assert!(kb.im_requests.is_empty());
+    assert!(kb.ime.active_repeat.is_none());
+    assert_eq!(
+        kb.ime.collection.as_ref().unwrap().message,
+        Some("已收录，等待保存")
+    );
+    kb.ime.reset_context();
+    assert!(kb.ime.collection.is_none());
+}

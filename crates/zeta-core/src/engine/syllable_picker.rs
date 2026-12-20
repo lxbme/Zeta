@@ -79,6 +79,41 @@ fn split_syllables(raw: &str) -> Option<Vec<&'static str>> {
 }
 
 impl ZetaEngine {
+    /// A menu-only action. Existing user shortcuts and voice always win.
+    pub const COLLECT_SHORTCUT: &'static str = "Ctrl+Shift+S";
+
+    pub fn collect_shortcut() -> &'static crate::KeyCombo {
+        static SHORTCUT: std::sync::LazyLock<crate::KeyCombo> = std::sync::LazyLock::new(|| {
+            crate::KeyCombo::parse(ZetaEngine::COLLECT_SHORTCUT).unwrap()
+        });
+        &SHORTCUT
+    }
+
+    pub fn collection_key(&self) -> Option<zeta_engine::LexemeKey> {
+        if !self.is_stream_picker_active() && self.preedit().is_empty() {
+            return None;
+        }
+        let shortcut = Self::collect_shortcut();
+        if [
+            &self.undo_flip_combo,
+            &self.toggle_lang_combo,
+            &self.commit_raw_combo,
+            &self.toggle_ascii_punct_combo,
+            &self.accept_semantic_combo,
+        ]
+        .contains(&shortcut)
+            || (self.config.voice.enabled
+                && self
+                    .config
+                    .voice
+                    .hotkey
+                    .conflicts_with(Self::COLLECT_SHORTCUT))
+        {
+            return None;
+        }
+        self.highlighted_key()
+    }
+
     /// An offer must be a real word with a known reading. Looking at a
     /// menu does not commit it or grant permission to mutate the document.
     pub fn highlighted_key(&self) -> Option<zeta_engine::LexemeKey> {
@@ -434,5 +469,39 @@ impl ZetaEngine {
                 comment: Some("本轮偏好".into()),
             },
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{InputMode, MemoryStore, MockPinyinEngine, ZetaConfig};
+    use std::sync::Arc;
+
+    #[test]
+    fn personal_shortcut_preserves_existing_bindings_and_privacy() {
+        let mut config = ZetaConfig::default();
+        config.general.input_mode = InputMode::StreamReplace;
+        config.general.stream_fallback_apps.clear();
+        let mut engine = ZetaEngine::new(
+            config,
+            Arc::new(MockPinyinEngine::default()),
+            Arc::new(MemoryStore::open_in_memory().unwrap()),
+        );
+        for c in "wo".chars() {
+            engine.process_verified_key(&KeyEvent::from_char(c), 1, None);
+        }
+        assert!(engine.collection_key().is_none());
+        let tab = KeyEvent::special(keysym::TAB, Default::default());
+        engine.process_verified_key(&tab, 1, Some("wo"));
+        let revision = engine.revision();
+        assert!(engine.collection_key().is_some());
+        let prior = engine.undo_flip_combo.clone();
+        engine.undo_flip_combo = crate::KeyCombo::parse(ZetaEngine::COLLECT_SHORTCUT).unwrap();
+        assert!(engine.collection_key().is_none());
+        engine.undo_flip_combo = prior;
+        assert_eq!(engine.revision(), revision);
+        engine.set_password_field(true);
+        assert!(engine.collection_key().is_none());
     }
 }

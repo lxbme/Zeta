@@ -81,6 +81,23 @@ impl EditLedger {
             }
             next_preedit = (!engine.preedit().is_empty()).then(|| engine.preedit().to_owned());
         }
+        let collect = match &action {
+            EngineAction::UpdatePreedit {
+                candidates,
+                selected_index,
+                ..
+            }
+            | EngineAction::Commit {
+                candidates,
+                selected_index,
+                ..
+            } => candidates
+                .get(*selected_index)
+                .and_then(|c| engine.collection_key().filter(|k| k.text() == c.text))
+                .as_ref()
+                .map(crate::personal_key),
+            EngineAction::PassThrough { .. } => None,
+        };
         let reply = EditReply {
             id: EditId {
                 daemon_epoch: input.daemon_epoch,
@@ -95,6 +112,7 @@ impl EditLedger {
             preserved_boundary: engine.preserved_boundary(),
             chromium_client: crate::window::is_chromium_client(&engine.ctx.window.app_class),
             next_preedit,
+            collect,
         };
         self.highest = input.seq;
         if self.recent.len() == EDIT_WINDOW {
@@ -105,6 +123,11 @@ impl EditLedger {
             outcome: None,
         });
         reply
+    }
+
+    pub(crate) fn offered(&self, id: &EditId) -> Option<&zeta_protocol::PersonalKey> {
+        let reply = &self.recent.back()?.reply;
+        (&reply.id == id).then_some(reply.collect.as_ref())?
     }
 
     /// First resolution of an exact pending commit, including a terminal
@@ -133,6 +156,419 @@ mod tests {
     use crate::*;
     use zeta_core::{EditId, InputMode, Outcome};
     use zeta_protocol::{EditEvidence, EditReceipt, EditReply, VerifiedKey};
+
+    use zeta_protocol::{PersonalCommand, PersonalKey, PersonalLanguage, PersonalReply, PersonalResult};
+
+    async fn manage(state: &Arc<DaemonState>, command: PersonalCommand) -> PersonalReply {
+        let result = dispatch_request(DaemonRequest::Personal { command }, state).await;
+        let DaemonResponse::Personal(reply) = result else {
+            panic!("unexpected personal response")
+        };
+        reply
+    }
+
+    #[tokio::test]
+    async fn personal_collect() {
+        for mode in [InputMode::StreamReplace, InputMode::PreeditPopup] {
+            let state = native_daemon(mode);
+            let picker = select_menu(&state, mode).await;
+            let word = picker.collect.clone().unwrap();
+            assert_eq!(word.text, "你好");
+            let action = PersonalCommand::Collect {
+                key: word,
+                picker: Some(picker.id.clone()),
+            };
+            let mut extra_commits = 0;
+            for _ in 0..2 {
+                let response = dispatch_request(
+                    DaemonRequest::Personal {
+                        command: action.clone(),
+                    },
+                    &state,
+                )
+                .await;
+                extra_commits += usize::from(matches!(
+                    response,
+                    DaemonResponse::EditReply(_) | DaemonResponse::Action { .. }
+                ));
+                assert!(matches!(response, DaemonResponse::Personal(_)));
+            }
+            let snap = state.learning.service.as_ref().unwrap().snapshot();
+            let rows = snap.semantic_rows().len();
+            assert_eq!((rows, extra_commits), (1, 0));
+            let [zeta_personal::Row::Word(word)] = &snap.semantic_rows()[..] else {
+                panic!()
+            };
+            assert!(word.flags.retained);
+            assert_eq!((word.explicit, word.ordinary), (0, 0));
+            assert_eq!(
+                state.sessions.lock().await["ime"].engine.revision(),
+                picker.id.revision
+            );
+            let first = send(&state, key(7, ' ', Some("nihao"))).await;
+            assert!(
+                matches!(first.action, EngineAction::Commit { ref text, .. } if text == "你好")
+            );
+            assert_eq!(manage(&state, action).await.result, PersonalResult::Stale);
+        }
+    }
+
+    async fn select_menu(state: &Arc<DaemonState>, mode: InputMode) -> EditReply {
+        for (i, ch) in "nihao".chars().enumerate() {
+            send(state, key(i as u64 + 1, ch, None)).await;
+        }
+        let mut open = key(6, ' ', Some("nihao"));
+        open.key = KeyEvent::special(
+            if mode == InputMode::PreeditPopup {
+                keysym::ISO_LEFT_TAB
+            } else {
+                keysym::TAB
+            },
+            Default::default(),
+        );
+        send(state, open).await
+    }
+
+    #[tokio::test]
+    async fn personal_pause() {
+        let state = native_daemon(InputMode::StreamReplace);
+        let service = state.learning.service.as_ref().unwrap();
+        assert!(
+            manage(&state, PersonalCommand::Pause { paused: true })
+                .await
+                .status
+                .unwrap()
+                .paused
+        );
+        let counts_before = service.snapshot().semantic_rows();
+        let reply = greeting(&state).await;
+        confirm(&state, &reply, Outcome::Applied).await;
+        let counts_after = service.snapshot().semantic_rows();
+        assert_eq!(counts_before, counts_after);
+        let command = PersonalCommand::Collect {
+            key: PersonalKey {
+                text: "你好".into(),
+                reading: vec!["NI".into(), "hao".into()],
+                lang: PersonalLanguage::Chinese,
+            },
+            picker: None,
+        };
+        assert_eq!(manage(&state, command).await.result, PersonalResult::Saved);
+        assert_eq!(service.snapshot().semantic_rows().len(), 1);
+        assert!(
+            !manage(&state, PersonalCommand::Pause { paused: false })
+                .await
+                .status
+                .unwrap()
+                .paused
+        );
+    }
+
+    #[tokio::test]
+    async fn personal_forget() {
+        let state = native_daemon(InputMode::StreamReplace);
+        for (i, ch) in "wojiao".chars().enumerate() {
+            send(&state, key(i as u64 + 1, ch, None)).await;
+        }
+        let commit = send(&state, key(7, ' ', Some("wojiao"))).await;
+        confirm(&state, &commit, Outcome::Applied).await;
+        let service = state.learning.service.as_ref().unwrap();
+        let wo = zeta_engine::LexemeKey::new(zeta_engine::Lang::Chinese, &["wo"], "我").unwrap();
+        assert!(service.snapshot().outgoing(&wo).next().is_some());
+        let action = PersonalCommand::Forget {
+            key: PersonalKey {
+                text: "叫".into(),
+                reading: vec!["jiao".into()],
+                lang: PersonalLanguage::Chinese,
+            },
+        };
+        assert_eq!(manage(&state, action).await.result, PersonalResult::Saved);
+        let snap = service.snapshot();
+        let related_pairs: Vec<_> = snap.outgoing(&wo).collect();
+        assert!(related_pairs.is_empty());
+        assert!(snap.entry(&wo).is_some());
+    }
+
+    fn chinese(text: &str, reading: &[&str]) -> PersonalKey {
+        PersonalKey {
+            text: text.to_owned(),
+            reading: reading.iter().map(|s| s.to_string()).collect(),
+            lang: PersonalLanguage::Chinese,
+        }
+    }
+
+    #[tokio::test]
+    async fn personal_pages_and_exact_reading_survive_restart() {
+        use zeta_personal::{PersonalService, SqliteStore};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("personal-v1.db");
+        let open = || {
+            let mut state = daemon();
+            Arc::get_mut(&mut state).unwrap().learning = learning::Learning::new(
+                PersonalService::new(Box::new(SqliteStore::open(&path).unwrap())).unwrap(),
+            );
+            state
+        };
+        let state = open();
+        let a = chinese("行", &["hang"]);
+        let b = chinese("行", &["xing"]);
+        let list = |cursor| PersonalCommand::List { limit: 1, cursor };
+        for key in [a.clone(), b.clone()] {
+            assert_eq!(
+                manage(&state, PersonalCommand::Collect { key, picker: None })
+                    .await
+                    .result,
+                PersonalResult::Saved
+            );
+        }
+        let page = manage(&state, list(None)).await;
+        assert_eq!(page.entries[0].key, a);
+        let next = manage(&state, list(page.next.clone())).await;
+        assert_eq!(next.entries[0].key, b);
+        assert!(next.next.is_none());
+        assert_eq!(
+            manage(&state, PersonalCommand::Forget { key: a.clone() })
+                .await
+                .result,
+            PersonalResult::Saved
+        );
+        assert_eq!(
+            manage(&state, list(page.next)).await.result,
+            PersonalResult::Stale
+        );
+        state.learning.service.as_ref().unwrap().shutdown().unwrap();
+        let reopened = open();
+        let page = manage(&reopened, list(None)).await;
+        assert_eq!(page.entries[0].key, b);
+        assert!(page.next.is_none());
+        assert!(
+            reopened
+                .learning
+                .service
+                .as_ref()
+                .unwrap()
+                .snapshot()
+                .barrier(&checked_key(&a).unwrap())
+                > 0
+        );
+        assert_eq!(
+            manage(&reopened, PersonalCommand::Clear).await.result,
+            PersonalResult::Saved
+        );
+        reopened
+            .learning
+            .service
+            .as_ref()
+            .unwrap()
+            .shutdown()
+            .unwrap();
+        assert!(manage(&open(), list(None)).await.entries.is_empty());
+    }
+
+    #[tokio::test]
+    async fn personal_picker_preserves_barriers_while_paused() {
+        let state = native_daemon(InputMode::StreamReplace);
+        manage(&state, PersonalCommand::Pause { paused: true }).await;
+        let picker = select_menu(&state, InputMode::StreamReplace).await;
+        let mut action = PersonalCommand::Collect {
+            key: picker.collect.unwrap(),
+            picker: Some(picker.id.clone()),
+        };
+        let mut old = picker.id;
+        old.focus_epoch += 1;
+        assert_eq!(
+            manage(
+                &state,
+                PersonalCommand::Collect {
+                    key: chinese("你", &["ni"]),
+                    picker: Some(old)
+                }
+            )
+            .await
+            .result,
+            PersonalResult::Stale
+        );
+        assert!(matches!(
+            manage(&state, action.clone()).await.result,
+            PersonalResult::Pending | PersonalResult::Saved
+        ));
+        let word = chinese("你好", &["ni", "hao"]);
+        assert_eq!(
+            manage(&state, PersonalCommand::Forget { key: word })
+                .await
+                .result,
+            PersonalResult::Saved
+        );
+        assert_eq!(
+            manage(&state, action.clone()).await.result,
+            PersonalResult::Stale
+        );
+        // An old, deleted offer also expires for a changed subrange.
+        if let PersonalCommand::Collect { key, .. } = &mut action {
+            *key = chinese("你", &["ni"]);
+        }
+        assert_eq!(
+            manage(&state, action.clone()).await.result,
+            PersonalResult::Stale
+        );
+        if let PersonalCommand::Collect { key, .. } = &mut action {
+            *key = chinese("行", &["xing"]);
+        }
+        assert_eq!(manage(&state, action).await.result, PersonalResult::Stale);
+        assert!(
+            manage(
+                &state,
+                PersonalCommand::List {
+                    limit: 50,
+                    cursor: None
+                }
+            )
+            .await
+            .entries
+            .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn personal_failed_save_retry_does_not_clear_again() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use zeta_personal::*;
+        struct FailingStore(VolatileStore, Arc<AtomicBool>);
+        impl LearningStore for FailingStore {
+            fn load(&mut self) -> StoreResult<Snapshot> {
+                self.0.load()
+            }
+            fn apply(&mut self, batch: &Batch) -> StoreResult<Receipt> {
+                self.0.apply(batch)
+            }
+            fn flush(&mut self) -> StoreResult<()> {
+                if self.1.load(Ordering::Relaxed) {
+                    Err(StoreError::Io)
+                } else {
+                    self.0.flush()
+                }
+            }
+            fn export(&mut self, cursor: &Cursor, limit: usize) -> StoreResult<Page> {
+                self.0.export(cursor, limit)
+            }
+        }
+        let mut state = daemon();
+        let fail = Arc::new(AtomicBool::new(true));
+        let store = FailingStore(VolatileStore::new().unwrap(), fail.clone());
+        Arc::get_mut(&mut state).unwrap().learning =
+            learning::Learning::new(PersonalService::new(Box::new(store)).unwrap());
+        let failed = manage(&state, PersonalCommand::Clear).await;
+        assert_eq!(failed.result, PersonalResult::Unsaved);
+        assert!(failed.status.unwrap().save_error);
+        let key = chinese("行", &["xing"]);
+        assert_eq!(
+            manage(
+                &state,
+                PersonalCommand::Collect {
+                    key: key.clone(),
+                    picker: None
+                }
+            )
+            .await
+            .result,
+            PersonalResult::Unsaved
+        );
+        assert_eq!(
+            manage(
+                &state,
+                PersonalCommand::Collect {
+                    key: key.clone(),
+                    picker: None
+                }
+            )
+            .await
+            .result,
+            PersonalResult::Unsaved
+        );
+        fail.store(false, Ordering::Relaxed);
+        let status = manage(&state, PersonalCommand::Status { retry_save: true })
+            .await
+            .status
+            .unwrap();
+        assert_eq!((status.visible.as_str(), status.saved.as_str()), ("2", "2"));
+        assert!(!status.save_error);
+        let snapshot = state.learning.service.as_ref().unwrap().snapshot();
+        assert_eq!(snapshot.meta().generation, 1);
+        assert!(
+            snapshot
+                .entry(&checked_key(&key).unwrap())
+                .unwrap()
+                .flags
+                .retained
+        );
+    }
+
+    #[tokio::test]
+    async fn personal_list_rejects_overflow_and_stale_pages() {
+        let state = native_daemon(InputMode::PreeditPopup);
+        for word in ["林", "琳", "临"] {
+            manage(
+                &state,
+                PersonalCommand::Collect {
+                    key: chinese(word, &["lin"]),
+                    picker: None,
+                },
+            )
+            .await;
+        }
+        let first = manage(
+            &state,
+            PersonalCommand::List {
+                limit: 1,
+                cursor: None,
+            },
+        )
+        .await;
+        let mut token: serde_json::Value = serde_json::from_str(&first.next.unwrap()).unwrap();
+        token[3] = serde_json::json!(u64::MAX);
+        let bad = manage(
+            &state,
+            PersonalCommand::List {
+                limit: 1,
+                cursor: Some(token.to_string()),
+            },
+        )
+        .await;
+        assert_eq!(bad.result, PersonalResult::Stale);
+        assert!(bad.entries.is_empty());
+    }
+
+    #[tokio::test]
+    async fn personal_doctor_distinguishes_unreadable_legacy_from_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.db");
+        drop(MemoryStore::open(&path).unwrap());
+        let mut state = native_daemon(InputMode::StreamReplace);
+        let st = Arc::get_mut(&mut state).unwrap();
+        st.memory = Arc::new(MemoryStore::open_legacy(&path).unwrap());
+        st.runtime.get_mut().config.general.memory_db_path = Some(path.clone());
+        let before = state.run_doctor().await;
+        assert_eq!(
+            before
+                .checks
+                .iter()
+                .find(|c| c.id == "memory_db")
+                .unwrap()
+                .status,
+            CheckSeverity::Ok
+        );
+        std::fs::write(&path, b"bad database").unwrap();
+        let after = state.run_doctor().await;
+        assert_eq!(
+            after
+                .checks
+                .iter()
+                .find(|c| c.id == "memory_db")
+                .unwrap()
+                .status,
+            CheckSeverity::Warn
+        );
+    }
 
     fn daemon() -> Arc<DaemonState> {
         let mut config = ZetaConfig::default();

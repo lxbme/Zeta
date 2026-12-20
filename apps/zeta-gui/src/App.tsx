@@ -120,7 +120,7 @@ const NAV_ITEMS: NavItem[] = [
     group: "settings",
     label: "词库与记忆",
     title: "词库与纠错记忆",
-    subtitle: "管理个性化纠错偏好与自定义项目热词",
+    subtitle: "管理个人词库、旧版纠错记忆与自定义热词",
     icon: BookOpen,
   },
   {
@@ -178,6 +178,7 @@ export function App() {
   const [theme, setTheme] = useState<ThemeConfig>(THEME_PRESETS["catppuccin-mocha"]);
   const [savedTheme, setSavedTheme] = useState<ThemeConfig>(THEME_PRESETS["catppuccin-mocha"]);
   const [memory, setMemory] = useState<MemoryEntryDto[]>([]);
+  const [legacyUnavailable, setLegacyUnavailable] = useState(false);
   const [wordsPath, setWordsPath] = useState("");
   const [wordsContent, setWordsContent] = useState("");
   const [savedWordsContent, setSavedWordsContent] = useState("");
@@ -237,13 +238,14 @@ export function App() {
     try {
       const [th, mem, [wp, wc], doc] = await Promise.all([
         api.getTheme(),
-        api.listMemory(80),
+        api.listMemory(80).catch(() => null),
         api.getUserWords(),
         api.getDoctor(),
       ]);
       setTheme(th);
       setSavedTheme(th);
-      setMemory(mem);
+      setLegacyUnavailable(mem === null);
+      setMemory(mem ?? []);
       setWordsPath(wp);
       setWordsContent(wc);
       setSavedWordsContent(wc);
@@ -824,6 +826,7 @@ export function App() {
           {nav === "memory" && (
             <MemoryView
               entries={memory}
+              legacyUnavailable={legacyUnavailable}
               wordsPath={wordsPath}
               wordsContent={wordsContent}
               wordsDirty={wordsDirty}

@@ -17,6 +17,42 @@ import type {
   ThemeConfig,
 } from "./types";
 
+export interface PersonalKey {
+  text: string;
+  lang: "chinese" | "english";
+  reading: string[];
+}
+
+export type PersonalCommand =
+  | { action: "list"; cursor?: string | null; limit?: number }
+  | { action: "collect" | "forget"; key: PersonalKey }
+  | { action: "clear" }
+  | { action: "pause"; paused: boolean }
+  | { action: "status"; retry_save?: boolean };
+
+export interface PersonalReply {
+  result: "ok" | "saved" | "pending" | "unsaved" | "already_retained" |
+    "stale" | "invalid" | "rejected" | "unavailable";
+  status: {
+    visible: string;
+    saved: string;
+    pending_writes: number;
+    pending_mining: number;
+    paused: boolean;
+    read_only: boolean;
+    save_error: boolean;
+  } | null;
+  entries: Array<{
+    key: PersonalKey;
+    explicit: number;
+    ordinary: number;
+    retained: boolean;
+    legacy: boolean;
+    mined: boolean;
+  }>;
+  next: string | null;
+}
+
 let mockVoice: ConfigSummary["voice"] = {
   enabled: false, hotkey: "Ctrl+Alt+Space", mode: "hold", active_profile: "openrouter",
   auto_commit: true, max_duration_secs: 120, timeout_secs: 60,
@@ -495,6 +531,11 @@ export const api = {
     if (isTauriRuntime()) return invoke<ThemeConfig>("update_theme", { theme, persist });
     mockTheme = theme;
     return mockTheme;
+  },
+
+  async personal(command: PersonalCommand): Promise<PersonalReply> {
+    if (!isTauriRuntime()) throw new Error("个人词库需要桌面服务");
+    return invoke<PersonalReply>("personal", { command });
   },
 
   async listMemory(limit = 60): Promise<MemoryEntryDto[]> {
