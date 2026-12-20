@@ -1030,6 +1030,145 @@ fn delivery_empty_ordinary_activation_after_password_can_verify_new_stream() {
     );
 }
 
+fn matched_letter_after_password() -> Keyboard {
+    use zwp_input_method_v2::Event::*;
+    let mut kb = Keyboard::new();
+    kb.content_type(ContentPurpose::Password, ContentHint::empty());
+    kb.im_event(Done);
+    kb.assert_direct(&[F, 23, 45, 20, 22, 19, 18]); // synthetic fixture
+    kb.im_event(Deactivate);
+    kb.im_event(Done);
+    kb.im_event(Activate);
+    kb.content_type(ContentPurpose::Normal, ContentHint::empty());
+    kb.echo("", 0, 0);
+    let daemon = serve(&mut kb, 1, |input| {
+        assert_eq!(input.evidence.confirmed_before.as_deref(), Some(""));
+        serde_json::json!({"action": {"type": "pass_through", "mode_badge": ""}})
+    });
+    kb.queue_pair(F);
+    kb.ime.drain_keyboard(&kb.qh);
+    daemon.join().unwrap();
+    assert_eq!(kb.events(), [Key(F, Pressed), Key(F, Released)]);
+    kb.ime.client = DaemonClient::new(PathBuf::new());
+    kb.echo("f", 1, 1);
+    let evidence = kb.ime.edit_evidence().request();
+    assert_eq!(evidence.confirmed_before.as_deref(), Some("f"));
+    assert!(!evidence.temporary_preedit);
+    kb
+}
+
+fn assert_late_reveal_is_private(mut kb: Keyboard) {
+    kb.echo("fixture", 7, 7);
+    let daemon = serve(&mut kb, 1, |input| {
+        assert!(input.evidence.confirmed_before.is_none());
+        assert!(input.evidence.temporary_preedit);
+        preview("f")
+    });
+    kb.queue_pair(F);
+    kb.ime.drain_keyboard(&kb.qh);
+    daemon.join().unwrap();
+    assert!(kb.ime.pending.surrounding_text.is_empty());
+    assert!(kb.events().is_empty());
+    assert_eq!(kb.ime.preedit_text, "f");
+}
+
+#[test]
+fn delivery_late_reveal_after_matching_prediction_avoids_private_context() {
+    assert_late_reveal_is_private(matched_letter_after_password());
+}
+
+#[test]
+fn delivery_late_reveal_after_matching_prediction_in_different_field() {
+    use zwp_input_method_v2::Event::*;
+    let mut kb = matched_letter_after_password();
+    kb.im_event(Deactivate);
+    kb.im_event(Done);
+    kb.im_event(Activate);
+    kb.content_type(ContentPurpose::Normal, ContentHint::empty());
+    assert_late_reveal_is_private(kb);
+}
+
+#[test]
+fn delivery_guard_can_predict_after_gtk_repeats_an_external_empty_echo() {
+    use zwp_input_method_v2::Event::*;
+    let mut kb = Keyboard::new();
+    kb.content_type(ContentPurpose::Password, ContentHint::empty());
+    kb.im_event(Done);
+    kb.im_event(Deactivate);
+    kb.im_event(Done);
+    kb.im_event(Activate);
+    kb.content_type(ContentPurpose::Normal, ContentHint::empty());
+    // GTK sends Other on activation, then repeats it in a separate batch.
+    for _ in 0..2 {
+        kb.im_event(TextChangeCause {
+            cause: WEnum::Value(ChangeCause::Other),
+        });
+        kb.echo("", 0, 0);
+    }
+    let daemon = serve(&mut kb, 1, |input| {
+        assert!(input.evidence.confirmed_before.is_none());
+        assert!(!input.evidence.temporary_preedit);
+        serde_json::json!({"action": {"type": "pass_through", "mode_badge": ""}})
+    });
+    kb.queue_pair(F);
+    kb.ime.drain_keyboard(&kb.qh);
+    daemon.join().unwrap();
+    assert_eq!(kb.events(), [Key(F, Pressed), Key(F, Released)]);
+    assert!(kb.ime.edit_evidence().request().confirmed_before.is_none());
+    kb.echo("f", 1, 1);
+    let evidence = kb.ime.edit_evidence().request();
+    assert_eq!(evidence.confirmed_before.as_deref(), Some("f"));
+    assert!(!evidence.temporary_preedit);
+    assert_late_reveal_is_private(kb);
+}
+
+#[test]
+fn delivery_guard_preserves_known_stream_echoes_across_a_commit() {
+    let mut kb = matched_letter_after_password();
+    let daemon = serve(&mut kb, 3, |input| {
+        let expected = ["f", "ff", "f甲"][input.seq as usize - 1];
+        assert_eq!(input.evidence.confirmed_before.as_deref(), Some(expected));
+        assert!(!input.evidence.temporary_preedit);
+        if input.seq == 2 {
+            serde_json::json!({"expected_suffix": "f", "action": {
+                "type": "commit", "mode_badge": "", "text": "甲", "delete_before_chars": 1
+            }})
+        } else {
+            serde_json::json!({"action": {"type": "pass_through", "mode_badge": ""}})
+        }
+    });
+    kb.echo("f", 1, 1); // Duplicate of the last confirmed report.
+    kb.queue_pair(F);
+    kb.ime.drain_keyboard(&kb.qh);
+    kb.echo("ff", 2, 2);
+    kb.queue_pair(57);
+    kb.ime.drain_keyboard(&kb.qh);
+    kb.echo("ff", 2, 2);
+    kb.echo("f", 1, 1); // GTK can first report the intermediate deletion.
+    assert!(kb.ime.delivery.deadline().is_some());
+    kb.echo("f甲", 4, 4);
+    assert!(kb.ime.delivery.deadline().is_none());
+    kb.echo("f甲", 4, 4);
+    kb.queue_pair(F);
+    kb.ime.drain_keyboard(&kb.qh);
+    daemon.join().unwrap();
+    assert_eq!(
+        kb.events(),
+        [
+            Key(F, Pressed),
+            Key(F, Released),
+            Key(F, Pressed),
+            Key(F, Released)
+        ]
+    );
+    assert_eq!(
+        kb.im_requests.iter().map(|r| r.0).collect::<Vec<_>>(),
+        ["delete_surrounding_text", "commit_string", "commit"]
+    );
+    kb.echo("f甲f", 5, 5);
+    assert_late_reveal_is_private(kb);
+}
+
 #[test]
 fn delivery_external_echo_cannot_clear_guard_after_empty_activation() {
     use zwp_input_method_v2::Event::*;

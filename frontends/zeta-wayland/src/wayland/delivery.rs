@@ -340,20 +340,34 @@ impl Delivery {
         !self.predictions.is_empty()
     }
 
-    pub fn expects(&self, text: &str, cursor: usize, anchor: usize) -> bool {
-        let target = self
+    // After a private field only an empty baseline, its verified echoes,
+    // and changes we initiated in this focus can identify public text.
+    pub fn knows_context(&self, text: &str, cursor: usize, anchor: usize) -> bool {
+        let waiting = self
             .waiting
             .as_ref()
-            .filter(|edit| Instant::now() < edit.deadline)
-            .and_then(|edit| edit.target.as_ref());
-        self.predictions
+            .filter(|edit| Instant::now() < edit.deadline);
+        self.observed
             .iter()
-            .chain(target)
+            .chain(&self.predictions)
+            .chain(waiting.and_then(|edit| edit.deleted.as_ref()))
+            .chain(waiting.and_then(|edit| edit.target.as_ref()))
             .any(|echo| echo.text == text && echo.cursor == cursor && echo.anchor == anchor)
     }
 
-    pub fn forward(&mut self, key: &KeyEvent) {
-        let Some(base) = self.predictions.back().or(self.observed.as_ref()) else {
+    pub fn forward(&mut self, key: &KeyEvent, empty_hint: bool) {
+        let empty = Echo {
+            focus_epoch: self.focus_epoch,
+            text: String::new(),
+            cursor: 0,
+            anchor: 0,
+        };
+        let Some(base) = self
+            .predictions
+            .back()
+            .or(self.observed.as_ref())
+            .or(empty_hint.then_some(&empty))
+        else {
             return;
         };
         let next = if key.modifiers.has_non_shift() {
@@ -534,9 +548,12 @@ mod tests {
     fn delivery_backspace_waits_for_the_later_matching_echo() {
         let mut d = ready("沉。");
         for ch in "yix".chars() {
-            d.forward(&KeyEvent::from_char(ch));
+            d.forward(&KeyEvent::from_char(ch), false);
         }
-        d.forward(&KeyEvent::special(keysym::BACKSPACE, Default::default()));
+        d.forward(
+            &KeyEvent::special(keysym::BACKSPACE, Default::default()),
+            false,
+        );
         for late in ["沉。y", "沉。yi", "沉。yix"] {
             d.observe(&echo(late));
             assert_eq!(d.evidence(false).request().confirmed_before, None);
@@ -546,8 +563,11 @@ mod tests {
             d.evidence(false).request().confirmed_before.as_deref(),
             Some("沉。yi")
         );
-        d.forward(&KeyEvent::from_char('x'));
-        d.forward(&KeyEvent::special(keysym::BACKSPACE, Default::default()));
+        d.forward(&KeyEvent::from_char('x'), false);
+        d.forward(
+            &KeyEvent::special(keysym::BACKSPACE, Default::default()),
+            false,
+        );
         d.observe(&echo("沉。yi"));
         assert_eq!(d.evidence(false).request().confirmed_before, None);
     }

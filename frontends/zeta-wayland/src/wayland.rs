@@ -197,8 +197,9 @@ pub struct WaylandImeState {
     chromium_client: bool,
     delivery: Delivery,
     bypass_word: bool,
-    // Deactivate/Activate can mean a password visibility toggle on the
-    // same widget. Carry only this bit across target changes.
+    // Deactivate/Activate can mean a password visibility toggle. Once a
+    // masked field has been seen, no later focus event identifies that
+    // widget reliably. Keep just this bit for the rest of the session.
     guard_echo: bool,
     pending: PendingImState,
     active: bool,
@@ -693,20 +694,19 @@ impl WaylandImeState {
             }
             return;
         }
-        // An empty baseline permits streaming again. A delayed nonempty
-        // report must first match our own fresh edit, including both offsets.
+        // An empty baseline permits streaming. Each nonempty echo must
+        // independently match public state derived from that baseline.
+        // A valid echo cannot vouch for a later one, even in this field.
         if pending.surrounding_text.is_empty() {
             return;
         }
-        if !pending.external_change
-            && self.delivery.expects(
+        if pending.external_change
+            || !self.delivery.knows_context(
                 &pending.surrounding_text,
                 pending.surrounding_cursor,
                 pending.surrounding_anchor,
             )
         {
-            self.guard_echo = false;
-        } else {
             pending.hide_surrounding();
             pending.external_change = true;
         }
@@ -990,7 +990,14 @@ impl WaylandImeState {
                 if self.popup.is_visible() {
                     self.hide_popup();
                 }
-                self.delivery.forward(&key);
+                // GTK can repeat an empty activation with cause Other.
+                // Predict what this public key would produce there without
+                // reinstating the revoked echo as evidence.
+                let empty_hint = self.guard_echo
+                    && self.pending.has_surrounding
+                    && self.pending.surrounding_text.is_empty()
+                    && !self.pending.unsafe_cursor();
+                self.delivery.forward(&key, empty_hint);
                 self.forward_app_press(time, evdev_key);
             }
             EngineAction::UpdatePreedit {
