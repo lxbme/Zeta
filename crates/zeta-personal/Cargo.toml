@@ -11,3 +11,6 @@ getrandom = "0.4"
 rpds = "1.2"
 rusqlite.workspace = true
 tempfile = "3"
+
+[dev-dependencies]
+serde_json.workspace = true

@@ -1,4 +1,6 @@
 //! Personal lexical aggregates shared by offline learning backends.
+mod learning;
+mod mining;
 mod snapshot;
 mod sqlite;
 mod store;
@@ -6,6 +8,10 @@ mod sync;
 mod transfer;
 mod volatile;
 
+pub use learning::{
+    Delta, EventId, Learner, LearningEvent, LearningSpan, LearningView, LegacyCount,
+};
+pub use mining::{MiningJob, MiningResult};
 pub use snapshot::{Snapshot, utc_day};
 pub use sqlite::{SqliteStore, StoreConfig, open_store};
 pub use store::*;

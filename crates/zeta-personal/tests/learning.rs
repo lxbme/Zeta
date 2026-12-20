@@ -1,0 +1,734 @@
+use std::fs;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use tempfile::tempdir;
+use zeta_engine::{
+    Bundle, DecodeInput, Decoder, Lang, LexemeKey, Manifest, PersonalHit, PersonalView, compile,
+};
+use zeta_personal::{
+    Delta, EventId, Learner, LearningEvent,
+    LearningSpan::{self, *},
+    LearningStore, MiningJob, Snapshot, SqliteStore, VolatileStore,
+};
+
+fn key(text: &str, reading: &str) -> LexemeKey {
+    LexemeKey::new(
+        Lang::Chinese,
+        &reading.split_whitespace().collect::<Vec<_>>(),
+        text,
+    )
+    .unwrap()
+}
+
+fn name() -> LexemeKey {
+    key("林钰墨", "lin yu mo")
+}
+
+fn parts() -> Vec<LexemeKey> {
+    vec![key("林", "lin"), key("钰", "yu"), key("墨", "mo")]
+}
+
+fn contexts() -> Vec<Vec<LexemeKey>> {
+    let fixture: Vec<Vec<[String; 2]>> =
+        serde_json::from_str(include_str!("fixtures/contexts.json")).unwrap();
+    fixture
+        .into_iter()
+        .map(|row| row.into_iter().map(|[t, r]| key(&t, &r)).collect())
+        .collect()
+}
+
+// Same synthetic T07 model and frequency scale. The name is OOV.
+fn bundle() -> Arc<Bundle> {
+    static BUNDLE: OnceLock<Arc<Bundle>> = OnceLock::new();
+    BUNDLE
+        .get_or_init(|| {
+            let dir = tempdir().unwrap();
+            let path = |name| dir.path().join(name);
+            let words = concat!(
+                include_str!("../../zeta-engine/tests/data/lexicon.tsv"),
+                "\n和\the\t20\n去\tqu\t20\n上班\tshang ban\t23\n",
+                "吕\tlv\t20\n林\tlin\t8\n榆\tyu\t3\n蘑\tmo\t1\n",
+                "来了\tlai le\t20\n开会\tkai hui\t20\n明天\tming tian\t20\n",
+            );
+            let pairs = include_str!("../../zeta-engine/tests/data/pairs.tsv");
+            let manifest = concat!(
+                "[[sources]]\npath='words'\nformat='lexicon'\n",
+                "[[sources]]\npath='pairs'\nformat='pairs'\n",
+            );
+            fs::write(path("words"), words).unwrap();
+            fs::write(path("pairs"), pairs).unwrap();
+            fs::write(path("manifest"), manifest).unwrap();
+            let report =
+                compile(&Manifest::load(&path("manifest")).unwrap(), &path("out")).unwrap();
+            assert!(report.sources.iter().all(|s| s.rejected.is_empty()));
+            Arc::new(Bundle::open(&path("out")).unwrap())
+        })
+        .clone()
+}
+
+fn top(raw: &str, view: &dyn PersonalView) -> String {
+    Decoder::new(bundle())
+        .decode(&DecodeInput::new(raw), view)
+        .remove(0)
+        .text
+}
+
+fn empty() -> Arc<Snapshot> {
+    Arc::new(VolatileStore::new().unwrap().load().unwrap())
+}
+
+fn step(l: &mut Learner, delta: Delta) -> Option<MiningJob> {
+    assert!(!delta.is_ignored());
+    l.accept(delta).unwrap().1
+}
+
+fn observe(l: &mut Learner, id: u64, spans: Vec<LearningSpan>) -> Option<MiningJob> {
+    let e = LearningEvent::new(EventId(id), l.view(), spans);
+    let d = l.observe(&e);
+    step(l, d)
+}
+
+fn mine(l: &mut Learner, job: MiningJob) {
+    let delta = l.finish_mining(job.run());
+    step(l, delta);
+}
+
+#[test]
+fn one_shot() {
+    let mut l = Learner::new(empty());
+    let pinned = l.view();
+    assert_ne!(top("wojiaolinyumo", &*pinned), "我叫林钰墨");
+    let event = LearningEvent::new(EventId(1), pinned.clone(), vec![Selected(parts())]);
+    let d = l.observe(&event);
+    assert!(d.is_strong());
+    assert!(l.snapshot().entry(&name()).is_none());
+    step(&mut l, d);
+    assert!(l.observe(&event).is_ignored());
+    assert_eq!(l.snapshot().entry(&name()).unwrap().explicit, 1);
+    for part in parts() {
+        assert_eq!(l.snapshot().count(&part), 0);
+    }
+    let view = l.view();
+    let best = |raw| top(raw, &*view);
+    assert_eq!(best("wojiaolinyumo"), "我叫林钰墨");
+    assert_eq!(best("linyumo"), "林钰墨");
+    assert_eq!(best("linyumolaile"), "林钰墨来了");
+    assert_eq!(best("mingtianlinyumokaihui"), "明天林钰墨开会");
+    assert_ne!(top("linyumo", &*pinned), "林钰墨");
+}
+
+#[test]
+fn contrast() {
+    let mut l = Learner::new(empty());
+    observe(
+        &mut l,
+        1,
+        vec![
+            Default(key("我", "wo")),
+            Default(key("叫", "jiao")),
+            Selected(vec![key("李想", "li xiang")]),
+        ],
+    );
+    let view = l.view();
+    let best = |raw| top(raw, &*view);
+    assert_eq!(best("wojiaolixiang"), "我叫李想");
+    assert_eq!(best("wohelixiangqushangban"), "我和李想去上班");
+    assert_eq!(best("wodelixiang"), "我的理想");
+}
+
+#[test]
+fn undo() {
+    let mut l = Learner::new(empty());
+    let prefix = key("叫", "jiao");
+    let spans = vec![Default(prefix.clone()), Selected(parts())];
+    observe(&mut l, 1, spans.clone());
+    let prior = l.snapshot().count(&name());
+    observe(&mut l, 2, spans);
+    let delta = l.undo(EventId(2));
+    step(&mut l, delta);
+    let after_undo = l.snapshot().count(&name());
+    assert_eq!(after_undo, prior);
+    assert_eq!(l.snapshot().pair_entry(&prefix, &name()).unwrap().count, 1);
+    assert!(l.undo(EventId(2)).is_ignored());
+    let delta = l.undo(EventId(1));
+    step(&mut l, delta);
+    assert!(l.snapshot().semantic_rows().is_empty());
+}
+
+#[test]
+fn self_boost() {
+    let mut l = Learner::new(empty());
+    for (i, row) in contexts().into_iter().enumerate() {
+        let job = observe(
+            &mut l,
+            1 + i as u64,
+            row.into_iter().map(Predicted).collect(),
+        );
+        assert!(job.is_none());
+    }
+    let promoted_from_own_predictions = l.snapshot().entry(&name()).is_some();
+    assert!(!promoted_from_own_predictions);
+    assert!(l.snapshot().semantic_rows().is_empty());
+}
+
+fn default_spans(row: &[LexemeKey]) -> Vec<LearningSpan> {
+    row.iter().cloned().map(Default).collect()
+}
+
+fn defaults(l: &mut Learner, id: u64, row: &[LexemeKey]) {
+    let job = observe(l, id, default_spans(row)).unwrap();
+    mine(l, job);
+}
+
+fn evidence(view: &dyn PersonalView, k: &LexemeKey) -> f32 {
+    let ids = k
+        .reading()
+        .iter()
+        .map(|s| bundle().syllable(s).unwrap())
+        .collect::<Vec<_>>();
+    let mut score = None;
+    view.visit(&ids, &mut |hit| {
+        if let PersonalHit::Word { key, evidence, .. } = hit
+            && *key == k
+        {
+            score = Some(*evidence)
+        }
+    });
+    score.unwrap()
+}
+
+#[test]
+fn confirmed_group_in_a_sentence_survives_reopen_without_sentence_history() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("personal.db");
+    let mut store = SqliteStore::open(&file).unwrap();
+    let mut l = Learner::new(Arc::new(store.load().unwrap()));
+    let prefix = key("叫", "jiao");
+    let suffix = key("来了", "lai le");
+    let e = LearningEvent::new(
+        EventId(1),
+        l.view(),
+        vec![
+            Default(key("我", "wo")),
+            Default(prefix.clone()),
+            Selected(parts()),
+            Default(suffix.clone()),
+        ],
+    );
+    let d = l.observe(&e);
+    let batch = l.accept(d).unwrap().0.unwrap();
+    store.apply(&batch).unwrap();
+    store.flush().unwrap();
+    drop(store);
+    let reopened = SqliteStore::open(&file).unwrap().load().unwrap();
+    assert_eq!(reopened.semantic_rows(), l.snapshot().semantic_rows());
+    assert_eq!(reopened.count(&name()), 1);
+    assert_eq!(reopened.entry(&prefix).unwrap().ordinary, 1);
+    assert_eq!(reopened.entry(&prefix).unwrap().explicit, 0);
+    assert_eq!(reopened.pair_entry(&prefix, &name()).unwrap().count, 1);
+    assert_eq!(reopened.pair_entry(&name(), &suffix).unwrap().count, 1);
+    assert_eq!(reopened.count(&key("林钰墨来了", "lin yu mo lai le")), 0);
+    assert_eq!(top("wojiaolinyumo", &reopened), "我叫林钰墨");
+    let data = fs::read(file).unwrap();
+    for s in ["我叫林钰墨来了", "wojiaolinyumolaile"] {
+        assert!(!data.windows(s.len()).any(|w| w == s.as_bytes()));
+    }
+}
+
+#[test]
+fn changed_suffix_is_local_only_and_literals_break_adjacency() {
+    let mut l = Learner::new(empty());
+    let p = parts();
+    let before = key("叫", "jiao");
+    let other = key("来了", "lai le");
+    let spans = vec![
+        Default(before.clone()),
+        Default(p[0].clone()),
+        Partial(p[1].clone()),
+        Partial(p[2].clone()),
+        Break,
+        Default(other.clone()),
+    ];
+    let job = observe(&mut l, 1, spans).unwrap();
+    mine(&mut l, job);
+    assert!(l.view().pair(&p[0], &p[1]) > 0.);
+    assert!(l.view().pair(&p[1], &p[2]) > 0.);
+    assert_eq!(l.view().pair(&p[2], &other), 0.);
+    assert_eq!(l.snapshot().pair(&p[0], &p[1]), 0.);
+    for k in [&p[1], &p[2], &name(), &key("钰墨", "yu mo")] {
+        assert_eq!(l.snapshot().count(k), 0);
+    }
+    let d = l.undo(EventId(1));
+    step(&mut l, d);
+    assert_eq!(l.view().pair(&p[0], &p[1]), 0.);
+    assert_eq!(l.pending_fragments(), 0);
+    assert!(
+        observe(
+            &mut l,
+            2,
+            vec![Default(before.clone()), Break, Default(other.clone())]
+        )
+        .is_none()
+    );
+    assert_eq!(l.snapshot().pair(&before, &other), 0.);
+}
+
+#[test]
+fn same_sentence_repetition_only_builds_weak_associations() {
+    let mut l = Learner::new(empty());
+    let rows = contexts();
+    for i in 1..=12 {
+        defaults(&mut l, i, &rows[0]);
+    }
+    assert_eq!(l.snapshot().count(&name()), 0);
+    assert_eq!(
+        l.snapshot().count(&key("林钰墨来了", "lin yu mo lai le")),
+        0
+    );
+    assert_eq!(
+        l.snapshot()
+            .pair_entry(&parts()[0], &parts()[1])
+            .unwrap()
+            .count,
+        12
+    );
+    assert!(evidence(&*l.view(), &parts()[0]) <= 1.);
+}
+
+#[test]
+fn cross_context_mining_selects_stable_cut_and_tracks_all_contributors() {
+    let mut l = Learner::new(empty());
+    let rows = contexts();
+    defaults(&mut l, 1, &rows[0]);
+    defaults(&mut l, 2, &rows[1]);
+    assert_eq!(l.snapshot().count(&name()), 0);
+    defaults(&mut l, 3, &rows[2]);
+    assert!(l.snapshot().entry(&name()).unwrap().flags.mined);
+    assert_eq!(l.snapshot().count(&name()), 1);
+    assert_eq!(l.snapshot().count(&key("钰墨", "yu mo")), 0);
+    assert_eq!(l.snapshot().count(&key("林钰", "lin yu")), 0);
+    assert_eq!(top("wojiaolinyumo", &*l.view()), "我叫林钰墨");
+    let undo = l.undo(EventId(1));
+    step(&mut l, undo);
+    assert_eq!(l.snapshot().count(&name()), 0);
+    defaults(&mut l, 4, &rows[0]);
+    assert_eq!(l.snapshot().count(&name()), 1);
+    let replacement = LearningEvent::new(
+        EventId(5),
+        l.view(),
+        vec![Selected(vec![key("我的", "wo de")])],
+    );
+    let d = l.replace(EventId(2), &replacement);
+    step(&mut l, d);
+    assert_eq!(l.snapshot().count(&name()), 0);
+    assert_eq!(l.snapshot().count(&key("我的", "wo de")), 1);
+}
+
+#[test]
+fn replace_is_atomic_and_preserves_intervening_history_and_retention() {
+    let mut l = Learner::new(empty());
+    let a = key("理想", "li xiang");
+    let b = key("李想", "li xiang");
+    let spans = vec![Default(a.clone()), Selected(vec![b.clone()])];
+    observe(&mut l, 1, spans.clone());
+    let collect = l.collect(&l.view(), b.clone());
+    step(&mut l, collect);
+    observe(&mut l, 2, spans);
+    let prev_seq = l.snapshot().meta().seq;
+    let e = LearningEvent::new(
+        EventId(3),
+        l.view(),
+        vec![Selected(vec![a.clone()]), Default(b.clone())],
+    );
+    let d = l.replace(EventId(1), &e);
+    assert!(d.is_strong());
+    assert!(d.mutations().iter().all(|m| !matches!(m,zeta_personal::Mutation::Word{explicit,ordinary,..} if explicit.signum()*ordinary.signum()<0)));
+    step(&mut l, d);
+    assert_eq!(l.snapshot().meta().seq, prev_seq + 1);
+    for k in [&a, &b] {
+        let snap = l.snapshot();
+        let entry = snap.entry(k).unwrap();
+        assert_eq!((entry.ordinary, entry.explicit), (1, 1));
+    }
+    assert_eq!(l.snapshot().pair_entry(&a, &b).unwrap().count, 2);
+    assert!(l.undo(EventId(1)).is_ignored());
+    assert!(l.replace(EventId(1), &e).is_ignored());
+    for id in [2, 3] {
+        let d = l.undo(EventId(id));
+        step(&mut l, d);
+    }
+    assert!(l.snapshot().entry(&b).unwrap().flags.retained);
+    assert_eq!(l.snapshot().count(&b), 0);
+    assert!(l.snapshot().entry(&a).is_none());
+    assert_eq!(l.snapshot().pair(&a, &b), 0.);
+}
+
+#[test]
+fn thirty_minute_recency_does_not_stack_or_rewrite_history() {
+    let clock = Arc::new(AtomicU64::new(86_400));
+    let t = clock.clone();
+    let mut l = Learner::with_clock(empty(), move || t.load(Ordering::SeqCst));
+    let a = key("李想", "li xiang");
+    let b = key("理想", "li xiang");
+    observe(
+        &mut l,
+        1,
+        vec![Selected(vec![a.clone()]), Default(b.clone())],
+    );
+    let view = l.view();
+    let base = l.snapshot().at_day(1);
+    assert_eq!(evidence(&*view, &a), evidence(&base, &a));
+    assert_eq!(evidence(&*view, &b), 0.5);
+    clock.fetch_add(900, Ordering::SeqCst);
+    assert_eq!(evidence(&*l.view(), &b), 0.25);
+    assert_eq!(evidence(&*view, &b), 0.5);
+    clock.fetch_add(900, Ordering::SeqCst);
+    assert_eq!(evidence(&*l.view(), &b), evidence(&base, &b));
+    assert!(l.undo(EventId(1)).is_ignored());
+    observe(&mut l, 2, vec![Predicted(b.clone())]);
+    assert_eq!(l.snapshot().count(&b), 1);
+    assert_eq!(evidence(&*l.view(), &b), 0.5);
+    let d = l.undo(EventId(2));
+    step(&mut l, d);
+    assert_eq!(evidence(&*l.view(), &b), evidence(&base, &b));
+    assert_eq!(l.snapshot().count(&b), 1);
+}
+
+#[test]
+fn stale_prepared_delta_cannot_restore_undo_or_overwrite_other_learner() {
+    let mut l = Learner::new(empty());
+    let old = l.view();
+    let e = LearningEvent::new(EventId(2), old.clone(), vec![Selected(parts())]);
+    let stale = l.observe(&e);
+    let dropped = l.observe(&e);
+    drop(dropped);
+    assert_eq!(l.snapshot().count(&name()), 0);
+    observe(&mut l, 1, vec![Default(key("我", "wo"))]);
+    assert!(l.accept(stale).is_err());
+    let d = l.observe(&e);
+    step(&mut l, d);
+    assert_eq!(l.snapshot().count(&name()), 1);
+    let mut reopened = Learner::new(l.snapshot());
+    let d = l.undo(EventId(2));
+    assert!(reopened.accept(d).is_err());
+    assert!(reopened.observe(&e).is_ignored());
+    assert!(reopened.undo(EventId(2)).is_ignored());
+}
+
+#[test]
+fn undo_and_forget_invalidate_pending_jobs_and_reteach_does_not_restore_old_work() {
+    let mut l = Learner::new(empty());
+    let rows = contexts();
+    defaults(&mut l, 1, &rows[0]);
+    defaults(&mut l, 2, &rows[1]);
+    let job = observe(&mut l, 3, default_spans(&rows[2])).unwrap();
+    let d = l.undo(EventId(3));
+    step(&mut l, d);
+    assert!(l.finish_mining(job.run()).is_ignored());
+    let job = observe(&mut l, 4, default_spans(&rows[2])).unwrap();
+    let old = l.view();
+    let d = l.forget(name());
+    step(&mut l, d);
+    assert!(l.collect(&old, name()).is_ignored());
+    observe(&mut l, 5, vec![Default(name())]);
+    assert!(l.snapshot().entry(&name()).is_none());
+    observe(&mut l, 6, vec![Selected(parts())]);
+    mine(&mut l, job);
+    assert_eq!(l.snapshot().count(&name()), 1);
+    let stale = LearningEvent::new(EventId(7), old, vec![Selected(parts())]);
+    assert!(l.observe(&stale).is_ignored());
+    let job = observe(&mut l, 8, default_spans(&rows[0])).unwrap();
+    let d = l.forget(parts()[1].clone());
+    step(&mut l, d);
+    assert!(l.finish_mining(job.run()).is_ignored());
+    let job = observe(&mut l, 9, default_spans(&rows[2])).unwrap();
+    let d = l.clear();
+    step(&mut l, d);
+    assert!(l.finish_mining(job.run()).is_ignored());
+    assert!(l.snapshot().semantic_rows().is_empty());
+}
+
+#[test]
+fn pause_is_a_fence_and_intentional_long_collection_still_works() {
+    let mut l = Learner::new(empty());
+    let rows = contexts();
+    let job = observe(&mut l, 1, default_spans(&rows[0])).unwrap();
+    let first = l.view();
+    let d = l.observe(&LearningEvent::new(
+        EventId(2),
+        first.clone(),
+        vec![Selected(parts())],
+    ));
+    l.set_paused(true);
+    assert!(l.accept(d).is_err());
+    let paused = l.view();
+    let e = LearningEvent::new(EventId(3), paused.clone(), vec![Selected(parts())]);
+    assert!(l.observe(&e).is_ignored());
+    assert!(l.undo(EventId(1)).is_ignored());
+    let long = key(&"青".repeat(29), &["qing"; 29].join(" "));
+    let d = l.collect(&paused, long.clone());
+    step(&mut l, d);
+    assert!(l.collect(&paused, long.clone()).is_ignored());
+    assert!(l.snapshot().entry(&long).unwrap().flags.retained);
+    assert_eq!(l.snapshot().count(&long), 0);
+    l.set_paused(false);
+    assert!(l.observe(&e).is_ignored());
+    assert!(
+        l.observe(&LearningEvent::new(
+            EventId(4),
+            first,
+            vec![Selected(parts())]
+        ))
+        .is_ignored()
+    );
+    assert!(l.finish_mining(job.run()).is_ignored());
+    assert_eq!(l.snapshot().count(&name()), 0);
+    assert_eq!(l.snapshot().count(&parts()[0]), 1);
+}
+
+#[test]
+fn delayed_preparation_cannot_undo_after_the_window() {
+    let clock = Arc::new(AtomicU64::new(100));
+    let time = clock.clone();
+    let mut l = Learner::with_clock(empty(), move || time.load(Ordering::SeqCst));
+    observe(&mut l, 1, vec![Selected(parts())]);
+    clock.fetch_add(1799, Ordering::SeqCst);
+    let late = l.undo(EventId(1));
+    assert!(!late.is_ignored());
+    clock.fetch_add(1, Ordering::SeqCst);
+    assert!(l.accept(late).is_err());
+    assert_eq!(l.snapshot().count(&name()), 1);
+}
+
+#[test]
+fn recently_evicted_pair_cannot_be_debited_after_recreation() {
+    let mut l = Learner::new(empty());
+    let left = key("我", "wo");
+    let right = |n| key(&"青".repeat(n), &vec!["qing"; n].join(" "));
+    let spans = |n| vec![Default(left.clone()), Default(right(n))];
+    for i in 1..=17 {
+        observe(&mut l, i as u64, spans(i));
+    }
+    assert!(l.snapshot().pair_entry(&left, &right(17)).is_none());
+    let d = l.forget(right(2));
+    step(&mut l, d);
+    observe(&mut l, 18, spans(17));
+    let d = l.undo(EventId(17));
+    step(&mut l, d);
+    assert_eq!(l.snapshot().pair_entry(&left, &right(17)).unwrap().count, 1);
+}
+
+#[test]
+fn malformed_groups_and_unaligned_text_are_ignored() {
+    let mut l = Learner::new(empty());
+    for spans in [
+        vec![Selected(vec![])],
+        vec![Selected(vec![key("我叫林钰墨", "lin yu mo")])],
+        vec![Default(key("我。", "wo jiao"))],
+        vec![Break],
+        vec![Selected(vec![
+            name(),
+            LexemeKey::new(Lang::English, &["lv"], "LV").unwrap(),
+        ])],
+        vec![Default(key("我", "wo")); 513],
+    ] {
+        let event = LearningEvent::new(EventId(1), l.view(), spans);
+        assert!(l.observe(&event).is_ignored());
+    }
+    assert!(l.snapshot().semantic_rows().is_empty());
+}
+
+#[test]
+fn bounded_window_discards_old_support_without_undoing_durable_history() {
+    let mut l = Learner::new(empty());
+    let delayed = observe(&mut l, 1, default_spans(&contexts()[0])).unwrap();
+    for n in 2..=257 {
+        observe(&mut l, n, vec![Selected(parts())]);
+    }
+    assert!(l.finish_mining(delayed.run()).is_ignored());
+    assert!(l.undo(EventId(1)).is_ignored());
+    assert_eq!(l.snapshot().count(&name()), 256);
+}
+
+#[test]
+fn actual_decoder_sources_gate_independent_automatic_evidence() {
+    let mut l = Learner::new(empty());
+    let mut decoder = Decoder::new(bundle());
+    let decode = |decoder: &mut Decoder, l: &Learner, raw: &str| {
+        decoder
+            .decode(&DecodeInput::new(raw), &*l.view())
+            .remove(0)
+            .segments
+            .remove(0)
+    };
+    let cold = decode(&mut decoder, &l, "lixiang");
+    assert!(matches!(LearningSpan::automatic(&cold, false), Default(_)));
+    observe(&mut l, 1, vec![Selected(parts())]);
+    let predicted = decode(&mut decoder, &l, "linyumo");
+    assert!(matches!(
+        LearningSpan::automatic(&predicted, true),
+        Predicted(_)
+    ));
+    let job = observe(&mut l, 2, vec![LearningSpan::automatic(&predicted, false)]);
+    assert!(job.is_none());
+    assert_eq!(l.snapshot().count(&name()), 1);
+    observe(&mut l, 3, vec![Selected(vec![key("李想", "li xiang")])]);
+    let combined = decode(&mut decoder, &l, "lixiang");
+    assert!(matches!(
+        LearningSpan::automatic(&combined, false),
+        Predicted(_)
+    ));
+    assert!(matches!(
+        LearningSpan::automatic(&combined, true),
+        Default(_)
+    ));
+    let raw = decode(&mut decoder, &l, "https://example.test");
+    assert!(matches!(LearningSpan::automatic(&raw, false), Break));
+}
+
+#[test]
+fn explicit_only_skips_mining_and_can_still_undo() {
+    let mut l = Learner::new(empty());
+    for (i, row) in contexts().into_iter().enumerate() {
+        let e = LearningEvent::new(
+            EventId(i as u64),
+            l.view(),
+            row.into_iter().map(Partial).collect(),
+        );
+        let mut d = l.observe(&e);
+        assert!(d.is_strong());
+        d.skip_mining();
+        assert!(step(&mut l, d).is_none());
+    }
+    assert_eq!(l.pending_fragments(), 0);
+    assert!(l.snapshot().semantic_rows().is_empty());
+    let p = parts();
+    assert!(l.view().pair(&p[0], &p[1]) > 0.);
+    for i in 0..3 {
+        let d = l.undo(EventId(i));
+        step(&mut l, d);
+    }
+    assert_eq!(l.view().pair(&p[0], &p[1]), 0.);
+}
+
+#[test]
+fn guard_legacy_counts_day_and_marker_as_one_transition() {
+    use std::collections::BTreeMap;
+    use zeta_personal::LegacyCount;
+    let mut l = Learner::with_clock(empty(), || 86_400);
+    let origin = l.view();
+    let keep = key("理想", "li xiang");
+    let forgotten = key("李想", "li xiang");
+    observe(&mut l, 1, vec![Default(keep.clone())]);
+    let d = l.collect(&origin, keep.clone());
+    step(&mut l, d);
+    let d = l.forget(forgotten.clone());
+    step(&mut l, d);
+    observe(&mut l, 2, vec![Selected(vec![forgotten.clone()])]);
+    let counts = LegacyCount {
+        explicit: 8,
+        last_day: 10,
+    };
+    let invalid = BTreeMap::from([(
+        keep.clone(),
+        LegacyCount {
+            explicit: 0,
+            ..counts
+        },
+    )]);
+    assert!(l.import_legacy(&origin, &invalid).is_err());
+    assert!(!l.snapshot().meta().legacy_suppressed());
+    let input = BTreeMap::from([(keep.clone(), counts), (forgotten.clone(), counts)]);
+    let d = l.import_legacy(&origin, &input).unwrap();
+    assert!(d.is_strong());
+    assert_eq!(d.mutations().len(), 2);
+    step(&mut l, d);
+    assert!(l.snapshot().meta().legacy_imported);
+    let snap = l.snapshot();
+    let row = snap.entry(&keep).unwrap();
+    assert!(row.flags.retained && row.flags.legacy);
+    assert_eq!((row.explicit, row.ordinary, row.last_day), (8, 1, 10));
+    assert_eq!(snap.count(&forgotten), 1);
+    assert!(l.import_legacy(&origin, &input).unwrap().is_ignored());
+    let d = l.undo(EventId(1));
+    step(&mut l, d);
+    assert_eq!(l.snapshot().count(&keep), 8);
+}
+
+#[test]
+fn supports_from_different_splits_are_not_extended_across_a_constant_neighbor() {
+    let mut l = Learner::new(empty());
+    let mut rows = contexts();
+    rows[0].splice(0..2, [key("林钰", "lin yu")]);
+    rows[1].splice(3..5, [key("钰墨", "yu mo")]);
+    for (i, row) in rows.iter().enumerate() {
+        defaults(&mut l, i as u64, row);
+    }
+    assert_eq!(l.snapshot().count(&name()), 1);
+    assert!(
+        !l.snapshot()
+            .entry(&key("钰墨", "yu mo"))
+            .unwrap()
+            .flags
+            .mined
+    );
+    assert!(
+        !l.snapshot()
+            .entry(&key("林钰", "lin yu"))
+            .unwrap()
+            .flags
+            .mined
+    );
+}
+
+#[test]
+fn bounded_fragments_expire_and_fresh_contexts_cannot_reuse_expired_support() {
+    let clock = Arc::new(AtomicU64::new(0));
+    let time = clock.clone();
+    let mut l = Learner::with_clock(empty(), move || time.load(Ordering::SeqCst));
+    let rows = contexts();
+    defaults(&mut l, 1, &rows[0]);
+    defaults(&mut l, 2, &rows[1]);
+    let stale = observe(&mut l, 3, default_spans(&rows[2])).unwrap();
+    assert!(l.pending_fragments() > 0);
+    clock.store(1800, Ordering::SeqCst);
+    l.prune();
+    assert_eq!(l.pending_fragments(), 0);
+    assert!(l.finish_mining(stale.run()).is_ignored());
+    defaults(&mut l, 4, &rows[2]);
+    assert_eq!(l.snapshot().count(&name()), 0);
+    for i in 0..40 {
+        let spans = (0..24)
+            .map(|j| {
+                let ch = char::from_u32(0x4e00 + i * 24 + j).unwrap();
+                Partial(key(&ch.to_string(), "li"))
+            })
+            .collect();
+        let job = observe(&mut l, 5 + u64::from(i), spans).unwrap();
+        mine(&mut l, job);
+        assert!(l.pending_fragments() <= 4096);
+    }
+    assert_eq!(l.pending_fragments(), 4096);
+}
+
+#[test]
+fn changing_prediction_attribution_is_not_a_new_sentence_context() {
+    let mut l = Learner::new(empty());
+    let left = key("叫", "jiao");
+    let right = key("来了", "lai le");
+    for (id, (a, b)) in [
+        (Default(left.clone()), Default(right.clone())),
+        (Predicted(left.clone()), Default(right.clone())),
+        (Default(left), Predicted(right)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut spans = vec![a];
+        spans.extend(parts().into_iter().map(Partial));
+        spans.push(b);
+        let job = observe(&mut l, id as u64, spans).unwrap();
+        mine(&mut l, job);
+    }
+    assert_eq!(l.snapshot().count(&name()), 0);
+}

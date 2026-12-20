@@ -1,0 +1,236 @@
+//! Short-lived evidence only. Enumerate overlapping cuts on a worker. The
+//! learner accepts the result once, conditional on its original observation.
+use std::collections::BTreeMap;
+use std::sync::{Arc, Weak};
+
+use rpds::RedBlackTreeMapSync as Map;
+use zeta_engine::{Lang, LexemeKey, SnapshotId};
+
+use crate::{EventId, Snapshot};
+
+const MAX_SYLLABLES: usize = 8;
+const MAX_PENDING: usize = 4096;
+const MAX_PER_JOB: usize = 128;
+
+pub(crate) struct Token {
+    pub key: LexemeKey,
+    pub corrected: bool,
+    pub eligible: bool,
+}
+
+/// Bounded, process-local work over canonical lexical spans. Dropping a
+/// job does not undo its confirmed selection.
+pub struct MiningJob {
+    pub(crate) id: EventId,
+    pub(crate) ticket: SnapshotId,
+    pub(crate) origin: Arc<Snapshot>,
+    pub(crate) runs: Vec<Vec<Token>>,
+}
+
+pub struct MiningResult {
+    pub(crate) id: EventId,
+    pub(crate) ticket: SnapshotId,
+    pub(crate) observations: BTreeMap<LexemeKey, Boundary>,
+}
+
+// Compare the adjacent syllable and character, independent of how the
+// decoder happened to split the neighboring word on this observation.
+type Neighbor = Option<(&'static str, char)>;
+
+#[derive(Clone)]
+pub(crate) struct Boundary {
+    left: Neighbor,
+    right: Neighbor,
+    corrected: bool,
+    pub barrier: u64,
+}
+
+impl MiningJob {
+    pub fn run(self) -> MiningResult {
+        let mut observations = BTreeMap::new();
+        'runs: for words in self.runs {
+            for start in 0..words.len() {
+                let mut text = String::new();
+                let mut reading = Vec::new();
+                let mut corrected = false;
+                for (end, token) in words.iter().enumerate().skip(start) {
+                    if !token.eligible || reading.len() + token.key.reading().len() > MAX_SYLLABLES
+                    {
+                        break;
+                    }
+                    text.push_str(token.key.text());
+                    reading.extend_from_slice(token.key.reading());
+                    corrected |= token.corrected;
+                    if end == start {
+                        continue;
+                    }
+                    let Ok(key) = LexemeKey::new(Lang::Chinese, &reading, &text) else {
+                        continue;
+                    };
+                    // Even if both endpoints are missing in this sentence,
+                    // promotion still requires independent changes on BOTH sides.
+                    let left = start.checked_sub(1).and_then(|i| {
+                        let k = &words[i].key;
+                        Some((*k.reading().last()?, k.text().chars().next_back()?))
+                    });
+                    let right = words.get(end + 1).and_then(|token| {
+                        let k = &token.key;
+                        Some((*k.reading().first()?, k.text().chars().next()?))
+                    });
+                    let barrier = self.origin.barrier(&key);
+                    observations.entry(key).or_insert(Boundary {
+                        left,
+                        right,
+                        corrected,
+                        barrier,
+                    });
+                    if observations.len() >= MAX_PER_JOB {
+                        break 'runs;
+                    }
+                }
+            }
+        }
+        MiningResult {
+            id: self.id,
+            ticket: self.ticket,
+            observations,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Candidate {
+    key: Arc<LexemeKey>,
+    support: Map<EventId, Boundary>,
+    promoted: bool,
+}
+
+impl Candidate {
+    // A cut inside a longer stable phrase has a fixed adjacent syllable.
+    // Require strictly more support than any one-syllable extension on
+    // either side, even if shorter fragments happen to be more frequent.
+    fn stable(&self) -> bool {
+        let Some((_, first)) = self.support.first() else {
+            return false;
+        };
+        self.support.size() >= 3
+            && self.support.values().any(|b| b.left != first.left)
+            && self.support.values().any(|b| b.right != first.right)
+    }
+
+    fn rank(&self) -> Rank {
+        let score = self
+            .support
+            .values()
+            .map(|b| 1 + usize::from(b.corrected))
+            .sum();
+        (
+            self.promoted,
+            score,
+            *self.support.last().unwrap().0,
+            self.key.clone(),
+        )
+    }
+}
+
+// Preserve live promotion proofs for undo. Ties evict the oldest evidence.
+type Rank = (bool, usize, EventId, Arc<LexemeKey>);
+
+#[derive(Clone, Default)]
+pub(crate) struct Miner {
+    pending: Map<Arc<LexemeKey>, Candidate>,
+    ranks: Map<Rank, ()>,
+}
+
+impl Miner {
+    pub fn len(&self) -> usize {
+        self.pending.size()
+    }
+
+    fn take(&mut self, key: &LexemeKey) -> Option<Candidate> {
+        let c = self.pending.get(key)?.clone();
+        self.ranks.remove_mut(&c.rank());
+        self.pending.remove_mut(key);
+        Some(c)
+    }
+
+    fn insert(&mut self, c: Candidate) {
+        self.ranks.insert_mut(c.rank(), ());
+        self.pending.insert_mut(c.key.clone(), c);
+    }
+
+    pub fn forget(&mut self, key: &LexemeKey) {
+        self.take(key);
+    }
+
+    // None means this key was already promoted or lost the capacity tie.
+    pub fn add(
+        &mut self,
+        id: EventId,
+        key: &LexemeKey,
+        boundary: Boundary,
+    ) -> Option<(bool, Weak<LexemeKey>)> {
+        if self.pending.get(key).is_some_and(|c| c.promoted) {
+            return None;
+        }
+        let mut c = self.take(key).unwrap_or_else(|| Candidate {
+            key: Arc::new(key.clone()),
+            support: Map::default(),
+            promoted: false,
+        });
+        c.support.insert_mut(id, boundary);
+        c.promoted = c.stable();
+        if self.pending.size() >= MAX_PENDING {
+            let (lowest, _) = self.ranks.first().unwrap();
+            if lowest >= &c.rank() {
+                return None;
+            }
+            self.take(&lowest.3.clone());
+        }
+        // Undo records must not retain the spelling after a fragment is
+        // evicted, or point at later evidence with the same spelling.
+        let result = (c.promoted, Arc::downgrade(&c.key));
+        self.insert(c);
+        Some(result)
+    }
+
+    /// Retire an observation on undo or expiry. Expiry alone must never
+    /// subtract durable history. Preserve the proof until its last live
+    /// contributor expires so undo of a newer contributor is still exact.
+    pub fn retire(
+        &mut self,
+        id: EventId,
+        key: &Arc<LexemeKey>,
+        undo: bool,
+        oldest_live: Option<EventId>,
+    ) -> bool {
+        if !self
+            .pending
+            .get(key)
+            .is_some_and(|c| Arc::ptr_eq(key, &c.key))
+        {
+            return false;
+        }
+        let mut c = self.take(key).unwrap();
+        if undo || !c.promoted {
+            c.support.remove_mut(&id);
+        }
+        let revoked = undo && c.promoted && !c.stable();
+        if revoked {
+            c.promoted = false;
+            while let Some((&first, _)) = c.support.first() {
+                if oldest_live.is_some_and(|min| first >= min) {
+                    break;
+                }
+                c.support.remove_mut(&first);
+            }
+        }
+        if c.support
+            .last()
+            .is_some_and(|(&event, _)| oldest_live.is_some_and(|min| event >= min))
+        {
+            self.insert(c);
+        }
+        revoked
+    }
+}
