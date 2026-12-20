@@ -93,7 +93,7 @@ struct PendingImState {
     field: Field,
     restricted_since_done: bool,
     // A later ordinary report can enable preedit. Its surrounding text can
-    // still contain previously private input until a new activation.
+    // still contain previously private input.
     hide_context: bool,
     hidden_unsafe_cursor: bool,
 }
@@ -197,6 +197,9 @@ pub struct WaylandImeState {
     chromium_client: bool,
     delivery: Delivery,
     bypass_word: bool,
+    // Deactivate/Activate can mean a password visibility toggle on the
+    // same widget. Carry only this bit across target changes.
+    guard_echo: bool,
     pending: PendingImState,
     active: bool,
     serial: u32,
@@ -254,6 +257,7 @@ impl WaylandImeState {
             chromium_client: false,
             delivery: Delivery::default(),
             bypass_word: false,
+            guard_echo: false,
             pending: PendingImState::default(),
             active: false,
             serial: 0,
@@ -600,6 +604,8 @@ impl WaylandImeState {
     // Only real pass-through presses resolve a pending Alt.
     fn forward_app_press(&mut self, time: u32, key: u32) {
         if let Some(mods) = self.deferred_left_alt.take() {
+            // A deferred voice modifier now belongs to the application.
+            self.voice_keys.remove(&EVDEV_KEY_LEFT_ALT);
             self.forward_key(time, EVDEV_KEY_LEFT_ALT, true);
             self.vk_mods = mods;
             self.forward_modifiers();
@@ -646,6 +652,8 @@ impl WaylandImeState {
 
     fn change_target(&mut self) {
         self.deferred_raw = None;
+        self.bypass_word = false;
+        self.guard_echo |= self.pending.hide_context;
         self.reset_context();
         self.target_epoch = self.focus_epoch;
     }
@@ -659,7 +667,6 @@ impl WaylandImeState {
         self.active_repeat = None;
         self.preedit_text.clear();
         self.has_active_preedit = false;
-        self.bypass_word = false;
         self.hide_popup();
     }
 
@@ -673,6 +680,36 @@ impl WaylandImeState {
     fn edit_evidence(&self) -> Evidence {
         self.delivery
             .evidence(self.chromium_client || self.pending.hide_context)
+    }
+
+    fn guard_reactivated_context(&mut self, activated: bool) {
+        if !self.guard_echo || !self.active || self.restricted() {
+            return;
+        }
+        let pending = &mut self.pending;
+        if !pending.fresh_surrounding {
+            if activated {
+                pending.hide_surrounding();
+            }
+            return;
+        }
+        // An empty baseline permits streaming again. A delayed nonempty
+        // report must first match our own fresh edit, including both offsets.
+        if pending.surrounding_text.is_empty() {
+            return;
+        }
+        if !pending.external_change
+            && self.delivery.expects(
+                &pending.surrounding_text,
+                pending.surrounding_cursor,
+                pending.surrounding_anchor,
+            )
+        {
+            self.guard_echo = false;
+        } else {
+            pending.hide_surrounding();
+            pending.external_change = true;
+        }
     }
 
     /// Wayland exposes no handle for delivering a delayed key to a widget
@@ -1256,8 +1293,9 @@ impl Dispatch<ZwpInputMethodV2, ()> for WaylandImeState {
             }
             zwp_input_method_v2::Event::Deactivate => {
                 state.change_target();
+                // Cancel the recording, but keep ownership of each consumed
+                // press in voice_keys until its physical release.
                 state.voice_changed_context(true);
-                state.voice_keys.clear();
                 state.pending = PendingImState::default();
             }
             zwp_input_method_v2::Event::SurroundingText {
@@ -1315,12 +1353,13 @@ impl Dispatch<ZwpInputMethodV2, ()> for WaylandImeState {
                     if state.has_active_preedit && state.field == Field::Ordinary {
                         state.deferred_raw = Some(std::mem::take(&mut state.preedit_text));
                     }
-                    let literal_word = state.field != Field::Ordinary && state.bypass_word;
+                    // A classification reset must not split a literal word
+                    // whose first key was already drained before this Done.
                     state.reset_context();
-                    state.bypass_word = literal_word;
                 }
                 state.active = state.pending.active;
                 state.field = state.pending.field;
+                state.guard_reactivated_context(activated);
                 if state.active && state.field == Field::Unclassified {
                     state.pending.hide_surrounding();
                     state.cancel_voice();

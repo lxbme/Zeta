@@ -190,18 +190,21 @@ impl Keyboard {
         compositor.join().unwrap();
     }
 
-    fn queue_pair(&mut self, key: u32) {
+    fn queue_key(&mut self, key: u32, state: KeyState) {
         let grab = self.ime.grab.clone().unwrap();
         let conn = self.ime.conn.clone();
-        for state in [Pressed, Released] {
-            let event = zwp_input_method_keyboard_grab_v2::Event::Key {
-                serial: 42,
-                time: 1,
-                key,
-                state: WEnum::Value(state),
-            };
-            WaylandImeState::event(&mut self.ime, &grab, event, &(), &conn, &self.qh);
-        }
+        let event = zwp_input_method_keyboard_grab_v2::Event::Key {
+            serial: 42,
+            time: 1,
+            key,
+            state: WEnum::Value(state),
+        };
+        WaylandImeState::event(&mut self.ime, &grab, event, &(), &conn, &self.qh);
+    }
+
+    fn queue_pair(&mut self, key: u32) {
+        self.queue_key(key, Pressed);
+        self.queue_key(key, Released);
     }
 
     fn key(&mut self, key: u32, state: KeyState) {
@@ -957,6 +960,178 @@ fn delivery_late_type_cannot_upgrade_captured_keys() {
         assert!(kb.events().is_empty());
         assert_eq!(kb.ime.preedit_text, "f");
     }
+}
+
+#[test]
+fn delivery_revealing_password_across_reactivation_keeps_echo_private() {
+    use zwp_input_method_v2::Event::*;
+    for first_echo in [None, Some(""), Some("fixture")] {
+        let mut kb = Keyboard::new();
+        kb.content_type(ContentPurpose::Password, ContentHint::empty());
+        kb.im_event(Done);
+        kb.assert_direct(&[F]);
+        // Toggling visibility may reactivate the same input element.
+        kb.im_event(Deactivate);
+        kb.im_event(Done);
+        kb.im_event(Activate);
+        kb.content_type(ContentPurpose::Normal, ContentHint::empty());
+        if let Some(text) = first_echo {
+            let end = text.len() as u32;
+            kb.echo(text, end, end);
+        } else {
+            kb.im_event(Done);
+        }
+        kb.echo("fixture", 7, 7);
+        let daemon = serve(&mut kb, 1, |input| {
+            assert!(input.evidence.confirmed_before.is_none());
+            assert!(input.evidence.temporary_preedit);
+            preview("f")
+        });
+        kb.queue_pair(F);
+        kb.ime.drain_keyboard(&kb.qh);
+        daemon.join().unwrap();
+        assert!(kb.ime.pending.surrounding_text.is_empty());
+        assert!(kb.events().is_empty());
+        assert_eq!(kb.ime.preedit_text, "f");
+    }
+}
+
+#[test]
+fn delivery_empty_ordinary_activation_after_password_can_verify_new_stream() {
+    use zwp_input_method_v2::Event::*;
+    let mut kb = Keyboard::new();
+    kb.content_type(ContentPurpose::Password, ContentHint::empty());
+    kb.im_event(Done);
+    kb.im_event(Deactivate);
+    kb.im_event(Done);
+    kb.im_event(Activate);
+    kb.content_type(ContentPurpose::Normal, ContentHint::empty());
+    kb.echo("", 0, 0);
+    let daemon = serve(&mut kb, 2, |input| {
+        let before = if input.seq == 1 { "" } else { "f" };
+        assert_eq!(input.evidence.confirmed_before.as_deref(), Some(before));
+        assert!(!input.evidence.temporary_preedit);
+        serde_json::json!({"action": {"type": "pass_through", "mode_badge": ""}})
+    });
+    kb.queue_pair(F);
+    kb.ime.drain_keyboard(&kb.qh);
+    kb.echo("f", 1, 1);
+    kb.queue_pair(F);
+    kb.ime.drain_keyboard(&kb.qh);
+    daemon.join().unwrap();
+    assert_eq!(
+        kb.events(),
+        [
+            Key(F, Pressed),
+            Key(F, Released),
+            Key(F, Pressed),
+            Key(F, Released)
+        ]
+    );
+}
+
+#[test]
+fn delivery_external_echo_cannot_clear_guard_after_empty_activation() {
+    use zwp_input_method_v2::Event::*;
+    let mut kb = Keyboard::new();
+    kb.content_type(ContentPurpose::Password, ContentHint::empty());
+    kb.im_event(Done);
+    kb.im_event(Activate);
+    kb.content_type(ContentPurpose::Normal, ContentHint::empty());
+    kb.echo("", 0, 0);
+    let daemon = serve(
+        &mut kb,
+        1,
+        |_| serde_json::json!({"action": {"type": "pass_through", "mode_badge": ""}}),
+    );
+    kb.queue_pair(F);
+    kb.ime.drain_keyboard(&kb.qh);
+    daemon.join().unwrap();
+    kb.im_event(TextChangeCause {
+        cause: WEnum::Value(ChangeCause::Other),
+    });
+    kb.echo("f", 1, 1);
+    kb.echo("fixture", 7, 7);
+    assert!(kb.ime.edit_evidence().request().confirmed_before.is_none());
+    assert!(kb.ime.pending.surrounding_text.is_empty());
+}
+
+#[test]
+fn delivery_literal_drained_before_done_survives_same_target_type_changes() {
+    use zwp_input_method_v2::Event::*;
+    for separate_batch in [true, false] {
+        let mut kb = Keyboard::new();
+        kb.content_type(ContentPurpose::Password, ContentHint::empty());
+        kb.assert_direct(&[49]); // Drain 'n' while Password is still pending.
+        if separate_batch {
+            kb.im_event(Done);
+        }
+        kb.content_type(ContentPurpose::Normal, ContentHint::empty());
+        kb.im_event(Done);
+        kb.assert_direct(&[23, 35, 30, 24, 57]); // ihao and the boundary
+        let daemon = serve(&mut kb, 1, |input| {
+            assert!(input.evidence.confirmed_before.is_none());
+            preview("f")
+        });
+        kb.queue_pair(F);
+        kb.ime.drain_keyboard(&kb.qh);
+        daemon.join().unwrap();
+        assert_eq!(kb.ime.preedit_text, "f");
+    }
+}
+
+#[test]
+fn delivery_consumed_voice_shortcut_keeps_release_across_deactivation() {
+    use zwp_input_method_v2::Event::*;
+    let mut kb = Keyboard::new();
+    let tmp = tempfile::tempdir().unwrap();
+    kb.ime.voice_socket = tmp.path().join("voice.sock");
+    let _voice = UnixListener::bind(&kb.ime.voice_socket).unwrap();
+    kb.ime.voice.config.enabled = true;
+    kb.ime.voice.config.hotkey = "F8".to_owned().try_into().unwrap();
+    kb.queue_key(66, Pressed);
+    kb.ime.drain_keyboard(&kb.qh);
+    assert!(matches!(kb.ime.voice.phase, Phase::Recording));
+    assert!(kb.events().is_empty());
+    kb.im_requests.clear();
+    kb.im_event(Deactivate);
+    kb.im_event(Done);
+    kb.im_event(Activate);
+    kb.content_type(ContentPurpose::Password, ContentHint::empty());
+    kb.im_event(Done);
+    assert!(matches!(kb.ime.voice.phase, Phase::Idle));
+    kb.queue_key(66, Released);
+    kb.ime.drain_keyboard(&kb.qh);
+    assert!(kb.events().is_empty());
+    kb.assert_direct(&[66]);
+}
+
+#[test]
+fn delivery_voice_alt_replayed_for_private_chord_forwards_its_release() {
+    use zwp_input_method_v2::Event::*;
+    let mut kb = Keyboard::new();
+    kb.ime.voice.config.enabled = true;
+    kb.ime.voice.config.hotkey = "LeftAlt".to_owned().try_into().unwrap();
+    kb.key(LEFT_ALT, Pressed);
+    kb.im_event(Deactivate);
+    kb.im_event(Done);
+    kb.im_event(Activate);
+    kb.content_type(ContentPurpose::Password, ContentHint::empty());
+    kb.im_event(Done);
+    kb.queue_pair(F);
+    kb.ime.drain_keyboard(&kb.qh);
+    kb.key(LEFT_ALT, Released);
+    assert_eq!(
+        kb.events(),
+        [
+            Key(LEFT_ALT, Pressed),
+            Mods(kb.alt),
+            Key(F, Pressed),
+            Key(F, Released),
+            Key(LEFT_ALT, Released),
+            Mods(0)
+        ]
+    );
 }
 
 #[test]

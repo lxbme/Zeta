@@ -340,6 +340,18 @@ impl Delivery {
         !self.predictions.is_empty()
     }
 
+    pub fn expects(&self, text: &str, cursor: usize, anchor: usize) -> bool {
+        let target = self
+            .waiting
+            .as_ref()
+            .filter(|edit| Instant::now() < edit.deadline)
+            .and_then(|edit| edit.target.as_ref());
+        self.predictions
+            .iter()
+            .chain(target)
+            .any(|echo| echo.text == text && echo.cursor == cursor && echo.anchor == anchor)
+    }
+
     pub fn forward(&mut self, key: &KeyEvent) {
         let Some(base) = self.predictions.back().or(self.observed.as_ref()) else {
             return;
