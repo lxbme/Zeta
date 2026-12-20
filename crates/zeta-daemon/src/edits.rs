@@ -1014,6 +1014,112 @@ mod tests {
         reply
     }
 
+    async fn cross_segment_choice(
+        mode: InputMode,
+        raw: &str,
+        selected: &[&str],
+        expected_base: &[&str],
+    ) -> (Arc<DaemonState>, EditReply) {
+        let state = native_daemon(mode);
+        state.runtime.write().await.dictionary = Some(native_fixture::bundle(
+            "淋浴\tlin yu\t30\n魔\tmo\t25\n王\twang\t20\n丝荣\tsi rong\t30\n思\tsi\t1\n蓉\trong\t1\n",
+        ));
+        let reply = select_words(&state, mode, raw, selected).await;
+        {
+            let sessions = state.sessions.lock().await;
+            let choice = sessions["ime"].engine.edit_choice(&reply.id).unwrap();
+            let base = &choice.paths[0].segments;
+            assert!(
+                base.iter()
+                    .map(|s| s.text.as_str())
+                    .eq(expected_base.iter().copied()),
+                "{base:?}"
+            );
+            let picked = &choice.chosen.as_ref().unwrap().segments;
+            assert_eq!(picked.len(), selected.len());
+            assert!(
+                picked
+                    .iter()
+                    .all(|s| s.source == zeta_engine::SegmentSource::Fixed)
+            );
+        }
+        (state, reply)
+    }
+
+    async fn check_cross_segment_transfer(state: &Arc<DaemonState>, raw: &str, expected: &str) {
+        for (i, ch) in raw.chars().chain([' ']).enumerate() {
+            let mut request = key(i as u64 + 1, ch, Some(raw));
+            request.session_id = "new-field".into();
+            let reply = send(state, request).await;
+            if ch == ' ' {
+                assert!(
+                    matches!(&reply.action, EngineAction::Commit { text, .. } if text == expected),
+                    "{:?}",
+                    reply.action
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn native_cross_segment_first_use() {
+        use zeta_engine::{Lang, LexemeKey};
+        let name = LexemeKey::new(Lang::Chinese, &["lin", "yu", "mo"], "林钰墨").unwrap();
+        for mode in [InputMode::StreamReplace, InputMode::PreeditPopup] {
+            for outcome in [Outcome::Rejected, Outcome::Unknown, Outcome::Applied] {
+                let (state, reply) =
+                    cross_segment_choice(mode, "linyumo", &["林", "钰", "墨"], &["淋浴", "魔"])
+                        .await;
+                let service = state.learning.service.as_ref().unwrap();
+                assert_eq!(service.snapshot().meta().seq, 0);
+                confirm(&state, &reply, outcome).await;
+                confirm(&state, &reply, Outcome::Applied).await;
+                let snap = service.snapshot();
+                if outcome != Outcome::Applied {
+                    assert_eq!(snap.meta().seq, 0);
+                    continue;
+                }
+                assert_eq!(snap.count(&name), 1);
+                assert_eq!(snap.entry(&name).unwrap().explicit, 1);
+                assert_eq!(snap.semantic_rows().len(), 1);
+                check_cross_segment_transfer(&state, "wojiaolinyumo", "我叫林钰墨").await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn native_cross_segment_alternate_boundary() {
+        use zeta_engine::{Lang, LexemeKey};
+        let name = LexemeKey::new(Lang::Chinese, &["wang", "si", "rong"], "王思蓉").unwrap();
+        for mode in [InputMode::StreamReplace, InputMode::PreeditPopup] {
+            let (state, reply) = cross_segment_choice(
+                mode,
+                "nihaowangsirong",
+                &["你好", "王", "思", "蓉"],
+                &["你好", "王", "丝荣"],
+            )
+            .await;
+            confirm(&state, &reply, Outcome::Applied).await;
+            let snap = state.learning.service.as_ref().unwrap().snapshot();
+            assert_eq!(snap.count(&name), 1);
+            assert_eq!(snap.entry(&name).unwrap().explicit, 1);
+            let sentence = LexemeKey::new(
+                Lang::Chinese,
+                &["ni", "hao", "wang", "si", "rong"],
+                "你好王思蓉",
+            )
+            .unwrap();
+            assert_eq!(snap.count(&sentence), 0);
+            for (syllable, text) in [("wang", "王"), ("si", "思"), ("rong", "蓉")] {
+                assert_eq!(
+                    snap.count(&LexemeKey::new(Lang::Chinese, &[syllable], text).unwrap()),
+                    0
+                );
+            }
+            check_cross_segment_transfer(&state, "wangsironglaile", "王思蓉来了").await;
+        }
+    }
+
     #[tokio::test]
     async fn native_first_use_transfers_only_after_applied() {
         for mode in [InputMode::PreeditPopup, InputMode::StreamReplace] {

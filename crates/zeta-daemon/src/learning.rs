@@ -4,8 +4,9 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use zeta_core::context::is_han;
 use zeta_core::{ConfirmedChoice, EditId, ZetaEngine};
-use zeta_engine::{EmptyView, PersonalView, SegmentSource};
+use zeta_engine::{EmptyView, Lang, PathSegment, PersonalView, SegmentSource};
 use zeta_personal::{EventId, LearningEvent, LearningSpan, LearningView, PersonalService};
 use zeta_protocol::{EDIT_WINDOW, EditReceipt, EditReply, VerifiedKey};
 
@@ -247,6 +248,74 @@ impl SessionEntry {
     }
 }
 
+/// Match complete original word edges to the manually chosen syllables.
+/// A dictionary word may cover several individual picks. Its segmentation
+/// alone says nothing about how many characters the user changed.
+fn supports_group(base: &[PathSegment], picked: &[PathSegment], standalone: bool) -> bool {
+    let start = picked[0].keys.start;
+    let end = picked[picked.len() - 1].keys.end;
+    let words = &base[base.partition_point(|s| s.keys.end <= start)..];
+    let known_word = words.first().is_some_and(|s| s.keys == (start..end));
+    let short_group = picked.len() == 3 || (standalone && picked.len() == 2);
+    if !known_word && !short_group {
+        return false;
+    }
+
+    let mut rest = picked;
+    let mut changes = 0;
+    let mut previous_end = start;
+    for word in words {
+        let Some(key) = word.key.as_ref() else {
+            return false;
+        };
+        if word.correction.is_some()
+            || !matches!(
+                word.source,
+                SegmentSource::Base | SegmentSource::Combined | SegmentSource::Personal
+            )
+            || key.lang() != Lang::Chinese
+            || key.text().chars().count() != key.reading().len()
+        {
+            return false;
+        }
+        let Some((part, tail)) = rest.split_at_checked(key.reading().len()) else {
+            return false;
+        };
+        if word.keys.start != part[0].keys.start || word.keys.end != part[part.len() - 1].keys.end {
+            return false;
+        }
+        for ((syllable, original), single) in key.reading().iter().zip(key.text().chars()).zip(part)
+        {
+            let Some(selected) = single.key.as_ref() else {
+                return false;
+            };
+            // The decoder excludes the single apostrophe between picks.
+            if !matches!(single.keys.start.checked_sub(previous_end), Some(0 | 1))
+                || single.keys.is_empty()
+                || selected.lang() != Lang::Chinese
+                || selected.reading() != [*syllable]
+                || !is_han(original)
+            {
+                return false;
+            }
+            previous_end = single.keys.end;
+            let mut chars = selected.text().chars();
+            let Some(chosen) = chars.next() else {
+                return false;
+            };
+            if !is_han(chosen) || chars.next().is_some() {
+                return false;
+            }
+            changes += usize::from(chosen != original);
+        }
+        if tail.is_empty() {
+            return known_word || changes >= picked.len() - 1;
+        }
+        rest = tail;
+    }
+    false
+}
+
 /// Classify only the selected canonical edges. A sentence alternative is
 /// never itself a new lexeme, and unrelated literals split adjacency.
 fn learning_spans(choice: &ConfirmedChoice) -> Vec<LearningSpan> {
@@ -283,6 +352,7 @@ fn learning_spans(choice: &ConfirmedChoice) -> Vec<LearningSpan> {
             let mut group = Vec::new();
             while i < edges.len()
                 && edges[i].source == SegmentSource::Fixed
+                && edges[i].correction.is_none()
                 && !matches!(choice.neighbors.get(i), Some(Some(_)))
             {
                 let Some(single) = edges[i].key.as_ref().filter(|k| k.reading().len() == 1) else {
@@ -295,32 +365,11 @@ fn learning_spans(choice: &ConfirmedChoice) -> Vec<LearningSpan> {
             // independently selected word boundaries. A two-character tail
             // alone is insufficient evidence for a new word inside a phrase.
             let standalone = start == 0 && i == edges.len();
-            let range = edges[start].keys.start..edges[i - 1].keys.end;
-            let aligned_word = baseline.is_some_and(|base| {
-                base.segments
-                    .iter()
-                    .any(|s| s.keys == range && s.key.is_some() && s.correction.is_none())
-            });
-            // Independent singles spelling out the default form do not
-            // establish a word. Group only a short, aligned correction or
-            // a range already covered by a trusted single lexical edge.
-            // A neighboring word alone cannot license an arbitrary run.
-            let corrected = ((standalone && group.len() == 2) || group.len() == 3)
-                && baseline.is_some_and(|base| {
-                    let mut changes = 0;
-                    for picked in &edges[start..i] {
-                        let Some(original) = base.segments.iter().find(|s| {
-                            s.keys == picked.keys && s.key.is_some() && s.correction.is_none()
-                        }) else {
-                            return false;
-                        };
-                        changes += usize::from(original.key != picked.key);
-                    }
-                    changes >= group.len() - 1
-                });
+            let aligned = baseline
+                .is_some_and(|base| supports_group(&base.segments, &edges[start..i], standalone));
             // A single explicit character already has its full reading,
             // including on a Rime fallback without a native dictionary.
-            if aligned_word || corrected || (standalone && group.len() == 1) {
+            if aligned || (standalone && group.len() == 1) {
                 result.push(LearningSpan::Selected(group));
             } else {
                 result.extend(group.into_iter().map(LearningSpan::Partial));
@@ -345,4 +394,103 @@ fn learning_spans(choice: &ConfirmedChoice) -> Vec<LearningSpan> {
         }
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ops::Range;
+    use zeta_engine::{Correction, LexemeKey, PathCandidate};
+
+    fn segment(keys: Range<usize>, reading: &[&str], text: &str) -> PathSegment {
+        PathSegment {
+            keys,
+            key: Some(LexemeKey::new(Lang::Chinese, reading, text).unwrap()),
+            source: SegmentSource::Base,
+            text: text.into(),
+            correction: None,
+            personal_score: 0.,
+        }
+    }
+
+    fn path(segments: Vec<PathSegment>) -> PathCandidate {
+        PathCandidate {
+            text: segments.iter().map(|e| e.text.as_str()).collect(),
+            score: 1.,
+            segments,
+        }
+    }
+
+    fn grouped(base: Vec<PathSegment>, mut picked: Vec<PathSegment>) -> bool {
+        for s in &mut picked {
+            s.source = SegmentSource::Fixed;
+        }
+        let choice = ConfirmedChoice {
+            chosen: Some(path(picked)),
+            paths: Arc::from([path(base)]),
+            explicit: true,
+            neighbors: Vec::new(),
+            replaces: None,
+            restores: Vec::new(),
+        };
+        learning_spans(&choice)
+            .iter()
+            .any(|span| matches!(span, LearningSpan::Selected(words) if words.len() > 1))
+    }
+
+    #[test]
+    fn native_cross_segment_uncertain() {
+        let singles = vec![
+            segment(0..3, &["lin"], "林"),
+            segment(3..5, &["yu"], "钰"),
+            segment(5..7, &["mo"], "墨"),
+        ];
+        let last = segment(5..7, &["mo"], "魔");
+        let first = segment(0..5, &["lin", "yu"], "淋浴");
+        let mut corrected = first.clone();
+        corrected.correction = Some(Correction::Adjacent);
+        let mut literal = first.clone();
+        literal.key = None;
+        literal.source = SegmentSource::Literal;
+        let mut english = first.clone();
+        english.key = Some(LexemeKey::new(Lang::English, &["lin", "yu"], "ok").unwrap());
+        english.text = "ok".into();
+        for original in [
+            vec![segment(0..5, &["lin", "yu"], "林钰"), singles[2].clone()],
+            vec![segment(0..5, &["lin", "yu"], "林钰"), last.clone()],
+            vec![segment(0..5, &["lin", "yi"], "林一"), last.clone()],
+            vec![segment(0..5, &["lin", "yu"], "淋"), last.clone()],
+            vec![segment(0..5, &["lin", "yu"], "AB"), last.clone()],
+            vec![segment(0..6, &["lin", "yu"], "淋浴"), last.clone()],
+            vec![first.clone(), segment(5..9, &["mo", "le"], "魔了")],
+            vec![corrected, last.clone()],
+            vec![literal, last.clone()],
+            vec![english, last.clone()],
+            vec![first.clone()],
+            vec![last.clone()],
+        ] {
+            assert!(!grouped(original.clone(), singles.clone()), "{original:?}");
+        }
+        // Both readings spell fangan. The same overall key range does
+        // not establish word evidence for a different syllable boundary.
+        assert!(!grouped(
+            vec![segment(0..6, &["fang", "an"], "方案")],
+            vec![segment(0..3, &["fan"], "反"), segment(3..6, &["gan"], "感")],
+        ));
+    }
+
+    #[test]
+    fn native_cross_segment_spelling_separator() {
+        assert!(grouped(
+            vec![
+                segment(0..6, &["lin", "yu"], "淋浴"),
+                segment(7..9, &["mo"], "魔")
+            ],
+            vec![
+                segment(0..3, &["lin"], "林"),
+                segment(4..6, &["yu"], "钰"),
+                segment(7..9, &["mo"], "墨")
+            ],
+        ));
+    }
 }
