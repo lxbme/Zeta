@@ -1,0 +1,17 @@
+[[sources]]
+format = "lexicon"
+path = "lexicon.tsv"
+source = "Zeta synthetic lexicon"
+version = "1"
+license = "MIT"
+redistributable = true
+sha256 = "33ebff72b79395e4d0fc69357834e5457175fb7a393f4dde76ffe8e13cb824d4"
+
+[[sources]]
+format = "pairs"
+path = "pairs.tsv"
+source = "Zeta synthetic pairs"
+version = "1"
+license = "MIT"
+redistributable = true
+sha256 = "08c34ef95aeb0b6358de3eb7fc4265190301a2de3524a6f9becaa79a816821b7"

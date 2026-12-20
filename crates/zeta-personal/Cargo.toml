@@ -1,0 +1,16 @@
+[package]
+name = "zeta-personal"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+zeta-engine = { path = "../zeta-engine" }
+thiserror.workspace = true
+sha2 = "0.10"
+getrandom = "0.4"
+rpds = "1.2"
+rusqlite.workspace = true
+tempfile = "3"
+
+[dev-dependencies]
+serde_json.workspace = true

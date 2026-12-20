@@ -46,8 +46,28 @@ pub trait PinyinEngine: Send + Sync {
         )
     }
     fn name(&self) -> &'static str;
+    fn available(&self) -> bool {
+        true
+    }
     fn bigrams(&self) -> Option<&PinyinBigrams> {
         None
+    }
+}
+
+/// No substitute dictionary is allowed to generate edits during an outage.
+pub struct RawPinyinEngine;
+
+impl PinyinEngine for RawPinyinEngine {
+    fn query(&self, _: &str, _: usize) -> Vec<PinyinCandidate> {
+        Vec::new()
+    }
+
+    fn name(&self) -> &'static str {
+        "raw"
+    }
+
+    fn available(&self) -> bool {
+        false
     }
 }
 
@@ -115,6 +135,9 @@ impl Default for MockPinyinEngine {
         let pairs: &[(&str, &[&str])] = &[
             ("xi'an", &["西安"]),
             ("meitian", &["每天"]),
+            ("jintian", &["今天"]),
+            ("tianqi", &["天气"]),
+            ("zhenbucuo", &["真不错"]),
             ("you", &["有"]),
             ("xiao", &["小"]),
             ("qu", &["去"]),
@@ -159,6 +182,8 @@ impl Default for MockPinyinEngine {
             ("yanchi", &["延迟"]),
             ("moxing", &["模型"]),
             ("peizhi", &["配置"]),
+            ("shangchuandao", &["上传到"]),
+            ("chakan", &["查看"]),
             ("rizhi", &["日志"]),
             ("tijiao", &["提交"]),
             ("fenzhi", &["分支"]),

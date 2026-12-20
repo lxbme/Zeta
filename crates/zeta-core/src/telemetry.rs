@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -78,7 +78,7 @@ struct TelemetryInner {
     l1_latencies_us: VecDeque<u64>,
     l2_latencies_ms: VecDeque<u64>,
     semantic_latencies_ms: VecDeque<u64>,
-    persist_path: Option<PathBuf>,
+    writer: Option<mpsc::SyncSender<Option<mpsc::SyncSender<()>>>>,
     dirty_ops: u64,
 }
 
@@ -98,29 +98,34 @@ impl TelemetryInner {
         self.dirty_ops += 1;
         if self.dirty_ops >= 25 {
             self.dirty_ops = 0;
-            self.flush_now();
+            self.request_flush();
         }
     }
 
-    fn flush_now(&self) {
-        let Some(ref path) = self.persist_path else {
-            return;
-        };
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+    fn request_flush(&self) {
+        if let Some(writer) = &self.writer {
+            // One pending snapshot is enough. The worker reads the latest
+            // counters when it dequeues this notification.
+            let _ = writer.try_send(None);
         }
-        if let Ok(json) = serde_json::to_string_pretty(&self.counters) {
-            let tmp = path.with_extension("json.tmp");
-            if std::fs::write(&tmp, json).is_ok() {
-                let _ = std::fs::rename(&tmp, path);
-            }
+    }
+}
+
+fn save_counters(path: &Path, counters: &PersistedCounters) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(counters) {
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, json).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
         }
     }
 }
 
 /// Thread-safe local telemetry & cloud budget tracker.
 pub struct TelemetryStore {
-    inner: Mutex<TelemetryInner>,
+    inner: Arc<Mutex<TelemetryInner>>,
 }
 
 impl TelemetryStore {
@@ -137,17 +142,31 @@ impl TelemetryStore {
             counters.cloud_daily_completion_tokens = 0;
             counters.cloud_daily_estimated_cost_usd = 0.0;
         }
-        Self {
-            inner: Mutex::new(TelemetryInner {
-                started_at: Instant::now(),
-                counters,
-                l1_latencies_us: VecDeque::with_capacity(MAX_LATENCY_SAMPLES),
-                l2_latencies_ms: VecDeque::with_capacity(MAX_LATENCY_SAMPLES),
-                semantic_latencies_ms: VecDeque::with_capacity(MAX_LATENCY_SAMPLES),
-                persist_path,
-                dirty_ops: 0,
-            }),
+        let inner = Arc::new(Mutex::new(TelemetryInner {
+            started_at: Instant::now(),
+            counters,
+            l1_latencies_us: VecDeque::with_capacity(MAX_LATENCY_SAMPLES),
+            l2_latencies_ms: VecDeque::with_capacity(MAX_LATENCY_SAMPLES),
+            semantic_latencies_ms: VecDeque::with_capacity(MAX_LATENCY_SAMPLES),
+            writer: None,
+            dirty_ops: 0,
+        }));
+        if let Some(path) = persist_path {
+            let (writer, queue) = mpsc::sync_channel::<Option<mpsc::SyncSender<()>>>(1);
+            let source = Arc::downgrade(&inner);
+            std::thread::spawn(move || {
+                while let Ok(ack) = queue.recv() {
+                    let Some(source) = source.upgrade() else { break };
+                    let counters = source.lock().unwrap().counters.clone();
+                    save_counters(&path, &counters);
+                    if let Some(ack) = ack {
+                        let _ = ack.send(());
+                    }
+                }
+            });
+            inner.lock().unwrap().writer = Some(writer);
         }
+        Self { inner }
     }
 
     pub fn in_memory() -> Self {
@@ -234,7 +253,7 @@ impl TelemetryStore {
     pub fn record_semantic_accept(&self) {
         let mut g = self.inner.lock().unwrap();
         g.counters.semantic_accepts += 1;
-        g.flush_now();
+        g.request_flush();
     }
 
     pub fn record_semantic_ignore(&self) {
@@ -246,7 +265,7 @@ impl TelemetryStore {
     pub fn record_semantic_undo(&self) {
         let mut g = self.inner.lock().unwrap();
         g.counters.semantic_undos += 1;
-        g.flush_now();
+        g.request_flush();
     }
 
     pub fn record_privacy_block(&self, reason: &str) {
@@ -291,7 +310,7 @@ impl TelemetryStore {
         g.counters.cloud_daily_completion_tokens += completion_tokens;
         g.counters.cloud_daily_estimated_cost_usd +=
             estimate_cloud_cost_usd(model, prompt_tokens, completion_tokens);
-        g.flush_now();
+        g.request_flush();
     }
 
     pub fn snapshot(&self, daily_max_requests: u32, daily_max_cost_usd: f64) -> StatsSnapshot {
@@ -348,12 +367,18 @@ impl TelemetryStore {
         g.l1_latencies_us.clear();
         g.l2_latencies_ms.clear();
         g.semantic_latencies_ms.clear();
-        g.flush_now();
+        drop(g);
+        self.flush();
     }
 
     pub fn flush(&self) {
-        let g = self.inner.lock().unwrap();
-        g.flush_now();
+        let writer = self.inner.lock().unwrap().writer.clone();
+        if let Some(writer) = writer {
+            let (tx, rx) = mpsc::sync_channel(0);
+            if writer.send(Some(tx)).is_ok() {
+                let _ = rx.recv();
+            }
+        }
     }
 }
 
@@ -442,5 +467,30 @@ mod tests {
         assert_eq!(snap.cloud_daily_requests, 2);
         assert!(snap.cloud_budget_tripped);
         assert!(snap.cloud_daily_estimated_cost_usd > 0.0);
+    }
+
+    #[test]
+    fn native_telemetry_coalesces_without_waiting_for_the_writer() {
+        let blocked = TelemetryStore::in_memory();
+        let (writer, queue) = mpsc::sync_channel(1);
+        blocked.inner.lock().unwrap().writer = Some(writer);
+        for _ in 0..100 {
+            blocked.record_key_event(true, 1, false, false);
+            blocked.record_semantic_accept();
+        }
+        assert!(queue.try_recv().unwrap().is_none());
+        assert!(queue.try_recv().is_err());
+        assert_eq!(blocked.snapshot(0, 0.).total_keystrokes, 100);
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("stats.json");
+        let store = TelemetryStore::open(Some(file.clone()));
+        for _ in 0..101 {
+            store.record_key_event(true, 1, false, false);
+        }
+        store.flush();
+        assert_eq!(load_persisted(&file).unwrap().total_keystrokes, 101);
+        store.reset();
+        assert_eq!(load_persisted(&file).unwrap().total_keystrokes, 0);
     }
 }

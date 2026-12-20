@@ -1,5 +1,10 @@
 mod voice;
 mod assets;
+mod edits;
+mod replay;
+mod learning;
+mod backend;
+mod migration;
 #[cfg(unix)]
 mod hyprland;
 #[cfg(unix)]
@@ -12,6 +17,7 @@ mod window;
 mod wlr_toplevel;
 
 use std::collections::HashMap;
+use std::hash::{BuildHasher, RandomState};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -30,7 +36,12 @@ use zeta_core::{
     ZetaConfig, ZetaEngine, builtin_model_catalog, default_models_dir, detect_system_ram_gb,
     find_llama_server_bin, keysym,
 };
+use zeta_engine::{Lang, LexemeKey};
 use zeta_llm::{LlmClient, LlmError};
+use zeta_protocol::{
+    PersonalCommand, PersonalEntry, PersonalKey, PersonalLanguage, PersonalReply, PersonalResult,
+    PersonalStatus,
+};
 use zeta_protocol::ipc::{AsyncIpcListener, AsyncIpcStream};
 use zeta_protocol::{
     AssetInstallKind, CheckSeverity, ConfigSummary, DaemonRequest, DaemonResponse, DoctorCheck,
@@ -75,6 +86,8 @@ fn typing_debounce(ms: u64, gap: Duration, cloud: bool, typo: bool) -> Duration 
 
 struct SessionEntry {
     engine: ZetaEngine,
+    edits: edits::EditLedger,
+    learning: learning::SessionLearning,
     pending_llm: Option<AbortHandle>,
     pending_semantic: Option<AbortHandle>,
     async_update: Option<DaemonResponse>,
@@ -83,7 +96,62 @@ struct SessionEntry {
     last_key: Instant,
 }
 
+impl Drop for SessionEntry {
+    fn drop(&mut self) {
+        for task in [self.pending_llm.take(), self.pending_semantic.take()]
+            .into_iter()
+            .flatten()
+        {
+            task.abort();
+        }
+    }
+}
+
 impl SessionEntry {
+    fn reclaimable(&self) -> bool {
+        // A live preedit may be held only in this session. An interrupted
+        // stream also needs its suffix guard until the next boundary.
+        self.engine.decoder_idle()
+            && (!self.edits.pending_commit() || self.last_active.elapsed() > SESSION_IDLE_TTL)
+    }
+
+    fn deliver_semantic(
+        &mut self,
+        suggestion: zeta_core::SemanticSuggestion,
+        mode: SemanticApplyMode,
+        verified: bool,
+        telemetry: &TelemetryStore,
+        latency_ms: u64,
+    ) {
+        // AsyncCommit has no verified EditId or application receipt. Keep
+        // this as a suggestion until the user's verified acceptance key.
+        if verified || mode == SemanticApplyMode::Suggest {
+            telemetry.record_semantic_outcome(latency_ms, true, false, true);
+            self.emit_async(DaemonResponse::SemanticHint {
+                revision: suggestion.revision,
+                hint: suggestion.hint,
+                mode_badge: "语义建议".to_string(),
+            });
+        } else if let Some(EngineAction::Commit {
+            text,
+            delete_before_chars,
+            mode_badge,
+            hint,
+            ..
+        }) = self.engine.accept_pending_suggestion(None)
+        {
+            telemetry.record_semantic_outcome(latency_ms, true, true, true);
+            self.emit_async(DaemonResponse::AsyncCommit {
+                revision: suggestion.revision,
+                text,
+                delete_before_chars,
+                expected_suffix: suggestion.expected_suffix,
+                mode_badge,
+                hint,
+            });
+        }
+    }
+
     fn emit_async(&mut self, resp: DaemonResponse) {
         if let Some(ref tx) = self.push_tx {
             if tx.send(resp.clone()).is_ok() {
@@ -95,7 +163,35 @@ impl SessionEntry {
     }
 }
 
+// Keep a final owner off the input path while old sessions finish. The
+// dictionary and English lexicon can own hundreds of thousands of strings.
+fn retire_resource<T: Send + Sync + 'static>(resource: Arc<T>) {
+    tokio::spawn(async move {
+        while Arc::strong_count(&resource) > 1 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        tokio::task::spawn_blocking(move || drop(resource));
+    });
+}
+
+fn load_configuration(path: Option<&Path>) -> Result<ZetaConfig> {
+    ZetaConfig::load_or_default(path)
+        .map_err(|_| anyhow::anyhow!("configuration unreadable or invalid"))
+}
+
+fn load_dictionary(cfg: &ZetaConfig) -> Result<Option<Arc<zeta_engine::Bundle>>> {
+    use zeta_core::DecoderKind;
+    match cfg.general.dictionary_path.as_deref() {
+        Some(path) => zeta_engine::Bundle::open(path)
+            .map(|bundle| Some(Arc::new(bundle)))
+            .map_err(|_| anyhow::anyhow!("cannot open or verify dictionary")),
+        None if cfg.general.decoder == DecoderKind::Native => anyhow::bail!("missing general.dictionary_path"),
+        None => Ok(None),
+    }
+}
+
 struct RuntimeBundle {
+    dictionary: Option<Arc<zeta_engine::Bundle>>,
     config: ZetaConfig,
     lexicon: Arc<EnglishLexicon>,
     llm: Arc<LlmClient>,
@@ -103,11 +199,46 @@ struct RuntimeBundle {
     last_reload_error: Option<String>,
 }
 
+impl RuntimeBundle {
+    fn decision(&self, pinyin: &dyn PinyinEngine) -> backend::BackendDecision {
+        backend::choose_backend(
+            self.config.general.decoder,
+            &backend::Assets {
+                dictionary: self.dictionary.as_ref(),
+                pinyin,
+            },
+        )
+    }
+
+    fn backend(&self, pinyin: &dyn PinyinEngine) -> &'static str {
+        self.decision(pinyin).name
+    }
+}
+
+#[derive(Clone, Copy)]
+enum LegacyIssue {
+    Missing,
+    Unavailable(&'static str),
+}
+
+impl LegacyIssue {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::Missing => "legacy database absent",
+            Self::Unavailable(reason) => reason,
+        }
+    }
+}
+
 struct DaemonState {
+    learning: learning::Learning,
+    daemon_epoch: u64,
     config_path: Option<PathBuf>,
     runtime: RwLock<RuntimeBundle>,
     pinyin: Arc<dyn PinyinEngine>,
+    rime_assets: Option<(PathBuf, String)>,
     memory: Arc<MemoryStore>,
+    legacy_error: Option<LegacyIssue>,
     telemetry: Arc<TelemetryStore>,
     sidecar: Arc<ManagedLlamaSidecar>,
     assets: Arc<ManagedAssetInstaller>,
@@ -125,12 +256,15 @@ impl DaemonState {
             lex.clone(),
             self.memory.clone(),
         );
+        engine.use_managed_learning();
         engine.set_tab_picker_grid(
             self.tab_picker_grid
                 .load(std::sync::atomic::Ordering::Relaxed),
         );
         SessionEntry {
             engine,
+            edits: edits::EditLedger::default(),
+            learning: learning::SessionLearning::default(),
             pending_llm: None,
             pending_semantic: None,
             async_update: None,
@@ -524,20 +658,35 @@ impl DaemonState {
     /// Atomically reloads `config.toml` and user lexicon. Preserves previous live config on error.
     async fn reload_from_disk(&self) -> (bool, u64, Option<String>) {
         self.reload_theme_from_disk().await;
-        let loaded = ZetaConfig::load_or_default(self.config_path.as_deref());
+        // Verify a replacement and build the lexical indexes before taking
+        // any runtime/session locks. On failure keep the last good resources.
+        let config_path = self.config_path.clone();
+        let current_db = self.runtime.read().await.config.resolved_memory_db_path();
+        let loaded = tokio::task::spawn_blocking(move || -> Result<_> {
+            let cfg = load_configuration(config_path.as_deref())?;
+            anyhow::ensure!(cfg.resolved_memory_db_path() == current_db,
+                "changing the storage location requires a restart");
+            let dictionary = load_dictionary(&cfg)?;
+            let lexicon = Arc::new(EnglishLexicon::from_config(&cfg));
+            Ok((cfg, dictionary, lexicon))
+        }).await.unwrap_or_else(|_| Err(anyhow::anyhow!("dictionary loader stopped")));
         match loaded {
-            Ok(new_cfg) => {
-                let new_lex = Arc::new(EnglishLexicon::from_config(&new_cfg));
+            Ok((new_cfg, dictionary, new_lex)) => {
                 let new_llm = self.build_llm_client(&new_cfg).await;
-                let count = {
+                let (count, old_dictionary, old_lexicon) = {
                     let mut rt = self.runtime.write().await;
                     rt.config = new_cfg.clone();
-                    rt.lexicon = new_lex.clone();
+                    let old_dictionary = std::mem::replace(&mut rt.dictionary, dictionary);
+                    let old_lexicon = std::mem::replace(&mut rt.lexicon, new_lex.clone());
                     rt.llm = new_llm;
                     rt.reload_count += 1;
                     rt.last_reload_error = None;
-                    rt.reload_count
+                    (rt.reload_count, old_dictionary, old_lexicon)
                 };
+                if let Some(dictionary) = old_dictionary {
+                    retire_resource(dictionary);
+                }
+                retire_resource(old_lexicon);
                 self.propagate_hot_reload(&new_cfg, &new_lex).await;
                 tracing::info!(
                     reload_count = count,
@@ -639,46 +788,49 @@ impl DaemonState {
         }
     }
 
+    /// All three admission paths share the limit under the session lock.
+    /// An overloaded client can fall back locally without disrupting a word
+    /// that another client already started, including during resubscription.
+    fn session_for<'a>(
+        &self,
+        sessions: &'a mut HashMap<String, SessionEntry>,
+        id: String,
+        cfg: &ZetaConfig,
+        lex: &Arc<EnglishLexicon>,
+    ) -> Option<&'a mut SessionEntry> {
+        if sessions.len() >= MAX_ACTIVE_SESSIONS && !sessions.contains_key(&id) {
+            let oldest = sessions
+                .iter()
+                .filter(|(_, entry)| entry.reclaimable())
+                .min_by_key(|(_, entry)| entry.last_active)
+                .map(|(id, _)| id.clone())?;
+            sessions.remove(&oldest);
+        }
+        Some(
+            sessions
+                .entry(id)
+                .or_insert_with(|| self.create_session_entry(cfg, lex)),
+        )
+    }
+
     async fn reap_stale_sessions(&self) -> usize {
         let mut sessions = self.sessions.lock().await;
         let before = sessions.len();
         sessions.retain(|_, entry| {
-            let keep = entry.last_active.elapsed() <= SESSION_IDLE_TTL;
-            if !keep {
-                if let Some(h) = entry.pending_llm.take() {
-                    h.abort();
-                }
-                if let Some(h) = entry.pending_semantic.take() {
-                    h.abort();
-                }
-            }
-            keep
+            entry.last_active.elapsed() <= SESSION_IDLE_TTL || !entry.reclaimable()
         });
-        while sessions.len() > MAX_ACTIVE_SESSIONS {
-            let oldest = sessions
-                .iter()
-                .min_by_key(|(_, e)| e.last_active)
-                .map(|(k, _)| k.clone());
-            if let Some(key) = oldest {
-                if let Some(mut removed) = sessions.remove(&key) {
-                    if let Some(h) = removed.pending_llm.take() {
-                        h.abort();
-                    }
-                    if let Some(h) = removed.pending_semantic.take() {
-                        h.abort();
-                    }
-                }
-            } else {
-                break;
-            }
-        }
-        before.saturating_sub(sessions.len())
+        before - sessions.len()
     }
 
     async fn run_doctor(&self) -> DoctorReport {
-        let (cfg, llm, last_err) = {
+        let (cfg, llm, last_err, decision) = {
             let rt = self.runtime.read().await;
-            (rt.config.clone(), rt.llm.clone(), rt.last_reload_error.clone())
+            (
+                rt.config.clone(),
+                rt.llm.clone(),
+                rt.last_reload_error.clone(),
+                rt.decision(self.pinyin.as_ref()),
+            )
         };
         let mut checks = Vec::new();
 
@@ -710,21 +862,36 @@ impl DaemonState {
         }
 
         // 2. Pinyin / Rime engine
-        let rime_ok = self.pinyin.name() == "librime";
+        let backend = decision.name;
+        let rime_ok = decision.reason.is_none() && (backend == "librime" || backend == "native");
         checks.push(DoctorCheck {
             id: "pinyin".into(),
-            title: "Pinyin Engine (librime)".into(),
+            title: "Pinyin Engine".into(),
             status: if rime_ok {
                 CheckSeverity::Ok
             } else {
                 CheckSeverity::Warn
             },
-            detail: format!(
-                "engine={}, schema={}, shared_dir={}",
-                self.pinyin.name(),
-                cfg.general.rime_schema,
-                cfg.general.rime_shared_data_dir.display()
-            ),
+            detail: {
+                let mut detail = format!("engine={backend}");
+                if let Some(dictionary) = decision.dictionary.filter(|_| backend == "native") {
+                    detail.push_str(&format!(", sha256={}", dictionary.digest()));
+                } else if let Some((shared, schema)) = &self.rime_assets {
+                    detail.push_str(&format!(
+                        ", schema={schema}, shared_dir={}",
+                        shared.display()
+                    ));
+                    if shared != &cfg.general.rime_shared_data_dir
+                        || schema != &cfg.general.rime_schema
+                    {
+                        detail.push_str(", initialized Rime assets differ from configuration");
+                    }
+                }
+                if let Some(reason) = decision.reason {
+                    detail.push_str(&format!(", {reason}"));
+                }
+                detail
+            },
             hint: if rime_ok {
                 None
             } else {
@@ -844,17 +1011,41 @@ impl DaemonState {
             }
         }
 
+        checks.push(DoctorCheck {
+            id: "personal".into(),
+            title: "Local learning".into(),
+            status: if self.learning.service.as_ref().is_some_and(|s| {
+                let status = s.status();
+                !status.read_only && status.save_error.is_none()
+            }) { CheckSeverity::Ok } else { CheckSeverity::Warn },
+            detail: self.learning.diagnostics(),
+            hint: None,
+        });
+
         // 7. Memory DB
-        let mem_count = self.memory.list_entries(1000).map(|v| v.len()).unwrap_or(0);
+        let legacy = match self.legacy_error {
+            Some(issue) => Err(issue.reason()),
+            None => self
+                .memory
+                .list_entries(1000)
+                .map(|rows| rows.len())
+                .map_err(|_| "legacy database unreadable or invalid"),
+        };
         checks.push(DoctorCheck {
             id: "memory_db".into(),
             title: "SQLite Correction Memory".into(),
-            status: CheckSeverity::Ok,
-            detail: format!(
-                "{} entry(s) at {}",
-                mem_count,
-                cfg.resolved_memory_db_path().display()
-            ),
+            status: if legacy.is_err() {
+                CheckSeverity::Warn
+            } else {
+                CheckSeverity::Ok
+            },
+            detail: match legacy {
+                Ok(n) => format!(
+                    "{n} legacy entry(s) at {}",
+                    cfg.resolved_memory_db_path().display()
+                ),
+                Err(reason) => reason.into(),
+            },
             hint: None,
         });
 
@@ -945,6 +1136,9 @@ fn spawn_session_reaper(state: Arc<DaemonState>) {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    if std::env::args_os().skip(1).eq(["--replay-worker"]) {
+        return replay::run().await;
+    }
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -954,12 +1148,12 @@ async fn main() -> Result<()> {
 
     let args = Args::parse();
     let config_path = args.config.clone().or_else(ZetaConfig::default_config_path);
-    let config = ZetaConfig::load_or_default(config_path.as_deref())?;
+    let config = load_configuration(config_path.as_deref())?;
     let socket_path = args.socket.unwrap_or_else(|| config.resolved_socket_path());
 
-    let pinyin: Arc<dyn PinyinEngine> = if args.mock_pinyin {
+    let (pinyin, rime_assets): (Arc<dyn PinyinEngine>, _) = if args.mock_pinyin {
         tracing::info!("using mock pinyin engine");
-        Arc::new(MockPinyinEngine::default())
+        (Arc::new(MockPinyinEngine::default()), None)
     } else {
         #[cfg(feature = "rime")]
         {
@@ -984,22 +1178,55 @@ async fn main() -> Result<()> {
                 (detected_dir, detected_schema)
             };
             match RimePinyinEngine::new(&shared_dir, &user_dir, &schema_name) {
-                Ok(engine) => Arc::new(engine),
+                Ok(engine) => (Arc::new(engine), Some((shared_dir, schema_name))),
                 Err(e) => {
-                    tracing::warn!(error = %e, "failed to initialize librime, falling back to mock pinyin");
-                    Arc::new(MockPinyinEngine::default())
+                    tracing::warn!(error = %e, "failed to initialize librime, no Rime fallback available");
+                    (Arc::new(zeta_core::RawPinyinEngine), None)
                 }
             }
         }
         #[cfg(not(feature = "rime"))]
         {
-            tracing::warn!("built without `rime` feature; falling back to mock pinyin");
-            Arc::new(MockPinyinEngine::default())
+            tracing::warn!("built without `rime` feature; no Rime fallback available");
+            (Arc::new(zeta_core::RawPinyinEngine), None)
         }
     };
 
+    let (dictionary, last_reload_error) = match load_dictionary(&config) {
+        Ok(dictionary) => (dictionary, None),
+        Err(error) => {
+            tracing::warn!(%error, "native dictionary unavailable");
+            (None, Some(error.to_string()))
+        }
+    };
     let db_path = config.resolved_memory_db_path();
-    let memory = Arc::new(MemoryStore::open(&db_path)?);
+    let store = zeta_personal::StoreConfig::beside_legacy(&db_path);
+    // Never open the new file as an old corrections database on an alias.
+    let (memory, legacy_error) = if store.is_err() {
+        (
+            MemoryStore::open_in_memory()?,
+            Some(LegacyIssue::Unavailable("unsafe legacy database path")),
+        )
+    } else {
+        match MemoryStore::open_legacy_if_present(&db_path) {
+            Ok(Some(store)) => (store, None),
+            Ok(None) => (MemoryStore::open_in_memory()?, Some(LegacyIssue::Missing)),
+            Err(_) => (
+                MemoryStore::open_in_memory()?,
+                Some(LegacyIssue::Unavailable(
+                    "legacy database unreadable or invalid",
+                )),
+            ),
+        }
+    };
+    let learning = match store.and_then(|cfg| zeta_personal::open_store(&cfg))
+        .and_then(zeta_personal::PersonalService::new) {
+        Ok(service) => learning::Learning::new(service),
+        Err(error) => {
+            tracing::warn!(%error, "learning unavailable, changes cannot be saved");
+            learning::Learning::default()
+        }
+    };
     let stats_path = config.resolved_stats_path();
     let telemetry = Arc::new(TelemetryStore::open(Some(stats_path)));
     let sidecar = Arc::new(ManagedLlamaSidecar::new());
@@ -1024,16 +1251,21 @@ async fn main() -> Result<()> {
 
     let initial_theme = ThemeConfig::load_or_default(None).unwrap_or_default();
     let state = Arc::new(DaemonState {
+        learning,
+        daemon_epoch: RandomState::new().hash_one(std::process::id()),
         config_path,
         runtime: RwLock::new(RuntimeBundle {
+            dictionary,
             config: config.clone(),
             lexicon,
             llm,
             reload_count: 0,
-            last_reload_error: None,
+            last_reload_error,
         }),
         pinyin,
-        memory,
+        rime_assets,
+        memory: Arc::new(memory),
+        legacy_error,
         telemetry,
         sidecar,
         assets,
@@ -1068,12 +1300,26 @@ async fn main() -> Result<()> {
     tracing::info!(
         endpoint = %socket_path.display(),
         protocol_version = PROTOCOL_VERSION,
-        pinyin = state.pinyin.name(),
+        pinyin = state.runtime.read().await.backend(state.pinyin.as_ref()),
         tracker = state.window_tracker.name(),
         llm_profile = %config.llm.active_profile,
         "zeta-daemon listening"
     );
 
+    // Normal service stops use SIGTERM. Drain both it and interactive
+    // shutdown through the same writer completion path.
+    #[cfg(unix)]
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let stop = async {
+        #[cfg(unix)]
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {},
+            _ = term.recv() => {},
+        }
+        #[cfg(not(unix))]
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    tokio::pin!(stop);
     loop {
         tokio::select! {
             accept_res = listener.accept() => {
@@ -1091,7 +1337,7 @@ async fn main() -> Result<()> {
                     }
                 }
             }
-            _ = tokio::signal::ctrl_c() => {
+            _ = &mut stop => {
                 tracing::info!("shutting down zeta-daemon");
                 break;
             }
@@ -1101,12 +1347,16 @@ async fn main() -> Result<()> {
     state.sidecar.stop().await;
     state.telemetry.flush();
     listener.cleanup();
+    if let Some(service) = state.learning.service.clone() {
+        tokio::task::spawn_blocking(move || service.shutdown()).await??;
+    }
     Ok(())
 }
 
 async fn handle_connection(stream: AsyncIpcStream, state: Arc<DaemonState>) -> Result<()> {
     let (reader, mut writer) = tokio::io::split(stream);
     let mut lines = BufReader::new(reader).lines();
+    let mut negotiated = false;
 
     while let Some(line) = lines.next_line().await? {
         if line.trim().is_empty() {
@@ -1124,9 +1374,9 @@ async fn handle_connection(stream: AsyncIpcStream, state: Arc<DaemonState>) -> R
                         (rt.config.clone(), rt.lexicon.clone())
                     };
                     let mut sessions = state.sessions.lock().await;
-                    let entry = sessions
-                        .entry(session_id.clone())
-                        .or_insert_with(|| state.create_session_entry(&cfg, &lex));
+                    let entry = state
+                        .session_for(&mut sessions, session_id, &cfg, &lex)
+                        .context("session capacity reached")?;
                     entry.last_active = Instant::now();
                     let _ = tx.send(DaemonResponse::VoiceSettings { config: cfg.voice });
                     entry.push_tx = Some(tx);
@@ -1148,7 +1398,18 @@ async fn handle_connection(stream: AsyncIpcStream, state: Arc<DaemonState>) -> R
                 return Ok(());
             }
             Ok(req) => {
-                let resp = dispatch_request(req, &state).await;
+                let resp = if !negotiated
+                    && matches!(
+                        req,
+                        DaemonRequest::VerifiedKey(_) | DaemonRequest::EditReceipts { .. }
+                    ) {
+                    DaemonResponse::Error {
+                        message: "verified edits require Ping".into(),
+                    }
+                } else {
+                    negotiated |= matches!(req, DaemonRequest::Ping);
+                    dispatch_request(req, &state).await
+                };
                 let mut encoded = serde_json::to_string(&resp)?;
                 encoded.push('\n');
                 writer.write_all(encoded.as_bytes()).await?;
@@ -1168,16 +1429,285 @@ async fn handle_connection(stream: AsyncIpcStream, state: Arc<DaemonState>) -> R
     Ok(())
 }
 
+fn personal_key(key: &LexemeKey) -> PersonalKey {
+    PersonalKey {
+        lang: match key.lang() {
+            Lang::Chinese => PersonalLanguage::Chinese,
+            Lang::English => PersonalLanguage::English,
+        },
+        reading: key.reading().iter().map(|s| s.to_string()).collect(),
+        text: key.text().into(),
+    }
+}
+
+fn checked_key(key: &PersonalKey) -> Option<LexemeKey> {
+    let lang = match key.lang {
+        PersonalLanguage::Chinese => Lang::Chinese,
+        PersonalLanguage::English => Lang::English,
+    };
+    if key.reading.len() > 512
+        || key.reading.iter().any(|s| s.len() > 12)
+        || (lang == Lang::Chinese
+            && (key.text.chars().count() != key.reading.len()
+                || !key.text.chars().all(zeta_core::context::is_han)))
+        || (lang == Lang::English && key.text.len() > 512)
+    {
+        return None;
+    }
+    let reading = key.reading.iter().map(String::as_str).collect::<Vec<_>>();
+    LexemeKey::new(lang, &reading, &key.text).ok()
+}
+
+fn personal_page(
+    snapshot: &zeta_personal::Snapshot,
+    limit: usize,
+    cursor: Option<String>,
+    reply: &mut PersonalReply,
+) -> Result<(), PersonalResult> {
+    use zeta_personal::{Cursor, Row, RowKey};
+    if !(1..=200).contains(&limit) {
+        return Err(PersonalResult::Invalid);
+    }
+    let source = snapshot.meta().receipt();
+    let cursor = if let Some(token) = cursor {
+        let (store, generation, seq, ordinal, last): ([u8; 16], u64, u64, u64, PersonalKey) =
+            serde_json::from_str(&token).map_err(|_| PersonalResult::Stale)?;
+        if store != source.store_id
+            || generation != source.generation
+            || seq != source.seq
+            || ordinal == u64::MAX
+        {
+            return Err(PersonalResult::Stale);
+        }
+        let key = checked_key(&last).ok_or(PersonalResult::Stale)?;
+        Cursor::After {
+            source,
+            ordinal,
+            key: RowKey::Word(key),
+        }
+    } else {
+        Cursor::Start
+    };
+    // Words sort before all links and barriers. Look ahead one word so the
+    // final page never advertises an empty continuation into those records.
+    let page = snapshot
+        .export(&cursor, limit + 1)
+        .map_err(|_| PersonalResult::Stale)?;
+    for row in page.rows {
+        let Row::Word(entry) = row else { break };
+        if reply.entries.len() == limit {
+            let last = &reply.entries.last().unwrap().key;
+            reply.next = Some(
+                serde_json::to_string(&(
+                    source.store_id,
+                    source.generation,
+                    source.seq,
+                    page.ordinal.checked_add(1).ok_or(PersonalResult::Stale)?,
+                    last,
+                ))
+                .map_err(|_| PersonalResult::Invalid)?,
+            );
+            break;
+        }
+        reply.entries.push(PersonalEntry {
+            key: personal_key(&entry.key),
+            explicit: entry.explicit,
+            ordinary: entry.ordinary,
+            retained: entry.flags.retained,
+            legacy: entry.flags.legacy,
+            mined: entry.flags.mined,
+        });
+    }
+    Ok(())
+}
+
+async fn personal_request(state: &DaemonState, command: PersonalCommand) -> PersonalReply {
+    let mut reply = PersonalReply {
+        result: PersonalResult::Unavailable,
+        entries: vec![],
+        next: None,
+        status: None,
+    };
+    let Some(service) = state.learning.service.as_ref() else {
+        return reply;
+    };
+    reply.result = personal_action(state, service, command, &mut reply).await;
+    let status = service.status();
+    reply.status = Some(PersonalStatus {
+        visible: status.visible.seq.to_string(),
+        saved: status.saved.seq.to_string(),
+        pending_writes: status.pending_writes,
+        pending_mining: status.pending_mining,
+        paused: status.paused,
+        read_only: status.read_only,
+        save_error: status.save_error.is_some(),
+    });
+    reply
+}
+
+async fn personal_action(
+    state: &DaemonState,
+    service: &Arc<zeta_personal::PersonalService>,
+    command: PersonalCommand,
+    reply: &mut PersonalReply,
+) -> PersonalResult {
+    use zeta_personal::{ApplyState, CollectSkip};
+    use PersonalResult::{AlreadyRetained, Invalid, Pending, Rejected, Saved, Stale, Unsaved};
+    let mut wait = true;
+    let admission = match command {
+        PersonalCommand::List { limit, cursor } => {
+            return match personal_page(&service.snapshot(), limit, cursor, reply) {
+                Ok(()) => PersonalResult::Ok,
+                Err(error) => error,
+            };
+        }
+        PersonalCommand::Status { retry_save } => {
+            if retry_save {
+                // Drain previously admitted writes. A failed Clear must never
+                // run a second time against newly learned entries.
+                let service = service.clone();
+                if !matches!(
+                    tokio::task::spawn_blocking(move || service.flush()).await,
+                    Ok(Ok(()))
+                ) {
+                    return Unsaved;
+                }
+            }
+            return PersonalResult::Ok;
+        }
+        PersonalCommand::Pause { paused } => {
+            service.set_paused(paused);
+            return if service.status().paused == paused {
+                PersonalResult::Ok
+            } else {
+                Rejected
+            };
+        }
+        PersonalCommand::Forget { key } => {
+            let Some(key) = checked_key(&key) else {
+                return Invalid;
+            };
+            service.forget(key)
+        }
+        PersonalCommand::Clear => service.clear(),
+        PersonalCommand::Collect { key, picker } => {
+            let Some(word) = checked_key(&key) else {
+                return Invalid;
+            };
+            let admission = if let Some(id) = picker {
+                // The foreground path validates the exact displayed decision.
+                // Only a contiguous subrange and its deliberate reading edit
+                // are allowed. No Commit, edit receipt or selection is made.
+                let sessions = state.sessions.lock().await;
+                let Some(entry) = sessions.get(&id.session_id) else {
+                    return Stale;
+                };
+                let Some(offer) = entry.edits.offered(&id) else {
+                    return Stale;
+                };
+                let Some(view) = entry.learning.view.as_ref() else {
+                    return Stale;
+                };
+                let Some(original) = entry.engine.collection_key() else {
+                    return Stale;
+                };
+                if id.daemon_epoch != state.daemon_epoch
+                    || id.revision != entry.engine.revision()
+                    || id.composition_id != entry.engine.composition().id()
+                    || &personal_key(&original) != offer
+                    || offer.lang != key.lang
+                    || !offer.text.contains(&key.text)
+                {
+                    return Stale;
+                }
+                wait = false;
+                service.collect_checked(view, Some(&original), word)
+            } else {
+                service.collect_checked(&service.view(), None, word)
+            };
+            match admission {
+                Ok(state) => state,
+                Err(CollectSkip::Stale) => return Stale,
+                Err(CollectSkip::AlreadyRetained(observed)) => {
+                    let status = service.status();
+                    return if status.saved.seq >= observed.seq {
+                        AlreadyRetained
+                    } else if status.save_error.is_some() {
+                        Unsaved
+                    } else {
+                        Pending
+                    };
+                }
+            }
+        }
+    };
+    match service.poll(admission) {
+        ApplyState::Rejected(_) | ApplyState::Transient => Rejected,
+        ApplyState::Ignored => Stale,
+        ApplyState::Saved(_) => Saved,
+        ApplyState::Visible(_) if !wait => Pending,
+        ApplyState::Unsaved(..) if !wait => Unsaved,
+        _ => {
+            let service = service.clone();
+            match tokio::task::spawn_blocking(move || service.save(admission)).await {
+                Ok(Ok(_)) => Saved,
+                _ => Unsaved,
+            }
+        }
+    }
+}
+
 async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> DaemonResponse {
+    if let Some(issue) = state.legacy_error
+        && matches!(
+            req,
+            DaemonRequest::ListMemory { .. }
+                | DaemonRequest::ForgetMemory { .. }
+                | DaemonRequest::ClearMemory
+        )
+    {
+        return match issue {
+            LegacyIssue::Unavailable(reason) => DaemonResponse::Error {
+                message: reason.into(),
+            },
+            LegacyIssue::Missing => {
+                let path = state.runtime.read().await.config.resolved_memory_db_path();
+                if !matches!(path.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+                {
+                    DaemonResponse::Error {
+                        message: "legacy database changed, restart before managing it".into(),
+                    }
+                } else if matches!(req, DaemonRequest::ListMemory { .. }) {
+                    DaemonResponse::MemoryList {
+                        entries: Vec::new(),
+                    }
+                } else {
+                    DaemonResponse::MemoryModified { deleted: 0 }
+                }
+            }
+        };
+    }
     match req {
         DaemonRequest::Ping => {
             let rt = state.runtime.read().await;
             DaemonResponse::Pong {
                 protocol_version: PROTOCOL_VERSION,
                 version: env!("CARGO_PKG_VERSION").to_string(),
-                pinyin_engine: state.pinyin.name().to_string(),
+                pinyin_engine: rt.backend(state.pinyin.as_ref()).to_string(),
                 llm_profile: rt.config.llm.active_profile.clone(),
+                verified_edits_v1: true,
+                daemon_epoch: Some(state.daemon_epoch),
             }
+        }
+        DaemonRequest::EditReceipts {
+            session_id,
+            receipts,
+        } => {
+            let mut sessions = state.sessions.lock().await;
+            if let Some(entry) = sessions.get_mut(&session_id) {
+                entry.receive_edits(&state.learning, &receipts);
+            }
+            DaemonResponse::OK
         }
         DaemonRequest::Status => {
             let tracked = state.active_window.read().await.clone();
@@ -1194,7 +1724,7 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
                 window_tracker: state.window_tracker.name().to_string(),
                 hyprland_class: tracked.app_class,
                 hyprland_title: tracked.app_title,
-                pinyin_engine: state.pinyin.name().to_string(),
+                pinyin_engine: rt.backend(state.pinyin.as_ref()).to_string(),
                 llm_profile: rt.config.llm.active_profile.clone(),
                 input_mode: rt.config.general.input_mode,
                 semantic_enabled: sv.enabled,
@@ -1243,6 +1773,38 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
         DaemonRequest::Doctor => DaemonResponse::Doctor {
             report: state.run_doctor().await,
         },
+        DaemonRequest::Personal { command } => {
+            DaemonResponse::Personal(personal_request(state, command).await)
+        }
+        DaemonRequest::MigrateMemory { apply } => {
+            if let Some(issue) = state.legacy_error {
+                return DaemonResponse::Error {
+                    message: issue.reason().into(),
+                };
+            }
+            let Some(bundle) = state.runtime.read().await.dictionary.clone() else {
+                return DaemonResponse::Error {
+                    message: "migration requires a verified general.dictionary_path".into(),
+                };
+            };
+            let Some(service) = state.learning.service.clone() else {
+                return DaemonResponse::Error {
+                    message: "personal storage unavailable".into(),
+                };
+            };
+            let source = state.memory.clone();
+            match tokio::task::spawn_blocking(move || {
+                migration::migrate(&source, &bundle, &service, apply)
+            })
+            .await
+            {
+                Ok(Ok(counts)) => DaemonResponse::MemoryMigration { counts },
+                _ => DaemonResponse::Error {
+                    message: "legacy scan, validation or save failed, check storage and retry"
+                        .into(),
+                },
+            }
+        }
         DaemonRequest::ListMemory { limit } => match state.memory.list_entries(limit) {
             Ok(records) => DaemonResponse::MemoryList {
                 entries: records
@@ -1411,14 +1973,7 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
         }
         DaemonRequest::CloseSession { session_id } => {
             let mut sessions = state.sessions.lock().await;
-            if let Some(mut removed) = sessions.remove(&session_id) {
-                if let Some(h) = removed.pending_llm.take() {
-                    h.abort();
-                }
-                if let Some(h) = removed.pending_semantic.take() {
-                    h.abort();
-                }
-            }
+            sessions.remove(&session_id);
             DaemonResponse::OK
         }
         DaemonRequest::FocusIn {
@@ -1439,9 +1994,11 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
                 (rt.config.clone(), rt.lexicon.clone())
             };
             let mut sessions = state.sessions.lock().await;
-            let entry = sessions
-                .entry(session_id)
-                .or_insert_with(|| state.create_session_entry(&cfg, &lex));
+            let Some(entry) = state.session_for(&mut sessions, session_id, &cfg, &lex) else {
+                return DaemonResponse::Error {
+                    message: "session capacity reached".into(),
+                };
+            };
             entry.last_active = Instant::now();
             if let Some(handle) = entry.pending_llm.take() {
                 handle.abort();
@@ -1450,6 +2007,8 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
                 handle.abort();
             }
             entry.async_update = None;
+            entry.edits.invalidate_focus();
+            entry.learning = Default::default();
             entry.engine.set_window(win);
             entry.engine.set_password_field(is_password);
             DaemonResponse::Ok {
@@ -1496,18 +2055,47 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
             }
             DaemonResponse::NoUpdate
         }
-        DaemonRequest::KeyEvent {
-            session_id,
-            keyval,
-            modifiers,
-            surrounding_before,
-            app_class,
-            app_title,
-            is_password,
-        } => {
+        DaemonRequest::VerifiedKey(_) | DaemonRequest::KeyEvent { .. } => {
+            let (session_id, ev, app_class, app_title, is_password, surrounding_before, verified) =
+                match req {
+                    DaemonRequest::KeyEvent {
+                        session_id,
+                        keyval,
+                        modifiers,
+                        app_class,
+                        app_title,
+                        is_password,
+                        surrounding_before,
+                    } => (
+                        session_id,
+                        KeyEvent { keyval, modifiers },
+                        app_class,
+                        app_title,
+                        is_password,
+                        surrounding_before,
+                        None,
+                    ),
+                    DaemonRequest::VerifiedKey(input) => {
+                        if input.daemon_epoch != state.daemon_epoch {
+                            return DaemonResponse::Error {
+                                message: "expired daemon epoch".into(),
+                            };
+                        }
+                        (
+                            input.session_id.clone(),
+                            input.key.clone(),
+                            None,
+                            None,
+                            false,
+                            None,
+                            Some(input),
+                        )
+                    }
+                    _ => unreachable!(),
+                };
             // Pure modifier keydowns (Alt_L, Shift_L, Ctrl_L, Super_L) must not abort in-flight
             // async tasks or clear staged semantic suggestions/hints.
-            if keysym::is_modifier(keyval) {
+            if verified.is_none() && keysym::is_modifier(ev.keyval) {
                 return DaemonResponse::Action {
                     chromium_client: false,
                     action: EngineAction::PassThrough {
@@ -1536,16 +2124,48 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
                 }
             };
 
-            let (cfg, lex, llm) = {
+            let (cfg, lex, llm, dictionary) = {
                 let rt = state.runtime.read().await;
-                (rt.config.clone(), rt.lexicon.clone(), rt.llm.clone())
+                (
+                    rt.config.clone(),
+                    rt.lexicon.clone(),
+                    rt.llm.clone(),
+                    rt.decision(state.pinyin.as_ref()),
+                )
             };
 
-            let (action, chromium_client) = {
+            {
                 let mut sessions = state.sessions.lock().await;
-                let entry = sessions
-                    .entry(session_id.clone())
-                    .or_insert_with(|| state.create_session_entry(&cfg, &lex));
+                let Some(entry) = state.session_for(&mut sessions, session_id.clone(), &cfg, &lex)
+                else {
+                    return DaemonResponse::Error {
+                        message: "session capacity reached".into(),
+                    };
+                };
+                if let Some(input) = &verified {
+                    if entry.engine.is_password_field() {
+                        return DaemonResponse::Error {
+                            message: "sensitive focus".into(),
+                        };
+                    }
+                    let replay = match entry.edits.replay(input) {
+                        Ok(reply) => reply,
+                        Err(reason) => {
+                            return DaemonResponse::Error {
+                                message: reason.into(),
+                            };
+                        }
+                    };
+                    entry.receive_edits(&state.learning, &input.receipts);
+                    if let Some(reply) = replay {
+                        return DaemonResponse::EditReply(reply);
+                    }
+                    if keysym::is_modifier(input.key.keyval) {
+                        return DaemonResponse::EditReply(
+                            entry.verified(input, &state.learning, dictionary),
+                        );
+                    }
+                }
                 entry.last_active = Instant::now();
 
                 let key_gap = entry.last_active.duration_since(entry.last_key);
@@ -1560,6 +2180,8 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
                         handle.abort();
                     }
                     entry.async_update = None;
+                    entry.edits.invalidate_focus();
+                    entry.learning = Default::default();
                     entry.engine.set_password_field(true);
                     state.telemetry.record_password_bypass();
                     return DaemonResponse::Action {
@@ -1574,10 +2196,12 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
                     entry.engine.set_password_field(false);
                 }
 
-                if let Some(win) = maybe_win {
-                    if entry.engine.ctx.window != win && entry.engine.active_raw().is_empty() {
-                        entry.engine.set_window(win);
-                    }
+                if let Some(win) = maybe_win
+                    && entry.engine.ctx.window != win
+                    && entry.engine.decoder_idle()
+                {
+                    entry.engine.set_window(win);
+                    entry.learning = Default::default();
                 }
 
                 // Cancel any in-flight L2 or semantic verification request immediately on new keystroke
@@ -1593,14 +2217,28 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
                 let was_semantic_fix = entry.engine.last_commit_was_semantic_fix();
                 let was_picker_active = entry.engine.is_stream_picker_active();
 
-                let ev = KeyEvent { keyval, modifiers };
                 let t0 = Instant::now();
-                let action = entry.engine.process_key(&ev, surrounding_before.as_deref());
+                let response = if let Some(input) = &verified {
+                    DaemonResponse::EditReply(entry.verified(input, &state.learning, dictionary))
+                } else {
+                    entry.learning.pin(&mut entry.engine, &state.learning, dictionary);
+                    DaemonResponse::Action {
+                        action: entry.engine.process_key(&ev, surrounding_before.as_deref()),
+                        chromium_client: window::is_chromium_client(
+                            &entry.engine.ctx.window.app_class,
+                        ),
+                    }
+                };
+                let action = match &response {
+                    DaemonResponse::EditReply(edit) => &edit.action,
+                    DaemonResponse::Action { action, .. } => action,
+                    _ => unreachable!(),
+                };
                 let elapsed_us = t0.elapsed().as_micros() as u64;
 
                 // Record local zero-plaintext telemetry
                 let (is_passthrough, is_stream_replace, is_undo_flip, is_picker_commit) =
-                    match &action {
+                    match action {
                         EngineAction::PassThrough { .. } => (true, false, false, false),
                         EngineAction::UpdatePreedit { .. } => (false, false, false, false),
                         EngineAction::Commit {
@@ -1636,12 +2274,12 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
                 }
 
                 // Schedule debounced async L2 inference
-                let maybe_trigger = match &action {
+                let maybe_trigger = match action {
                     EngineAction::UpdatePreedit { llm_trigger, .. }
                     | EngineAction::PassThrough { llm_trigger, .. } => llm_trigger.clone(),
                     EngineAction::Commit { .. } => None,
                 };
-                let maybe_semantic = match &action {
+                let maybe_semantic = match action {
                     EngineAction::Commit {
                         semantic_trigger, ..
                     }
@@ -1733,6 +2371,7 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
                         let st = state.clone();
                         let llm_c = llm.clone();
                         let sid = session_id.clone();
+                        let verified = verified.is_some();
                         let sv_cfg = cfg.llm.semantic_verifier.clone();
                         let idle = Duration::from_millis(sv_cfg.idle_ms);
                         let is_cloud = llm_c.is_profile_cloud(&sv_cfg.profile);
@@ -1783,47 +2422,13 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
                                         );
                                         return;
                                     };
-                                    match sv_cfg.apply_mode {
-                                        SemanticApplyMode::Suggest => {
-                                            st.telemetry.record_semantic_outcome(
-                                                outcome.latency_ms,
-                                                true,
-                                                false,
-                                                true,
-                                            );
-                                            sess.emit_async(DaemonResponse::SemanticHint {
-                                                revision: sugg.revision,
-                                                hint: sugg.hint,
-                                                mode_badge: "语义建议".to_string(),
-                                            });
-                                        }
-                                        SemanticApplyMode::AutoApply => {
-                                            let expected_suffix = sugg.expected_suffix.clone();
-                                            if let Some(EngineAction::Commit {
-                                                text,
-                                                delete_before_chars,
-                                                mode_badge,
-                                                hint,
-                                                ..
-                                            }) = sess.engine.accept_pending_suggestion(None)
-                                            {
-                                                st.telemetry.record_semantic_outcome(
-                                                    outcome.latency_ms,
-                                                    true,
-                                                    true,
-                                                    true,
-                                                );
-                                                sess.emit_async(DaemonResponse::AsyncCommit {
-                                                    revision: outcome.revision,
-                                                    text,
-                                                    delete_before_chars,
-                                                    expected_suffix,
-                                                    mode_badge,
-                                                    hint,
-                                                });
-                                            }
-                                        }
-                                    }
+                                    sess.deliver_semantic(
+                                        sugg,
+                                        sv_cfg.apply_mode,
+                                        verified,
+                                        &st.telemetry,
+                                        outcome.latency_ms,
+                                    );
                                 }
                                 Err(LlmError::PrivacyBlocked(reason)) => {
                                     st.telemetry.record_privacy_block(&reason);
@@ -1838,11 +2443,8 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
                     }
                 }
 
-                let chromium_client = window::is_chromium_client(&entry.engine.ctx.window.app_class);
-                (action, chromium_client)
-            };
-
-            DaemonResponse::Action { action, chromium_client }
+                response
+            }
         }
     }
 }
@@ -1863,3 +2465,7 @@ mod typing_tests {
         assert_eq!(delay(0, 160, false, true), 0);
     }
 }
+
+#[cfg(test)]
+#[path = "../../zeta-core/tests/native/fixture.rs"]
+mod native_fixture;

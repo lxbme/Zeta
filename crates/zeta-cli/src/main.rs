@@ -1,3 +1,4 @@
+mod bench;
 mod init;
 
 use std::io::{self, Write};
@@ -6,6 +7,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
+use bench::BenchSummary;
 use clap::{Parser, Subcommand, ValueEnum};
 use serde::Deserialize;
 use zeta_core::{
@@ -15,6 +17,7 @@ use zeta_core::{
 };
 use zeta_llm::LlmClient;
 use zeta_protocol::ipc::async_roundtrip;
+use zeta_protocol::{PersonalCommand, PersonalKey, PersonalLanguage, PersonalResult};
 use zeta_protocol::{
     CheckSeverity, DaemonRequest, DaemonResponse, DoctorCheck, DoctorReport, LocalBackendMode,
     PROTOCOL_VERSION, RuntimeBackend, RuntimeConfigPatch,
@@ -37,6 +40,8 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
+    /// Isolated local comparison using the matching sibling daemon.
+    Replay(zeta_cli::replay::RunConfig),
     /// Interactive typing sandbox to test L0/L1/L2, Undo&Flip, and scenarios
     Sandbox {
         #[arg(long, default_value = "code")]
@@ -61,8 +66,26 @@ enum Commands {
         /// Force Stream-and-Replace input mode during benchmark
         #[arg(long)]
         stream: bool,
+        /// Exit with an error if any case fails or the suite is empty
+        #[arg(long)]
+        strict: bool,
+        /// Fail if the actual pinyin backend differs (e.g. mock or librime)
+        #[arg(long)]
+        require_backend: Option<String>,
+        /// Emit one JSON object per case and a final summary on stdout
+        #[arg(long)]
+        jsonl: bool,
     },
-    /// Inspect or clean local SQLite correction memory
+    /// Manage the local personal dictionary through the running daemon.
+    Personal {
+        #[arg(long, global = true)]
+        socket: Option<PathBuf>,
+        #[arg(long, global = true)]
+        json: bool,
+        #[command(subcommand)]
+        action: PersonalCmd,
+    },
+    /// Inspect legacy corrections or migrate them to the personal dictionary
     Memory {
         #[command(subcommand)]
         action: MemoryCmd,
@@ -232,16 +255,27 @@ enum SemanticArg {
 
 #[derive(Subcommand, Debug)]
 enum MemoryCmd {
-    /// List recent learned correction entries
+    /// Preview or import trusted legacy words via the daemon. The old database is preserved.
+    Migrate {
+        #[arg(long, required_unless_present = "apply", conflicts_with = "apply")]
+        dry_run: bool,
+        #[arg(long, required_unless_present = "dry_run")]
+        apply: bool,
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List recent legacy corrections only
     List {
         #[arg(short, long, default_value_t = 30)]
         limit: usize,
         #[arg(long)]
         json: bool,
     },
-    /// Forget all entries for a raw input key
+    /// Forget all legacy entries for this raw input across scenarios
     Forget { raw: String },
-    /// Clear the entire correction memory table
+    /// Clear the legacy correction table only
     Clear,
 }
 
@@ -257,40 +291,107 @@ struct BenchCase {
     category: String,
 }
 
-fn build_pinyin(config: &ZetaConfig, force_mock: bool) -> Arc<dyn PinyinEngine> {
+/// Offline sandbox and fixed-case comparisons do not consult a live user
+/// database. Share the validated dictionary, never a session's search state.
+struct OfflineDecoder {
+    legacy: Arc<dyn PinyinEngine>,
+    dictionary: Option<Arc<zeta_engine::Bundle>>,
+    lexicon: Arc<zeta_core::EnglishLexicon>,
+}
+
+impl OfflineDecoder {
+    fn load(config: &ZetaConfig, mock: bool) -> Result<Self> {
+        let dictionary = if !mock && config.general.decoder == zeta_core::DecoderKind::Native {
+            let path = config.general.dictionary_path.as_deref()
+                .context("native decoding requires general.dictionary_path")?;
+            Some(Arc::new(zeta_engine::Bundle::open(path)?))
+        } else {
+            None
+        };
+        let legacy = if dictionary.is_some() {
+            Arc::new(zeta_core::RawPinyinEngine) as Arc<dyn PinyinEngine>
+        } else {
+            build_pinyin(config, mock)?
+        };
+        Ok(Self {
+            legacy,
+            dictionary,
+            lexicon: Arc::new(zeta_core::EnglishLexicon::from_config(config)),
+        })
+    }
+
+    fn name(&self) -> &'static str {
+        if self.dictionary.is_some() { "native" } else { self.legacy.name() }
+    }
+
+    fn session(&self, cfg: ZetaConfig) -> Result<ZetaEngine> {
+        let mut engine = ZetaEngine::new_with_lexicon(
+            cfg,
+            self.legacy.clone(),
+            self.lexicon.clone(),
+            Arc::new(MemoryStore::open_in_memory()?),
+        );
+        if let Some(dictionary) = &self.dictionary {
+            engine.set_native(dictionary.clone(), Arc::new(zeta_engine::EmptyView));
+        }
+        Ok(engine)
+    }
+}
+
+fn build_pinyin(config: &ZetaConfig, force_mock: bool) -> Result<Arc<dyn PinyinEngine>> {
     if force_mock {
-        return Arc::new(MockPinyinEngine::default());
+        return Ok(Arc::new(MockPinyinEngine::default()));
     }
     #[cfg(feature = "rime")]
     {
         // Use a separate user dir for CLI benchmarks/sandbox so it never contends with a live zeta-daemon's Rime LevelDB lock.
         let user_dir = std::env::temp_dir().join("zeta-cli-rime-user");
-        match RimePinyinEngine::new(
+        let rime = RimePinyinEngine::new(
             &config.general.rime_shared_data_dir,
             &user_dir,
             &config.general.rime_schema,
-        ) {
-            Ok(r) => Arc::new(r),
-            Err(e) => {
-                eprintln!("[warn] librime init failed ({e}); using mock pinyin engine");
-                Arc::new(MockPinyinEngine::default())
-            }
-        }
+        )
+        .context("librime unavailable")?;
+        Ok(Arc::new(rime))
     }
     #[cfg(not(feature = "rime"))]
     {
         let _ = config;
-        eprintln!("[warn] built without `rime` feature; using mock pinyin engine");
-        Arc::new(MockPinyinEngine::default())
+        anyhow::bail!("built without the rime feature")
     }
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    if let Commands::Replay(mut cfg) = cli.command {
+        anyhow::ensure!(!cli.mock_pinyin, "mock replay is unsupported");
+        if let Some(path) = cli.config {
+            // Only explicit package configuration is meaningful offline.
+            // Never load a profile, socket, default config or user path.
+            anyhow::ensure!(
+                cfg.backend == "native" && cfg.dictionary.is_none(),
+                "specify one dictionary source for native replay"
+            );
+            #[derive(Deserialize)]
+            struct Assets {
+                general: General,
+            }
+            #[derive(Deserialize)]
+            struct General {
+                dictionary_path: PathBuf,
+            }
+            let raw = std::fs::read_to_string(path)?;
+            let assets: Assets = toml::from_str(&raw)
+                .map_err(|_| anyhow::anyhow!("expected general.dictionary_path"))?;
+            cfg.dictionary = Some(assets.general.dictionary_path);
+        }
+        return bench::replay(&cfg);
+    }
     let config = ZetaConfig::load_or_default(cli.config.as_deref())?;
 
     match cli.command {
+        Commands::Replay(_) => unreachable!(),
         Commands::Ping { socket, json } => cmd_ping(&config, socket, json).await,
         Commands::Stats {
             socket,
@@ -354,6 +455,11 @@ async fn main() -> Result<()> {
         } => cmd_init(&config, cli.config, check, fetch_dict, !no_wanxiang, socket, json).await,
         Commands::Models { action } => cmd_models(&config, action).await,
         Commands::Theme { action } => cmd_theme(&config, action).await,
+        Commands::Personal {
+            socket,
+            json,
+            action,
+        } => cmd_personal(&config, socket, json, action).await,
         Commands::Memory { action } => cmd_memory(&config, action).await,
         Commands::Sandbox {
             app_class,
@@ -371,12 +477,28 @@ async fn main() -> Result<()> {
             llm_profile,
             compare_strategies,
             stream,
+            strict,
+            require_backend,
+            jsonl,
         } => {
             let mut cfg = config;
             if stream {
                 cfg.general.input_mode = InputMode::StreamReplace;
             }
-            cmd_bench(cfg, cli.mock_pinyin, file, llm_profile, compare_strategies).await
+            let summary = cmd_bench(
+                cfg,
+                cli.mock_pinyin,
+                file,
+                llm_profile,
+                compare_strategies,
+                jsonl,
+            )
+            .await?;
+            if strict {
+                summary.validate(require_backend.as_deref())
+            } else {
+                summary.validate_backend(require_backend.as_deref())
+            }
         }
     }
 }
@@ -392,39 +514,192 @@ async fn send_daemon_request(
         .with_context(|| format!("communicating with zeta-daemon at {}", path.display()))
 }
 
+#[derive(Subcommand, Debug)]
+enum PersonalCmd {
+    /// List a page. Use the returned cursor to continue.
+    List {
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        #[arg(long)]
+        cursor: Option<String>,
+    },
+    /// Retain a word without changing its usage counts.
+    Collect(DictionaryWord),
+    /// Remove only the specified language, reading and word, including its links.
+    Forget(DictionaryWord),
+    /// Clear all personal entries and links. Leaves legacy data and user_words.txt intact.
+    Clear,
+    /// Suspend automatic learning for this daemon. Manual collection remains enabled.
+    Pause,
+    /// Resume automatic learning.
+    Resume,
+    /// Inspect local storage. Retry failed writes without repeating a mutation.
+    Status {
+        #[arg(long)]
+        retry_save: bool,
+    },
+}
+
+#[derive(clap::Args, Debug)]
+struct DictionaryWord {
+    /// Surface text.
+    text: String,
+    /// Complete syllables separated by spaces or apostrophes, e.g. "ni hao".
+    reading: String,
+    #[arg(long, default_value = "chinese", value_parser = ["chinese", "english"])]
+    lang: String,
+}
+
+impl DictionaryWord {
+    fn key(self) -> PersonalKey {
+        PersonalKey {
+            lang: if self.lang == "english" {
+                PersonalLanguage::English
+            } else {
+                PersonalLanguage::Chinese
+            },
+            text: self.text,
+            reading: self
+                .reading
+                .split_whitespace()
+                .flat_map(|part| part.split('\''))
+                .map(str::to_owned)
+                .collect(),
+        }
+    }
+}
+
+async fn cmd_personal(
+    config: &ZetaConfig,
+    socket: Option<PathBuf>,
+    json: bool,
+    action: PersonalCmd,
+) -> Result<()> {
+    let command = match action {
+        PersonalCmd::List { limit, cursor } => PersonalCommand::List { limit, cursor },
+        PersonalCmd::Collect(word) => PersonalCommand::Collect {
+            key: word.key(),
+            picker: None,
+        },
+        PersonalCmd::Forget(word) => PersonalCommand::Forget { key: word.key() },
+        PersonalCmd::Clear => PersonalCommand::Clear,
+        PersonalCmd::Pause => PersonalCommand::Pause { paused: true },
+        PersonalCmd::Resume => PersonalCommand::Pause { paused: false },
+        PersonalCmd::Status { retry_save } => PersonalCommand::Status { retry_save },
+    };
+    let DaemonResponse::Personal(reply) =
+        send_daemon_request(config, socket, &DaemonRequest::Personal { command })
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!("personal request failed, check daemon and status before retrying")
+            })?
+    else {
+        bail!("personal commands require a compatible daemon");
+    };
+    if json {
+        println!("{}", serde_json::to_string(&reply)?);
+    } else {
+        for e in &reply.entries {
+            println!(
+                "{}\t{}\t{:?}\texplicit={} ordinary={} retained={}",
+                e.key.text,
+                e.key.reading.join(" "),
+                e.key.lang,
+                e.explicit,
+                e.ordinary,
+                e.retained
+            );
+        }
+        if let Some(next) = &reply.next {
+            println!("Next cursor: {next}");
+        }
+        if let Some(s) = &reply.status {
+            println!(
+                "{:?} | paused={} visible={} saved={} pending={} read_only={} save_error={}",
+                reply.result,
+                s.paused,
+                s.visible,
+                s.saved,
+                s.pending_writes,
+                s.read_only,
+                s.save_error
+            );
+        }
+    }
+    match reply.result {
+        PersonalResult::Ok | PersonalResult::Saved | PersonalResult::AlreadyRetained => Ok(()),
+        PersonalResult::Pending => bail!("effective, save pending"),
+        PersonalResult::Unsaved => bail!("effective but unsaved, use personal status --retry-save"),
+        PersonalResult::Stale => bail!("stale snapshot, refresh the list"),
+        PersonalResult::Invalid => bail!("invalid word, reading or page size (1–200)"),
+        PersonalResult::Rejected => bail!("changes rejected, check personal status"),
+        PersonalResult::Unavailable => bail!("local personal storage unavailable"),
+    }
+}
+
+/// Preserve offline legacy administration only for a missing daemon.
+/// Never replay a refused or possibly completed mutation against a local DB.
+async fn legacy_admin(config: &ZetaConfig, req: &DaemonRequest) -> Result<Option<DaemonResponse>> {
+    match send_daemon_request(config, None, req).await {
+        Ok(DaemonResponse::Error { message }) => anyhow::bail!("{message}"),
+        Ok(response) => Ok(Some(response)),
+        Err(error)
+            if error.downcast_ref::<std::io::Error>().is_some_and(|e| {
+                matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                )
+            }) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 async fn cmd_memory(config: &ZetaConfig, action: MemoryCmd) -> Result<()> {
     let db_path = config.resolved_memory_db_path();
-    let store = MemoryStore::open(&db_path)?;
     match action {
-        MemoryCmd::List { limit, json } => {
-            if let Ok(DaemonResponse::MemoryList { entries }) =
-                send_daemon_request(config, None, &DaemonRequest::ListMemory { limit }).await
+        MemoryCmd::Migrate {
+            apply,
+            socket,
+            json,
+            ..
+        } => {
+            match send_daemon_request(config, socket, &DaemonRequest::MigrateMemory { apply })
+                .await?
             {
-                if json {
-                    println!("{}", serde_json::to_string_pretty(&entries)?);
-                    return Ok(());
-                }
-                if entries.is_empty() {
-                    println!("Memory DB ({}) is empty.", db_path.display());
-                } else {
-                    println!("Memory DB: {}", db_path.display());
-                    for e in entries {
+                DaemonResponse::MemoryMigration { counts } => {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&counts)?);
+                    } else {
                         println!(
-                            "  [{}/{}] {:?} -> {:?} ({:?}, count={})",
-                            e.app_category,
-                            e.sub_mode,
-                            e.raw_input,
-                            e.preferred_text,
-                            e.preferred_lang,
-                            e.count
+                            "Scanned {} rows, {} trusted, {} ambiguous, {} sentence, {} bilingual, {} invalid",
+                            counts.scanned,
+                            counts.trusted,
+                            counts.ambiguous,
+                            counts.sentence,
+                            counts.bilingual,
+                            counts.invalid
+                        );
+                        println!(
+                            "{} duplicates, {} suppressed, {} eligible, {} imported",
+                            counts.duplicates, counts.suppressed, counts.eligible, counts.imported
                         );
                     }
                 }
-                return Ok(());
+                DaemonResponse::Error { message } => anyhow::bail!("migration failed: {message}"),
+                _ => anyhow::bail!("the daemon does not support migration"),
             }
-            let entries = store.list_entries(limit)?;
-            if json {
-                let dtos: Vec<_> = entries
+        }
+        MemoryCmd::List { limit, json } => {
+            let entries = match legacy_admin(config, &DaemonRequest::ListMemory { limit }).await? {
+                Some(DaemonResponse::MemoryList { entries }) => entries,
+                Some(_) => anyhow::bail!("unexpected legacy memory response"),
+                None => MemoryStore::open_legacy_if_present(&db_path)?
+                    .map(|db| db.list_entries(limit))
+                    .transpose()?
+                    .unwrap_or_default()
                     .into_iter()
                     .map(|e| zeta_protocol::MemoryEntryDto {
                         app_category: e.app_category,
@@ -435,14 +710,16 @@ async fn cmd_memory(config: &ZetaConfig, action: MemoryCmd) -> Result<()> {
                         count: e.count,
                         updated_at: e.updated_at,
                     })
-                    .collect();
-                println!("{}", serde_json::to_string_pretty(&dtos)?);
+                    .collect(),
+            };
+            if json {
+                println!("{}", serde_json::to_string_pretty(&entries)?);
                 return Ok(());
             }
             if entries.is_empty() {
-                println!("Memory DB ({}) is empty.", db_path.display());
+                println!("Legacy memory DB ({}) is empty.", db_path.display());
             } else {
-                println!("Memory DB: {}", db_path.display());
+                println!("Legacy memory DB: {}", db_path.display());
                 for e in entries {
                     println!(
                         "  [{}/{}] {:?} -> {:?} ({:?}, count={})",
@@ -457,24 +734,31 @@ async fn cmd_memory(config: &ZetaConfig, action: MemoryCmd) -> Result<()> {
             }
         }
         MemoryCmd::Forget { raw } => {
-            let n = match send_daemon_request(
-                config,
-                None,
-                &DaemonRequest::ForgetMemory { raw: raw.clone() },
-            )
-            .await
+            let n = match legacy_admin(config, &DaemonRequest::ForgetMemory { raw: raw.clone() })
+                .await?
             {
-                Ok(DaemonResponse::MemoryModified { deleted }) => deleted,
-                _ => store.forget(&raw)?,
+                Some(DaemonResponse::MemoryModified { deleted }) => deleted,
+                Some(_) => anyhow::bail!("unexpected legacy memory response"),
+                None => MemoryStore::open_legacy_if_present(&db_path)?
+                    .map(|db| db.forget(&raw))
+                    .transpose()?
+                    .unwrap_or(0),
             };
-            println!("Deleted {n} memory entry(s) for {:?}.", raw);
+            println!("Deleted {n} legacy memory entry(s).");
         }
         MemoryCmd::Clear => {
-            let n = match send_daemon_request(config, None, &DaemonRequest::ClearMemory).await {
-                Ok(DaemonResponse::MemoryModified { deleted }) => deleted,
-                _ => store.clear_all()?,
+            let n = match legacy_admin(config, &DaemonRequest::ClearMemory).await? {
+                Some(DaemonResponse::MemoryModified { deleted }) => deleted,
+                Some(_) => anyhow::bail!("unexpected legacy memory response"),
+                None => MemoryStore::open_legacy_if_present(&db_path)?
+                    .map(|db| db.clear_all())
+                    .transpose()?
+                    .unwrap_or(0),
             };
-            println!("Cleared {n} memory entry(s) from {}.", db_path.display());
+            println!(
+                "Cleared {n} legacy memory entry(s) from {}.",
+                db_path.display()
+            );
         }
     }
     Ok(())
@@ -805,16 +1089,15 @@ async fn cmd_sandbox(
     app_class: String,
     app_title: String,
 ) -> Result<()> {
-    let pinyin = build_pinyin(&config, mock_pinyin);
-    let memory = Arc::new(MemoryStore::open_in_memory()?);
+    let decoder = OfflineDecoder::load(&config, mock_pinyin)?;
     let llm = LlmClient::new(config.llm.clone());
-    let mut engine = ZetaEngine::new(config, pinyin.clone(), memory);
+    let mut engine = decoder.session(config)?;
     engine.set_window(WindowInfo {
         app_class,
         app_title,
     });
 
-    println!("Zeta Interactive Sandbox (pinyin={})", pinyin.name());
+    println!("Zeta Interactive Sandbox (pinyin={})", decoder.name());
     println!("Commands:");
     println!("  :app <class> <title...>   Switch active window");
     println!("  :undo                     Trigger Alt+Backspace (Undo & Flip)");
@@ -905,11 +1188,12 @@ async fn cmd_bench(
     file: PathBuf,
     llm_profile: Option<String>,
     compare_strategies: bool,
-) -> Result<()> {
+    jsonl: bool,
+) -> Result<BenchSummary> {
     let raw = std::fs::read_to_string(&file)
         .with_context(|| format!("reading benchmark cases from {}", file.display()))?;
     let cases: Vec<BenchCase> = serde_json::from_str(&raw)?;
-    let pinyin = build_pinyin(&config, mock_pinyin);
+    let decoder = OfflineDecoder::load(&config, mock_pinyin)?;
 
     if let Some(ref prof) = llm_profile {
         config.llm.active_profile = prof.clone();
@@ -941,14 +1225,19 @@ async fn cmd_bench(
         vec![("L0+L1 (Standalone)".into(), None)]
     };
 
-    println!(
-        "=== Zeta Benchmark Suite ({} cases, pinyin={}) ===\n",
-        cases.len(),
-        pinyin.name()
-    );
+    let mut summary = BenchSummary::new(decoder.name());
+    if !jsonl {
+        println!(
+            "=== Zeta Benchmark Suite ({} cases, pinyin={}) ===\n",
+            cases.len(),
+            decoder.name()
+        );
+    }
 
     for (label, strat) in strategies {
-        println!("--- Strategy: {label} ---");
+        if !jsonl {
+            println!("--- Strategy: {label} ---");
+        }
         let llm = LlmClient::new(config.llm.clone());
         // Warm up model in VRAM before measuring latency
         if let Some(s) = strat {
@@ -987,12 +1276,11 @@ async fn cmd_bench(
         let mut llm_errors = 0usize;
 
         for case in &cases {
-            let memory = Arc::new(MemoryStore::open_in_memory()?);
             let mut case_cfg = config.clone();
             if strat.is_none() {
                 case_cfg.llm.active_profile = "disabled".into();
             }
-            let mut engine = ZetaEngine::new(case_cfg, pinyin.clone(), memory);
+            let mut engine = decoder.session(case_cfg)?;
             engine.set_window(WindowInfo {
                 app_class: case.app_class.clone(),
                 app_title: case.app_title.clone(),
@@ -1082,20 +1370,14 @@ async fn cmd_bench(
                 }
             }
 
-            let ok = output == case.expected;
-            if ok {
+            if summary.record(case, &label, &output, jsonl) {
                 passed += 1;
             }
-            println!(
-                "  [{}] {} ({})\n      got:      {:?}\n      expected: {:?}",
-                if ok { "PASS" } else { "FAIL" },
-                case.name,
-                case.category,
-                output,
-                case.expected
-            );
         }
 
+        if jsonl {
+            continue;
+        }
         let acc = (passed as f64 / cases.len().max(1) as f64) * 100.0;
         println!(
             "\nSummary [{label}]: {passed}/{} passed ({acc:.1}%)",
@@ -1137,7 +1419,10 @@ async fn cmd_bench(
         println!();
     }
 
-    Ok(())
+    if jsonl {
+        println!("{}", serde_json::to_string(&summary)?);
+    }
+    Ok(summary)
 }
 
 async fn apply_event_to_buffer(
@@ -1446,4 +1731,209 @@ async fn cmd_theme(config: &ZetaConfig, action: ThemeCmd) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod native_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn native_cli_missing_package_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = ZetaConfig::default();
+        config.general.decoder = zeta_core::DecoderKind::Native;
+        config.general.dictionary_path = Some(dir.path().join("missing"));
+        config.general.memory_db_path = Some(dir.path().join("legacy.db"));
+        assert!(OfflineDecoder::load(&config, false).is_err());
+        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+    }
+    #[tokio::test]
+    async fn native_cli_uses_only_private_socket() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        use zeta_protocol::ipc::AsyncIpcListener;
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        let socket = dir.path().join("native.sock");
+        #[cfg(windows)]
+        let socket = PathBuf::from(format!(r"\\.\pipe\zeta-native-{}", std::process::id()));
+        let mut listener = AsyncIpcListener::bind(&socket).unwrap();
+        let server = tokio::spawn(async move {
+            let stream = listener.accept().await.unwrap();
+            let mut reader = tokio::io::BufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            assert!(matches!(serde_json::from_str(&line).unwrap(), DaemonRequest::Ping));
+            let reply = DaemonResponse::Pong {
+                protocol_version: zeta_protocol::PROTOCOL_VERSION,
+                version: "test".into(),
+                pinyin_engine: "native".into(),
+                llm_profile: "disabled".into(),
+                verified_edits_v1: true,
+                daemon_epoch: Some(14),
+            };
+            let mut bytes = serde_json::to_vec(&reply).unwrap();
+            bytes.push(b'\n');
+            reader.get_mut().write_all(&bytes).await.unwrap();
+            listener.cleanup();
+        });
+        let mut cfg = ZetaConfig::default();
+        cfg.general.socket_path = Some(socket);
+        cfg.general.memory_db_path = Some(dir.path().join("legacy.db"));
+        let response = send_daemon_request(&cfg, None, &DaemonRequest::Ping).await.unwrap();
+        assert!(matches!(response, DaemonResponse::Pong { pinyin_engine, llm_profile,
+            verified_edits_v1: true, .. } if pinyin_engine == "native" && llm_profile == "disabled"));
+        server.await.unwrap();
+        assert!(!cfg.resolved_memory_db_path().exists());
+        assert!(!dir.path().join("personal-v1.db").exists());
+    }
+
+    #[tokio::test]
+    async fn migration_cli_requires_one_action_and_never_opens_local_storage() {
+        for args in [vec![], vec!["--dry-run", "--apply"]] {
+            assert!(
+                Cli::try_parse_from(["zeta-cli", "memory", "migrate"].into_iter().chain(args))
+                    .is_err()
+            );
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = ZetaConfig::default();
+        cfg.general.memory_db_path = Some(dir.path().join("legacy.db"));
+        #[cfg(unix)]
+        let socket = dir.path().join("no-daemon.sock");
+        #[cfg(windows)]
+        let socket = PathBuf::from(format!(r"\\.\pipe\zeta-no-daemon-{}", std::process::id()));
+        cfg.general.socket_path = Some(socket);
+        for flag in ["--dry-run", "--apply"] {
+            let command = Cli::try_parse_from(["zeta-cli", "memory", "migrate", flag, "--json"])
+                .unwrap()
+                .command;
+            let Commands::Memory { action } = command else {
+                panic!()
+            };
+            assert!(cmd_memory(&cfg, action).await.is_err());
+        }
+        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+    }
+
+    #[test]
+    fn migration_real_bench_never_substitutes_mock() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = ZetaConfig::default();
+        cfg.general.rime_shared_data_dir = dir.path().join("missing");
+        assert!(OfflineDecoder::load(&cfg, false).is_err());
+        assert_eq!(OfflineDecoder::load(&cfg, true).unwrap().name(), "mock");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn migration_legacy_admin_daemon_errors_never_trigger_local_fallback() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = ZetaConfig::default();
+        cfg.general.socket_path = Some(dir.path().join("admin.sock"));
+        cfg.general.memory_db_path = Some(dir.path().join("old.db"));
+        let db = MemoryStore::open(&cfg.resolved_memory_db_path()).unwrap();
+        db.record_correction(
+            zeta_core::AppCategory::ChatWriting,
+            zeta_core::SubMode::BilingualAuto,
+            "pr",
+            "PR",
+            zeta_core::CandidateLang::English,
+        )
+        .unwrap();
+        let mut listener =
+            zeta_protocol::ipc::AsyncIpcListener::bind(&cfg.resolved_socket_path()).unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..3 {
+                let mut reader = tokio::io::BufReader::new(listener.accept().await.unwrap());
+                reader.read_line(&mut String::new()).await.unwrap();
+                let mut bytes = serde_json::to_vec(&DaemonResponse::Error {
+                    message: "legacy unavailable".into(),
+                })
+                .unwrap();
+                bytes.push(b'\n');
+                reader.get_mut().write_all(&bytes).await.unwrap();
+            }
+            listener.cleanup();
+        });
+        for cmd in [
+            MemoryCmd::List {
+                limit: 10,
+                json: true,
+            },
+            MemoryCmd::Forget { raw: "pr".into() },
+            MemoryCmd::Clear,
+        ] {
+            assert!(
+                cmd_memory(&cfg, cmd)
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("legacy unavailable")
+            );
+        }
+        server.await.unwrap();
+        assert_eq!(db.list_entries(10).unwrap().len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn migration_legacy_admin_offline_distinguishes_missing_and_invalid() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = ZetaConfig::default();
+        cfg.general.socket_path = Some(dir.path().join("absent.sock"));
+        let path = dir.path().join("old.db");
+        cfg.general.memory_db_path = Some(path.clone());
+        cmd_memory(&cfg, MemoryCmd::Clear).await.unwrap();
+        assert!(!path.exists());
+        std::fs::write(&path, b"invalid").unwrap();
+        assert!(cmd_memory(&cfg, MemoryCmd::Clear).await.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"invalid");
+        std::fs::remove_file(&path).unwrap();
+        let db = MemoryStore::open(&path).unwrap();
+        db.record_correction(
+            zeta_core::AppCategory::ChatWriting,
+            zeta_core::SubMode::BilingualAuto,
+            "pr",
+            "PR",
+            zeta_core::CandidateLang::English,
+        )
+        .unwrap();
+        cmd_memory(&cfg, MemoryCmd::Forget { raw: "pr".into() })
+            .await
+            .unwrap();
+        assert!(db.list_entries(10).unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod personal_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn personal_cli_is_daemon_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = ZetaConfig::default();
+        config.general.memory_db_path = Some(dir.path().join("legacy.db"));
+        #[cfg(unix)]
+        let socket = dir.path().join("absent.sock");
+        #[cfg(windows)]
+        let socket = PathBuf::from(format!(r"\\.\pipe\zeta-absent-{}", std::process::id()));
+        let cli = Cli::try_parse_from([
+            "zeta-cli", "personal", "collect", "你好", "ni'hao", "--json",
+        ])
+        .unwrap();
+        let Commands::Personal {
+            action, json: true, ..
+        } = cli.command
+        else {
+            panic!()
+        };
+        assert!(
+            cmd_personal(&config, Some(socket), true, action)
+                .await
+                .is_err()
+        );
+        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+    }
 }

@@ -39,10 +39,33 @@ int zeta_rime_init(
     }
 
     RimeSessionId session = api->create_session();
-    if (!session) return -3;
+    if (!session) {
+        api->finalize();
+        return -3;
+    }
 
-    if (schema_id && schema_id[0] != '\0') {
-        api->select_schema(session, schema_id);
+    /* A session alone does not establish which schema is active. */
+    char active[256] = {0};
+    if (!schema_id || !*schema_id || strlen(schema_id) >= sizeof(active) ||
+        !api->select_schema(session, schema_id) ||
+        !api->get_current_schema(session, active, sizeof(active)) ||
+        strcmp(active, schema_id) != 0) {
+        zeta_rime_shutdown((uintptr_t)session);
+        return -4;
+    }
+    /* Some librime versions also select arbitrary missing IDs. Verify the
+       deployed schema itself before reporting a usable backend. */
+    RimeConfig schema = {0};
+    if (!api->schema_open(active, &schema)) {
+        zeta_rime_shutdown((uintptr_t)session);
+        return -4;
+    }
+    const char* declared = api->config_get_cstring(&schema, "schema/schema_id");
+    Bool valid = declared && strcmp(declared, active) == 0;
+    api->config_close(&schema);
+    if (!valid) {
+        zeta_rime_shutdown((uintptr_t)session);
+        return -4;
     }
     /* Ensure Chinese mode (not ascii_mode) and simplified output */
     api->set_option(session, "ascii_mode", False);

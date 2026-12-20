@@ -71,6 +71,15 @@ pub enum CandidateLang {
     Mixed,
 }
 
+impl From<zeta_engine::Lang> for CandidateLang {
+    fn from(lang: zeta_engine::Lang) -> Self {
+        match lang {
+            zeta_engine::Lang::Chinese => Self::Chinese,
+            zeta_engine::Lang::English => Self::English,
+        }
+    }
+}
+
 impl CandidateLang {
     pub fn as_str(&self) -> &'static str {
         match self {
@@ -102,6 +111,7 @@ impl CandidateLang {
 pub enum CandidateSource {
     Memory,
     Rime,
+    Native,
     PinyinCorrection,
     EnglishLexicon,
     SessionHotword,
@@ -256,6 +266,26 @@ pub struct SemanticSuggestion {
     pub expected_suffix: String,
     pub full_replacement: String,
     pub hint: String,
+}
+
+/// A single key decision and, for a commit, its application receipt.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct EditId {
+    pub daemon_epoch: u64,
+    pub session_id: String,
+    pub focus_epoch: u64,
+    pub composition_id: u64,
+    pub revision: u64,
+    pub op_seq: u64,
+}
+
+/// Only a verified application echo or platform confirmation is Applied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    Applied,
+    Rejected,
+    Unknown,
 }
 
 /// Action returned by `ZetaEngine::process_key`.
