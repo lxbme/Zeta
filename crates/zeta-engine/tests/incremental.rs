@@ -544,3 +544,199 @@ fn leading_quote_must_be_explicitly_protected() {
     input.literals.clear();
     assert!(d.update(&input, &EmptyView)[0].is_literal());
 }
+
+struct PairView {
+    base: View,
+    left: LexemeKey,
+    scores: Vec<(LexemeKey, f32)>,
+    complete: bool,
+    lookups: AtomicUsize,
+    hits: AtomicUsize,
+}
+
+impl PersonalView for PairView {
+    fn version(&self) -> u64 {
+        self.base.version()
+    }
+
+    fn snapshot_id(&self) -> Option<SnapshotId> {
+        self.base.snapshot_id()
+    }
+
+    fn visit(&self, prefix: &[SyllableId], emit: &mut dyn FnMut(&PersonalHit)) {
+        self.base.visit(prefix, emit)
+    }
+
+    fn pair(&self, left: &LexemeKey, right: &LexemeKey) -> f32 {
+        self.lookups.fetch_add(1, Ordering::Relaxed);
+        if left == &self.left
+            && let Some((_, score)) = self.scores.iter().find(|(k, _)| k == right)
+        {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+            *score
+        } else {
+            0.
+        }
+    }
+
+    fn visit_pairs(&self, left: &LexemeKey, emit: &mut dyn FnMut(&LexemeKey, f32)) -> bool {
+        if left == &self.left {
+            for (key, score) in &self.scores {
+                emit(key, *score);
+                if !self.complete {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
+// Keep the default unknown bucket, exercising the original per-transition lookup.
+struct Direct<'a>(&'a dyn PersonalView);
+
+impl PersonalView for Direct<'_> {
+    fn version(&self) -> u64 {
+        self.0.version()
+    }
+
+    fn snapshot_id(&self) -> Option<SnapshotId> {
+        self.0.snapshot_id()
+    }
+
+    fn visit(&self, prefix: &[SyllableId], emit: &mut dyn FnMut(&PersonalHit)) {
+        self.0.visit(prefix, emit)
+    }
+
+    fn pair(&self, left: &LexemeKey, right: &LexemeKey) -> f32 {
+        self.0.pair(left, right)
+    }
+}
+
+fn assert_paths(actual: &[zeta_engine::PathCandidate], expected: &[zeta_engine::PathCandidate]) {
+    assert_eq!(actual, expected);
+    for (a, b) in actual.iter().zip(expected) {
+        assert_eq!(a.score.to_bits(), b.score.to_bits());
+        for (s, t) in a.segments.iter().zip(&b.segments) {
+            assert_eq!(s.personal_score.to_bits(), t.personal_score.to_bits());
+        }
+    }
+}
+
+fn pair_view() -> PairView {
+    PairView {
+        base: View {
+            id: Some(SnapshotId::new()),
+            word: key("珍珍", &["zhen", "zhen"]),
+            version: 1,
+            visits: AtomicUsize::new(0),
+        },
+        left: key("我", &["wo"]),
+        complete: true,
+        scores: vec![
+            (key("行", &["hang"]), 1.25),
+            (key("行", &["xing"]), 5.),
+            (key("珍珍", &["zhen", "zhen"]), 2.),
+            (key("北京", &["bei", "jing"]), 1.5),
+            (key("叫", &["jiao"]), f32::NAN),
+            (key("安", &["an"]), -1.),
+        ],
+        lookups: AtomicUsize::new(0),
+        hits: AtomicUsize::new(0),
+    }
+}
+
+#[test]
+fn pair_lookup_equivalence() {
+    let mut actual = Decoder::new(bundle());
+    let mut direct = Decoder::new(bundle());
+    let v = pair_view();
+    let mut check = |input: &DecodeInput, view: &PairView| {
+        let paths = actual.update(input, view);
+        assert_paths(&paths, &direct.update(input, &Direct(view)));
+        assert_paths(&paths, &Decoder::new(bundle()).decode(input, &Direct(view)));
+        paths
+    };
+    for (raw, evidence) in [
+        ("wohang", 1.25),
+        ("woxing", 3.),
+        ("wojiao", 0.),
+        ("wo'an", 0.),
+        ("woyao", 0.),
+    ] {
+        let mut input = DecodeInput::new("");
+        for ch in raw.chars() {
+            input.raw.push(ch);
+            check(&input, &v);
+        }
+        let paths = check(&input, &v);
+        assert_eq!(paths[0].segments[1].personal_score, evidence);
+        input.raw.pop();
+        check(&input, &v);
+    }
+    let paths = check(&DecodeInput::new("wozhenzhen"), &v);
+    assert_eq!(paths[0].segments[1].source, SegmentSource::Personal);
+    let paths = check(&DecodeInput::new("wobeijign"), &v);
+    assert!(paths[0].segments[1].correction.is_some());
+    assert_eq!(paths[0].segments[1].personal_score, 1.5);
+    for (raw, left) in [
+        ("zhenzhenxing", v.base.word.clone()),
+        ("beijignxing", key("北京", &["bei", "jing"])),
+    ] {
+        let paths = check(
+            &DecodeInput::new(raw),
+            &PairView {
+                left,
+                ..pair_view()
+            },
+        );
+        assert_eq!(paths[0].segments[1].personal_score, 3.);
+    }
+    let mut mixed = DecodeInput::new("woFOOxing");
+    mixed.literals.push(literal(2..5, "FOO"));
+    assert_eq!(check(&mixed, &v)[0].segments[2].personal_score, 0.);
+    let mut input = DecodeInput::new("wohang");
+    input.fixed.push(FixedSpan {
+        keys: 0..2,
+        key: v.left.clone(),
+    });
+    assert_eq!(check(&input, &v)[0].segments[1].personal_score, 1.25);
+    input.fixed.clear();
+    input.language = Lang::English;
+    check(&input, &v);
+    let mut next = pair_view();
+    next.scores.clear();
+    assert_eq!(check(&input, &next)[0].segments[1].personal_score, 0.);
+    input.previous = Some(v.left.clone());
+    input.raw = "xing".into();
+    assert_eq!(check(&input, &v)[0].segments[0].personal_score, 3.);
+
+    actual.reset();
+    let input = DecodeInput::new("wohang");
+    v.lookups.store(0, Ordering::Relaxed);
+    v.hits.store(0, Ordering::Relaxed);
+    let expected = direct.decode(&input, &Direct(&v));
+    assert!(v.hits.load(Ordering::Relaxed) > 0);
+    assert!(v.lookups.swap(0, Ordering::Relaxed) > 0);
+    assert_paths(&actual.update(&input, &v), &expected);
+    assert_eq!(v.lookups.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn incomplete_or_oversized_pair_lookup_falls_back_without_truncation() {
+    let mut oversized = pair_view();
+    oversized
+        .scores
+        .insert(1, (key(&"我".repeat(4096), &["wo"]), 2.));
+    let incomplete = PairView {
+        complete: false,
+        ..pair_view()
+    };
+    for v in [incomplete, oversized] {
+        let input = DecodeInput::new("woxing");
+        let paths = Decoder::new(bundle()).decode(&input, &v);
+        assert!(v.hits.load(Ordering::Relaxed) > 0);
+        assert_paths(&paths, &Decoder::new(bundle()).decode(&input, &Direct(&v)));
+        assert_eq!(paths[0].segments[1].personal_score, 3.);
+    }
+}

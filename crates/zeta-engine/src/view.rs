@@ -44,6 +44,14 @@ pub trait PersonalView: Send + Sync {
 
     /// Additive score for a pair, zero when there is no evidence.
     fn pair(&self, left: &LexemeKey, right: &LexemeKey) -> f32;
+
+    /// Optional shortcut for repeated queries on the same left word.
+    /// Each right key must be unique and have exactly its `pair` score.
+    /// Omitted keys must score zero. Return false for unknown or incomplete
+    /// results, including when transient evidence might be missing.
+    fn visit_pairs(&self, _left: &LexemeKey, _emit: &mut dyn FnMut(&LexemeKey, f32)) -> bool {
+        false
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -91,5 +99,9 @@ impl PersonalView for EmptyView {
 
     fn pair(&self, _: &LexemeKey, _: &LexemeKey) -> f32 {
         0.0
+    }
+
+    fn visit_pairs(&self, _: &LexemeKey, _: &mut dyn FnMut(&LexemeKey, f32)) -> bool {
+        true
     }
 }

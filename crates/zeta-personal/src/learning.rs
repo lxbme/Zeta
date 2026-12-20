@@ -195,6 +195,14 @@ impl PersonalView for LearningView {
             });
         self.snapshot.pair(left, right).max(local)
     }
+
+    fn visit_pairs(&self, left: &LexemeKey, emit: &mut dyn FnMut(&LexemeKey, f32)) -> bool {
+        // A partial selection can add links even for words absent from storage.
+        if self.recent.get(left).is_some_and(|r| !r.next.is_empty()) {
+            return false;
+        }
+        self.snapshot.visit_pairs(left, emit)
+    }
 }
 
 #[derive(Default, Clone)]

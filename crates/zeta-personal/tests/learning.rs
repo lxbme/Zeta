@@ -1065,3 +1065,184 @@ fn expired_mining_proof_preserves_the_promotion_day_on_later_undo() {
     assert_eq!(l.snapshot().count(&name()), 1);
     assert_eq!(l.snapshot().entry(&name()).unwrap().last_day, 91);
 }
+
+// This adapter deliberately implements only the original query contract.
+struct Direct<'a>(&'a dyn PersonalView);
+
+impl PersonalView for Direct<'_> {
+    fn version(&self) -> u64 {
+        self.0.version()
+    }
+
+    fn snapshot_id(&self) -> Option<zeta_engine::SnapshotId> {
+        self.0.snapshot_id()
+    }
+
+    fn visit(&self, prefix: &[zeta_engine::SyllableId], emit: &mut dyn FnMut(&PersonalHit)) {
+        self.0.visit(prefix, emit)
+    }
+
+    fn pair(&self, left: &LexemeKey, right: &LexemeKey) -> f32 {
+        self.0.pair(left, right)
+    }
+}
+
+fn pair_scores(view: &dyn PersonalView, left: &LexemeKey) -> Option<Vec<(LexemeKey, f32)>> {
+    let mut scores = Vec::new();
+    view.visit_pairs(left, &mut |k, v| scores.push((k.clone(), v)))
+        .then_some(scores)
+}
+
+fn check_pair_paths(view: &dyn PersonalView, raw: &str) {
+    let mut input = DecodeInput::new(raw);
+    input.limit = 128;
+    let paths = Decoder::new(bundle()).decode(&input, view);
+    let expected = Decoder::new(bundle()).decode(&input, &Direct(view));
+    assert_eq!(paths, expected);
+    assert!(paths.iter().any(|p| !p.is_literal()));
+    for (a, b) in paths.iter().zip(expected) {
+        assert_eq!(a.score.to_bits(), b.score.to_bits());
+        for (s, t) in a.segments.iter().zip(&b.segments) {
+            assert_eq!(s.personal_score.to_bits(), t.personal_score.to_bits());
+        }
+    }
+}
+
+#[test]
+fn transient_pair_lookup_equivalence() {
+    let clock = Arc::new(AtomicU64::new(86_400));
+    let now = clock.clone();
+    let mut l = Learner::with_clock(empty(), move || now.load(Ordering::Relaxed));
+    let [left, right, last]: [_; 3] = parts().try_into().unwrap();
+    let partial = || {
+        vec![
+            Default(left.clone()),
+            Partial(right.clone()),
+            Partial(last.clone()),
+        ]
+    };
+    observe(&mut l, 1, partial());
+    let pinned = l.view();
+    assert_eq!(pinned.snapshot().pair(&left, &right), 0.);
+    assert_eq!(pinned.pair(&left, &right), 2.5);
+    assert_eq!(pinned.pair(&right, &last), 1.);
+    assert!(pair_scores(&*pinned, &left).is_none());
+    assert!(pair_scores(&*pinned, &right).is_none());
+    check_pair_paths(&*pinned, "linyumo");
+    assert_eq!(top("linyumo", &*pinned), "林钰墨");
+
+    let delta = l.undo(EventId(1));
+    step(&mut l, delta);
+    assert!(pair_scores(&*l.view(), &left).unwrap().is_empty());
+    check_pair_paths(&*l.view(), "linyumo");
+
+    observe(
+        &mut l,
+        2,
+        vec![Default(left.clone()), Default(right.clone())],
+    );
+    let durable = l.view();
+    let score = durable.pair(&left, &right);
+    assert_eq!(score, 1.);
+    assert_eq!(
+        &*pair_scores(&*durable, &left).unwrap(),
+        &[(right.clone(), score)]
+    );
+    observe(&mut l, 3, partial());
+    assert_eq!(l.view().pair(&left, &right), 2.5);
+    assert!(pair_scores(&*l.view(), &left).is_none());
+    check_pair_paths(&*l.view(), "linyumo");
+    clock.fetch_add(1800, Ordering::Relaxed);
+    l.prune();
+    assert_eq!(l.view().pair(&left, &right), score);
+    assert_eq!(
+        pair_scores(&*l.view(), &left),
+        pair_scores(&*durable, &left)
+    );
+    check_pair_paths(&*l.view(), "linyumo");
+    let mapped = durable.snapshot().remap(|s| bundle().syllable(s)).unwrap();
+    assert_eq!(pair_scores(&mapped, &left), pair_scores(&*durable, &left));
+    check_pair_paths(&mapped, "linyumo");
+
+    observe(&mut l, 4, partial());
+    let delta = l.forget(right.clone());
+    step(&mut l, delta);
+    assert_eq!(l.view().pair(&left, &right), 0.);
+    check_pair_paths(&*l.view(), "linyumo");
+    let delta = l.clear();
+    step(&mut l, delta);
+    assert!(pair_scores(&*l.view(), &left).unwrap().is_empty());
+    check_pair_paths(&*l.view(), "linyumo");
+    assert_eq!(pinned.pair(&left, &right), 2.5);
+    check_pair_paths(&*pinned, "linyumo");
+}
+
+#[test]
+fn uniform_overlap_pair_lookup_equivalence() {
+    use zeta_personal::{Entry, MAX_OUTGOING, Meta, Pair, Row, STORE_FORMAT};
+
+    let keys: Vec<_> = include_str!("../../zeta-engine/tests/data/lexicon.tsv")
+        .lines()
+        .filter(|s| !s.starts_with('#'))
+        .map(|s| {
+            let mut fields = s.split('\t');
+            key(fields.next().unwrap(), fields.next().unwrap())
+        })
+        .collect();
+    assert!(keys.len() > MAX_OUTGOING);
+    let words = keys.iter().map(|k| {
+        Row::Word(Entry {
+            key: k.clone(),
+            ordinary: 2,
+            explicit: 0,
+            last_day: 1,
+            version: 1,
+            flags: std::default::Default::default(),
+        })
+    });
+    let pairs = keys.iter().flat_map(|left| {
+        keys.iter()
+            .filter(move |k| *k != left)
+            .take(MAX_OUTGOING)
+            .map(move |right| {
+                Row::Pair(Pair {
+                    left: left.clone(),
+                    right: right.clone(),
+                    count: 7,
+                    last_day: 1,
+                })
+            })
+    });
+    let meta = Meta {
+        format: STORE_FORMAT,
+        store_id: [5; 16],
+        generation: 0,
+        seq: 1,
+        legacy_imported: false,
+    };
+    let snapshot = Snapshot::from_rows(meta, Some([7; 32]), words.chain(pairs))
+        .unwrap()
+        .at_day(1);
+    for day in [1, 61] {
+        let view = Learner::with_clock(Arc::new(snapshot.clone()), move || day * 86400).view();
+        for left in &keys {
+            let scores = pair_scores(&*view, left).unwrap();
+            assert_eq!(scores.len(), MAX_OUTGOING);
+            assert_eq!(view.pair(left, left), 0.);
+            for (right, value) in scores.iter() {
+                assert_eq!(value.to_bits(), view.pair(left, right).to_bits());
+                assert_eq!(*value, if day == 1 { 3. } else { 0.75 });
+            }
+        }
+        for raw in [
+            "wojiaolixiang",
+            "womenyaozuodao",
+            "wo'wo",
+            "chuxing",
+            "yinhang",
+            "xi'an",
+        ] {
+            check_pair_paths(&*view, raw);
+        }
+    }
+}

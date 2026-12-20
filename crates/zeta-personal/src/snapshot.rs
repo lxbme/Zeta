@@ -363,6 +363,14 @@ impl PersonalView for Snapshot {
         self.pair_entry(left, right)
             .map_or(0., |p| p.evidence(self.day))
     }
+
+    fn visit_pairs(&self, left: &LexemeKey, emit: &mut dyn FnMut(&LexemeKey, f32)) -> bool {
+        // Validation and mutation cap the complete bucket at MAX_OUTGOING.
+        for pair in self.outgoing(left) {
+            emit(&pair.right, pair.evidence(self.day));
+        }
+        true
+    }
 }
 
 fn adjust(count: u32, by: i64) -> StoreResult<u32> {

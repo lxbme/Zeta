@@ -219,10 +219,50 @@ struct State {
     traces: Vec<Trace>,
 }
 
+type PairScores = Box<[(LexemeKey, f32)]>;
+
+#[derive(Default)]
+struct Column {
+    states: Vec<State>,
+    // Filled on the first transition out of this column, in pruned state order.
+    pairs: Vec<Option<PairScores>>,
+}
+
+impl Column {
+    fn prepare_pairs(&mut self, bundle: &Bundle, view: &dyn PersonalView) {
+        // Bound owned rows (including the two allocations in each key) to
+        // 2 MiB over MAX_BYTES. Fall back for a whole bucket if it won't fit.
+        let mut remaining = 4096usize;
+        self.pairs = self
+            .states
+            .iter()
+            .map(|state| {
+                let left = state.edge.key(bundle)?;
+                let mut rows = Vec::new();
+                let mut available = Some(remaining);
+                let complete = view.visit_pairs(left, &mut |key, score| {
+                    let cost = size_of::<(LexemeKey, f32)>()
+                        + size_of_val(key.reading())
+                        + key.text().len();
+                    available = available.and_then(|n| n.checked_sub(cost));
+                    if available.is_some() {
+                        rows.push((key.clone(), score));
+                    }
+                });
+                if !complete {
+                    return None;
+                }
+                remaining = available?;
+                Some(rows.into_boxed_slice())
+            })
+            .collect();
+    }
+}
+
 #[derive(Default)]
 struct Chart {
     prefixes: Vec<Vec<Prefix>>,
-    columns: Vec<Vec<State>>,
+    columns: Vec<Column>,
 }
 
 impl Chart {
@@ -235,7 +275,7 @@ impl Chart {
     ) -> Option<()> {
         if self.columns.is_empty() {
             self.prefixes.push(Vec::new());
-            self.columns.push(Vec::new());
+            self.columns.push(Column::default());
         }
         let width = input.limit.clamp(BEAM, MAX_BEAM);
         let previous = input.previous.as_ref().and_then(|k| bundle.word_id(k));
@@ -251,6 +291,7 @@ impl Chart {
                     |i, needs_exact| {
                         i == 0
                             || self.columns[i]
+                                .states
                                 .first()
                                 .is_some_and(|s| !needs_exact || s.traces[0].edit == 0.)
                     },
@@ -288,7 +329,10 @@ impl Chart {
             self.prune(bundle, &mut edited, EDIT_BEAM);
             states.extend(edited);
             self.prefixes.push(incoming.prefixes);
-            self.columns.push(states);
+            self.columns.push(Column {
+                states,
+                pairs: Vec::new(),
+            });
         }
         Some(())
     }
@@ -305,7 +349,7 @@ impl Chart {
     }
 
     fn transitions(
-        &self,
+        &mut self,
         bundle: &Bundle,
         input: &DecodeInput,
         previous: Option<WordId>,
@@ -321,7 +365,7 @@ impl Chart {
             -1.
         };
         let model = bundle.model();
-        let shift = |id, key: Option<&LexemeKey>| {
+        let shift = |id, evidence: f32| {
             let split = if edge.from == 0 { 0. } else { SPLIT_COST };
             if let Some((_, prior)) = edge.literal() {
                 return (f64::from(prior.clamp(-64., 8.) + language - split), 0.);
@@ -330,7 +374,6 @@ impl Chart {
                 Some(w) => model.log_prob(id, w),
                 None => model.unseen_log_prob(id),
             };
-            let evidence = key.zip(word).map_or(0., |(k, w)| view.pair(k, w));
             let pair = if evidence.is_finite() {
                 evidence.clamp(0., 3.)
             } else {
@@ -342,7 +385,12 @@ impl Chart {
             )
         };
         if edge.from == 0 {
-            let (score, pair) = shift(previous, input.previous.as_ref());
+            let evidence = input
+                .previous
+                .as_ref()
+                .zip(word)
+                .map_or(0., |(k, w)| view.pair(k, w));
+            let (score, pair) = shift(previous, evidence);
             return vec![Trace {
                 previous: Back::default(),
                 score,
@@ -354,7 +402,11 @@ impl Chart {
 
         // The model and the personal pair are evaluated once per previous
         // word, independently of how many paths reach that state.
-        let column = &self.columns[edge.from];
+        let prior_column = &mut self.columns[edge.from];
+        if prior_column.pairs.is_empty() {
+            prior_column.prepare_pairs(bundle, view);
+        }
+        let column = &prior_column.states;
         let boundary = column.partition_point(|s| s.traces[0].edit == 0.);
         let previous = if prior_edit {
             boundary..column.len()
@@ -366,7 +418,14 @@ impl Chart {
         let mut heads: Vec<_> = previous
             .map(|state| {
                 let prior = &column[state];
-                let (delta, pair) = shift(prior.edge.id(), prior.edge.key(bundle));
+                let evidence = word.map_or(0., |w| match &prior_column.pairs[state] {
+                    Some(rows) => rows
+                        .iter()
+                        .find(|(right, _)| right == w)
+                        .map_or(0., |(_, v)| *v),
+                    None => prior.edge.key(bundle).map_or(0., |k| view.pair(k, w)),
+                });
+                let (delta, pair) = shift(prior.edge.id(), evidence);
                 let best = prior.traces[0];
                 Trace {
                     previous: Back {
@@ -441,7 +500,7 @@ impl Chart {
     }
 
     fn state(&self, back: Back) -> &State {
-        &self.columns[back.end][back.state]
+        &self.columns[back.end].states[back.state]
     }
 
     fn trace(&self, back: Back) -> &Trace {
@@ -476,7 +535,7 @@ impl Chart {
     // or copying their paths. A different last word usually rules one out.
     fn has_exact_surface(&self, bundle: &Bundle, input: &DecodeInput, surface: &str) -> bool {
         let end = input.raw.len();
-        for (state, word) in self.columns[end].iter().enumerate() {
+        for (state, word) in self.columns[end].states.iter().enumerate() {
             if word.traces[0].edit > 0. {
                 break;
             }
@@ -525,7 +584,7 @@ impl Chart {
                         .cmp(&self.state(b).edge.key(bundle))
                 })
         };
-        let mut heads: Vec<_> = (0..self.columns[end].len())
+        let mut heads: Vec<_> = (0..self.columns[end].states.len())
             .map(|state| Back {
                 end,
                 state,
