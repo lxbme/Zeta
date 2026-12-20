@@ -257,7 +257,10 @@ impl ZetaEngine {
         if let Some(mode) = self.composition.mode() {
             return mode;
         }
-        if self.is_stream_picker_active() {
+        // A stream interrupted by a focus change still owns the uncertain
+        // suffix through its first boundary. Starting a popup here would
+        // convert only that suffix in the new field.
+        if self.is_stream_picker_active() || self.composition.needs_echo() {
             return InputMode::StreamReplace;
         }
         if self.temporary_preedit || self.config.general.input_mode == InputMode::PreeditPopup {
@@ -3003,6 +3006,47 @@ mod tests {
             LEXICON.clone(),
             Arc::new(MemoryStore::open_in_memory().unwrap()),
         )
+    }
+
+    #[test]
+    fn delivery_interrupted_stream_does_not_convert_suffix_in_temporary_preedit() {
+        let mut e = writing_engine(InputMode::StreamReplace);
+        for ch in "womenyaozu".chars() {
+            e.process_verified_key(&KeyEvent::from_char(ch), 1, None);
+        }
+        e.set_temporary_preedit(true);
+        for ch in "odao ".chars() {
+            let action = e.process_verified_key(&KeyEvent::from_char(ch), 2, Some("odao"));
+            assert!(
+                matches!(action, EngineAction::PassThrough { .. }),
+                "{action:?}"
+            );
+        }
+        assert!(e.preserved_boundary());
+        assert_eq!(e.effective_input_mode(), InputMode::PreeditPopup);
+    }
+
+    #[test]
+    fn delivery_recovery_respects_explicit_preedit_and_application_exceptions() {
+        for mode in [InputMode::StreamReplace, InputMode::PreeditPopup] {
+            let mut e = writing_engine(mode);
+            if mode == InputMode::StreamReplace {
+                e.config
+                    .general
+                    .stream_fallback_apps
+                    .push("test-app".into());
+                e.set_window(WindowInfo {
+                    app_class: "TEST-app".into(),
+                    app_title: String::new(),
+                });
+            }
+            e.set_temporary_preedit(true);
+            e.process_verified_key(&KeyEvent::from_char('n'), 1, Some(""));
+            e.set_temporary_preedit(false);
+            assert_eq!(e.effective_input_mode(), InputMode::PreeditPopup);
+            e.process_verified_key(&KeyEvent::from_char(' '), 1, Some(""));
+            assert_eq!(e.effective_input_mode(), InputMode::PreeditPopup);
+        }
     }
 
     #[test]

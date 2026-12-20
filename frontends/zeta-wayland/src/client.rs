@@ -197,6 +197,19 @@ impl ReceiptDrain {
                 while rx.recv().is_ok() {
                     while rx.recv_timeout(Duration::from_millis(20)).is_ok() {}
                     Self::flush(&worker_pending, &mut client, None);
+                    // A lost idle acknowledgement must not strand the last
+                    // receipt. Retry only while idle, with a bounded backoff.
+                    for delay in [50, 200, 800] {
+                        if worker_pending.lock().unwrap().is_empty() {
+                            break;
+                        }
+                        match rx.recv_timeout(Duration::from_millis(delay)) {
+                            Ok(()) => {}
+                            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                            Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        }
+                        Self::flush(&worker_pending, &mut client, None);
+                    }
                 }
             })
         {
@@ -601,6 +614,44 @@ mod tests {
             });
         }
         rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn delivery_idle_recovers_after_failed_receipt_flush_without_new_keys() {
+        let (_dir, mut client, listener) = socket();
+        let (tx, rx) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let mut peer = handshake(&listener, Some(9));
+            let DaemonRequest::VerifiedKey(first) = receive(&mut peer) else {
+                panic!()
+            };
+            let id = reply(&mut peer, &first);
+            // Both attempts of the initial send lose their acknowledgement.
+            for attempt in 0..3 {
+                let mut drain = handshake(&listener, Some(9));
+                let DaemonRequest::EditReceipts { receipts, .. } = receive(&mut drain) else {
+                    panic!()
+                };
+                assert_eq!(
+                    receipts,
+                    [EditReceipt {
+                        id: id.clone(),
+                        outcome: Outcome::Applied
+                    }]
+                );
+                if attempt == 2 {
+                    writeln!(drain.get_mut(), r#"{{"op":"ok"}}"#).unwrap();
+                    tx.send(()).unwrap();
+                }
+            }
+        });
+        let id = press(&mut client).unwrap().id;
+        client.queue_receipt(EditReceipt {
+            id,
+            outcome: Outcome::Applied,
+        });
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
         server.join().unwrap();
     }
 

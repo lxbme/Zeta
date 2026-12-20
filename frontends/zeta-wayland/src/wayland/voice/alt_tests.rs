@@ -20,6 +20,7 @@ struct Keyboard {
     qh: QueueHandle<WaylandImeState>,
     server: UnixStream,
     alt: u32,
+    im_requests: Vec<(&'static str, Vec<u8>)>,
 }
 
 impl Keyboard {
@@ -39,6 +40,7 @@ impl Keyboard {
         ime.im = Some(im);
         ime.vk = Some(vk.create_virtual_keyboard(&seat, &qh, ()));
         ime.active = true;
+        ime.pending.active = true;
         ime.chromium_client = true;
         let keymap = xkb::Keymap::new_from_names(
             &ime.xkb_ctx,
@@ -52,12 +54,22 @@ impl Keyboard {
         .unwrap();
         let alt = 1 << keymap.mod_get_index(xkb::MOD_NAME_ALT);
         ime.xkb_state = Some(xkb::State::new(&keymap));
-        Self {
+        let mut kb = Self {
             ime,
             qh,
             server,
             alt,
-        }
+            im_requests: vec![],
+        };
+        assert!(kb.events().is_empty());
+        assert_eq!(kb.im_requests.pop().unwrap().0, "grab_keyboard");
+        kb
+    }
+
+    fn im_event(&mut self, event: zwp_input_method_v2::Event) {
+        let im = self.ime.im.clone().unwrap();
+        let conn = self.ime.conn.clone();
+        WaylandImeState::event(&mut self.ime, &im, event, &(), &conn, &self.qh);
     }
 
     fn key(&mut self, key: u32, state: KeyState) {
@@ -74,6 +86,7 @@ impl Keyboard {
             let grab = self.ime.grab.clone().unwrap();
             let conn = self.ime.conn.clone();
             WaylandImeState::event(&mut self.ime, &grab, event, &(), &conn, &self.qh);
+            self.ime.drain_keyboard(&self.qh);
         }
     }
 
@@ -96,6 +109,11 @@ impl Keyboard {
                     _ => panic!("unexpected request {}", req.name),
                 });
             }
+            if word(0) == self.ime.im.as_ref().unwrap().id().protocol_id() {
+                let name = ZwpInputMethodV2::interface().requests[(header & 0xffff) as usize].name;
+                self.im_requests
+                    .push((name, data[8..(header >> 16) as usize].to_vec()));
+            }
             data = &data[(header >> 16) as usize..];
         }
         events
@@ -105,6 +123,261 @@ impl Keyboard {
         let events = self.events();
         assert!(events.iter().all(|e| *e == Mods(0)), "{events:?}");
     }
+}
+
+fn serve(
+    kb: &mut Keyboard,
+    count: usize,
+    reply: impl Fn(zeta_protocol::VerifiedKey) -> serde_json::Value + Send + 'static,
+) -> std::thread::JoinHandle<()> {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("daemon.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    kb.ime.client = DaemonClient::new(path);
+    let chromium = kb.ime.chromium_client;
+    std::thread::spawn(move || {
+        let _tmp = tmp;
+        let mut stream = BufReader::new(listener.accept().unwrap().0);
+        stream
+            .get_mut()
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut line = String::new();
+        stream.read_line(&mut line).unwrap();
+        assert!(matches!(
+            serde_json::from_str(&line).unwrap(),
+            DaemonRequest::Ping
+        ));
+        let pong = DaemonResponse::Pong {
+            protocol_version: 1,
+            version: "test".into(),
+            pinyin_engine: "mock".into(),
+            llm_profile: String::new(),
+            verified_edits_v1: true,
+            daemon_epoch: Some(7),
+        };
+        writeln!(
+            stream.get_mut(),
+            "{}",
+            serde_json::to_string(&pong).unwrap()
+        )
+        .unwrap();
+        for _ in 0..count {
+            line.clear();
+            stream.read_line(&mut line).unwrap();
+            let DaemonRequest::VerifiedKey(input) = serde_json::from_str(&line).unwrap() else {
+                panic!()
+            };
+            let mut response = serde_json::json!({
+                "op": "edit_reply", "chromium_client": chromium, "preserved_boundary": false,
+                "id": {
+                    "daemon_epoch": input.daemon_epoch, "session_id": input.session_id,
+                    "focus_epoch": input.focus_epoch, "op_seq": input.seq,
+                    "composition_id": input.seq, "revision": input.seq,
+                }
+            });
+            response
+                .as_object_mut()
+                .unwrap()
+                .extend(reply(input).as_object().unwrap().clone());
+            writeln!(stream.get_mut(), "{response}").unwrap();
+        }
+    })
+}
+
+#[test]
+fn delivery_transport_loss_flushes_preedit_and_invalidates_the_daemon_composition() {
+    let mut kb = Keyboard::new();
+    kb.ime.has_active_preedit = true;
+    kb.ime.preedit_text = "ni".into();
+    let original = kb.ime.focus_epoch;
+    for code in [F, 57] {
+        kb.key(code, Pressed);
+        kb.key(code, Released);
+        assert_eq!(kb.events(), [Key(code, Pressed), Key(code, Released)]);
+    }
+    assert_eq!(kb.im_requests[1].0, "commit_string");
+    assert_eq!(&kb.im_requests[1].1[4..7], b"ni\0");
+    assert_eq!(kb.im_requests.len(), 3);
+    assert!(!kb.ime.bypass_word);
+    assert!(kb.ime.focus_epoch > original);
+}
+
+#[test]
+fn delivery_wire_order_binds_a_queued_press_to_its_original_field() {
+    let mut kb = Keyboard::new();
+    let grab = kb.ime.grab.clone().unwrap();
+    let conn = kb.ime.conn.clone();
+    for state in [Pressed, Released] {
+        let event = zwp_input_method_keyboard_grab_v2::Event::Key {
+            serial: 42,
+            time: 1,
+            key: F,
+            state: WEnum::Value(state),
+        };
+        WaylandImeState::event(&mut kb.ime, &grab, event, &(), &conn, &kb.qh);
+    }
+    kb.im_event(zwp_input_method_v2::Event::Deactivate);
+    kb.im_event(zwp_input_method_v2::Event::Activate);
+    kb.im_event(zwp_input_method_v2::Event::Done);
+    kb.ime.drain_keyboard(&kb.qh);
+    assert!(kb.events().is_empty());
+    assert!(kb.ime.grabbed_keys.is_empty());
+    assert!(kb.ime.active_repeat.is_none());
+    assert_eq!(kb.ime.cancelled_keys, 1);
+}
+
+#[test]
+fn delivery_lost_focus_during_daemon_roundtrip_cancels_press_and_release() {
+    use zwp_input_method_v2::Event::*;
+    let mut kb = Keyboard::new();
+    let original = kb.ime.target_epoch;
+    kb.im_event(Deactivate);
+    kb.im_event(Done);
+    kb.im_event(Activate);
+    kb.im_event(SurroundingText {
+        text: "B|".into(),
+        cursor: 2,
+        anchor: 2,
+    });
+    kb.im_event(Done);
+    assert_ne!(original, kb.ime.target_epoch);
+    // A lost IPC reply and an ordinary pass-through must both stop here.
+    for key in [57, F] {
+        assert!(!kb.ime.check_target(original, key, None));
+        kb.key(key, Released);
+        assert!(kb.events().is_empty());
+    }
+    assert!(kb.im_requests.is_empty());
+    assert_eq!(kb.ime.cancelled_keys, 2);
+    assert_eq!(
+        kb.ime
+            .delivery
+            .evidence(false)
+            .request()
+            .confirmed_before
+            .as_deref(),
+        Some("B|")
+    );
+    assert!(!kb.ime.delivery.evidence(false).request().temporary_preedit);
+}
+
+#[test]
+fn delivery_password_discards_context_and_never_sends_a_key() {
+    use zwp_input_method_v2::Event::*;
+    let mut kb = Keyboard::new();
+    kb.im_event(SurroundingText {
+        text: "public".into(),
+        cursor: 6,
+        anchor: 6,
+    });
+    kb.im_event(Done);
+    kb.im_event(ContentType {
+        hint: WEnum::Value(ContentHint::SensitiveData),
+        purpose: WEnum::Value(ContentPurpose::Normal),
+    });
+    kb.im_event(SurroundingText {
+        text: "private".into(),
+        cursor: 7,
+        anchor: 7,
+    });
+    kb.im_event(Done);
+    assert!(kb.ime.is_password);
+    assert!(kb.ime.pending.surrounding_text.is_empty());
+    assert!(
+        kb.ime
+            .delivery
+            .evidence(false)
+            .request()
+            .confirmed_before
+            .is_none()
+    );
+
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("daemon.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    kb.ime.client = DaemonClient::new(path);
+    kb.key(F, Pressed);
+    kb.key(F, Released);
+    assert_eq!(kb.events(), [Key(F, Pressed), Key(F, Released)]);
+    assert!(kb.im_requests.is_empty());
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn delivery_unverified_boundary_is_forwarded_once_without_a_delete() {
+    let mut kb = Keyboard::new();
+    kb.ime.chromium_client = false;
+    let daemon = serve(&mut kb, 2, |input| {
+        if input.seq == 1 {
+            assert_eq!(input.key.keyval, keysym::SPACE);
+            assert!(input.evidence.confirmed_before.is_none());
+            serde_json::json!({"expected_suffix": "nihao", "action": {
+                "type": "commit", "mode_badge": "", "text": "你好", "delete_before_chars": 5
+            }})
+        } else {
+            assert!(input.evidence.temporary_preedit);
+            assert_eq!(input.receipts.len(), 1);
+            assert_eq!(input.receipts[0].outcome, zeta_core::Outcome::Rejected);
+            serde_json::json!({"action": {"type": "pass_through", "mode_badge": ""}})
+        }
+    });
+    for code in [57, F] {
+        kb.key(code, Pressed);
+        kb.key(code, Released);
+        assert_eq!(kb.events(), [Key(code, Pressed), Key(code, Released)]);
+        assert!(kb.im_requests.is_empty());
+    }
+    daemon.join().unwrap();
+}
+
+#[test]
+fn delivery_sends_delete_commit_and_next_preedit_in_one_transaction() {
+    use zwp_input_method_v2::Event::*;
+    let mut kb = Keyboard::new();
+    kb.ime.chromium_client = false;
+    kb.im_event(SurroundingText {
+        text: "你好".into(),
+        cursor: 6,
+        anchor: 6,
+    });
+    kb.im_event(Done);
+    let daemon = serve(&mut kb, 1, |input| {
+        assert_eq!(input.evidence.confirmed_before.as_deref(), Some("你好"));
+        serde_json::json!({"expected_suffix": "你好", "next_preedit": "f", "action": {
+            "type": "commit", "mode_badge": "", "text": "拟好", "delete_before_chars": 2
+        }})
+    });
+    kb.key(F, Pressed);
+    kb.key(F, Released);
+    assert!(kb.events().is_empty());
+    assert_eq!(
+        kb.im_requests.iter().map(|r| r.0).collect::<Vec<_>>(),
+        [
+            "delete_surrounding_text",
+            "set_preedit_string",
+            "commit_string",
+            "commit"
+        ]
+    );
+    assert_eq!(&kb.im_requests[0].1[..4], &6u32.to_ne_bytes());
+    assert_eq!(&kb.im_requests[1].1[4..6], b"f\0");
+    assert_eq!(&kb.im_requests[2].1[4..10], "拟好".as_bytes());
+    assert_eq!(kb.ime.preedit_text, "f");
+    // A done with no new surrounding_text is not a confirmation.
+    kb.im_event(Done);
+    assert!(kb.ime.delivery.deadline().is_some());
+    kb.im_event(Deactivate);
+    kb.im_event(Done);
+    assert!(kb.ime.delivery.deadline().is_none());
+    assert!(kb.ime.preedit_text.is_empty());
+    assert!(kb.events().is_empty());
+    assert_eq!(kb.im_requests.len(), 4);
+    daemon.join().unwrap();
 }
 
 #[test]
@@ -123,6 +396,8 @@ fn bare_left_alt_and_voice_confirmation_never_reach_the_menu() {
     kb.key(LEFT_ALT, Released);
     kb.key(ENTER, Released);
     kb.assert_no_shortcut();
+    assert_eq!(&kb.im_requests[0].1[4..10], b"hello\0");
+    assert_eq!(kb.im_requests[1].0, "commit");
 
     kb.key(RIGHT_ALT, Pressed);
     assert_eq!(kb.ime.voice.modifier, Some(RIGHT_ALT));
@@ -137,34 +412,17 @@ fn consumed_alt_chords_keep_alt_private_until_a_real_app_shortcut() {
     // Even a voice binding on this same key must defer to the chord.
     kb.ime.voice.config.enabled = true;
     kb.ime.voice.config.hotkey = "LeftAlt".to_owned().try_into().unwrap();
-    let tmp = tempfile::tempdir().unwrap();
-    let path = tmp.path().join("daemon.sock");
-    let listener = UnixListener::bind(&path).unwrap();
-    kb.ime.client = DaemonClient::new(path);
-    let daemon = std::thread::spawn(move || {
-        let mut stream = BufReader::new(listener.accept().unwrap().0);
-        for expected in [keysym::RETURN, keysym::BACKSPACE, b'f' as u32] {
-            let mut line = String::new();
-            stream.read_line(&mut line).unwrap();
-            let DaemonRequest::KeyEvent {
-                keyval, modifiers, ..
-            } = serde_json::from_str(&line).unwrap()
-            else {
-                panic!()
-            };
-            assert_eq!(keyval, expected);
-            assert!(modifiers.alt);
-            let action = if expected == b'f' as u32 {
-                serde_json::json!({"type": "pass_through", "mode_badge": ""})
-            } else {
-                serde_json::json!({"type": "commit", "mode_badge": "", "text": "ok", "delete_before_chars": 1})
-            };
-            writeln!(
-                stream.get_mut(),
-                "{}",
-                serde_json::json!({"op": "action", "action": action, "chromium_client": true})
-            )
-            .unwrap();
+    let daemon = serve(&mut kb, 3, |input| {
+        let expected = [keysym::RETURN, keysym::BACKSPACE, b'f' as u32][input.seq as usize - 1];
+        assert_eq!(input.key.keyval, expected);
+        assert!(input.key.modifiers.alt);
+        assert!(input.evidence.temporary_preedit);
+        if expected == b'f' as u32 {
+            serde_json::json!({"action": {"type": "pass_through", "mode_badge": ""}})
+        } else {
+            serde_json::json!({"action": {
+                "type": "commit", "mode_badge": "", "text": "ok", "delete_before_chars": 0
+            }})
         }
     });
 
@@ -174,14 +432,8 @@ fn consumed_alt_chords_keep_alt_private_until_a_real_app_shortcut() {
         assert!(kb.ime.grabbed_keys.contains(&key));
         assert_eq!(kb.ime.vk_mods.0 & kb.alt, 0);
         kb.key(key, Released);
-        // Only the plain replacement Backspace pair should reach the editor.
-        assert_eq!(
-            kb.events(),
-            [
-                Key(EVDEV_KEY_BACKSPACE, Pressed),
-                Key(EVDEV_KEY_BACKSPACE, Released)
-            ]
-        );
+        // A consumed command must not expose Alt or simulate Backspace.
+        assert!(kb.events().is_empty());
     }
     kb.key(F, Pressed);
     kb.key(F, Released);
