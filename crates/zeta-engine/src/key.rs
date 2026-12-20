@@ -62,7 +62,7 @@ impl LexemeKey {
     }
 }
 
-fn canonical_syllable(input: &str) -> Option<&'static str> {
+pub(crate) fn canonical_syllable(input: &str) -> Option<&'static str> {
     let normalized;
     let spelling = if input.bytes().all(|byte| byte.is_ascii_lowercase()) {
         input
