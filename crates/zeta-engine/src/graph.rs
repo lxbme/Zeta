@@ -1,7 +1,9 @@
 //! Advance the base and personal tries together, including non-terminal
 //! prefixes. A column owns its continuation data so a session can retain it.
 
+use crate::correction::{self, Correction};
 use crate::lattice::{anchor, incoming};
+use crate::mixed::Literals;
 use crate::{
     Bundle, DecodeInput, LexemeKey, PersonalHit, PersonalView, SegmentSource, SyllableId, WordId,
 };
@@ -9,6 +11,8 @@ use crate::{
 // Bound adversarial ambiguity independently of word length.
 const MAX_PREFIXES: usize = 512;
 const MAX_EDGES: usize = 4096;
+const MAX_EDIT_PREFIXES: usize = 128;
+const MAX_EDIT_EDGES: usize = 256;
 
 // The view supplies log evidence with recency already applied. A strong
 // choice can close a large *unigram* gap against another exact homophone.
@@ -28,16 +32,21 @@ fn word_bonus(evidence: f32, syllables: usize, unigram_gap: f32) -> f32 {
 pub(crate) struct Prefix {
     from: usize,
     reading: Vec<SyllableId>,
+    correction: Option<Correction>,
 }
 
 // Keep common homophone lists compact. Only words outside of the package
 // need an owned key, regardless of whether a choice was fixed manually.
+#[derive(Clone)]
 enum Term {
     Base(WordId),
     Personal(Box<LexemeKey>),
+    Literal(Box<str>, f32),
 }
 
+#[derive(Clone)]
 pub(crate) struct Edge {
+    pub correction: Option<Correction>,
     pub from: usize,
     term: Term,
     pub source: SegmentSource,
@@ -45,17 +54,25 @@ pub(crate) struct Edge {
 }
 
 impl Edge {
-    pub fn key<'a>(&'a self, bundle: &'a Bundle) -> &'a LexemeKey {
+    pub fn key<'a>(&'a self, bundle: &'a Bundle) -> Option<&'a LexemeKey> {
         match &self.term {
-            Term::Base(id) => bundle.key(*id).expect("validated terminal"),
-            Term::Personal(key) => key,
+            Term::Base(id) => bundle.key(*id),
+            Term::Personal(key) => Some(key),
+            Term::Literal(..) => None,
+        }
+    }
+
+    pub fn literal(&self) -> Option<(&str, f32)> {
+        match &self.term {
+            Term::Literal(text, prior) => Some((text, *prior)),
+            _ => None,
         }
     }
 
     pub fn id(&self) -> Option<WordId> {
         match self.term {
             Term::Base(id) => Some(id),
-            Term::Personal(_) => None,
+            _ => None,
         }
     }
 }
@@ -64,6 +81,8 @@ impl Edge {
 pub(crate) struct Incoming {
     pub prefixes: Vec<Prefix>,
     pub edges: Vec<Edge>,
+    pub corrected: Vec<Edge>,
+    edited_prefixes: usize,
 }
 
 impl Incoming {
@@ -73,8 +92,19 @@ impl Incoming {
         input: &DecodeInput,
         history: &[Vec<Prefix>],
         end: usize,
+        literals: &Literals,
+        reachable: impl Fn(usize, bool) -> bool,
     ) -> Option<Self> {
         let mut column = Self::default();
+        for span in literals.ending(end) {
+            column.edges.push(Edge {
+                from: span.keys.start,
+                term: Term::Literal(span.text.clone().into(), span.language_prior),
+                source: SegmentSource::English,
+                correction: None,
+                personal: 0.,
+            });
+        }
         let before = input.fixed.partition_point(|span| span.keys.end < end);
         if let Some(span) = input.fixed.get(before)
             && span.keys.start < end
@@ -86,16 +116,43 @@ impl Incoming {
                         .word_id(&span.key)
                         .map_or_else(|| Term::Personal(Box::new(span.key.clone())), Term::Base),
                     source: SegmentSource::Fixed,
+                    correction: None,
                     personal: 0.,
                 });
             }
             return Some(column);
         }
-        let floor = input.fixed[..before].last().map_or(0, |span| span.keys.end);
+        let floor = literals.floor(end);
+        if floor == end {
+            return Some(column);
+        }
         for syllable in incoming(bundle, &input.raw, floor, end) {
-            column.extend(bundle, view, syllable.from, &[], syllable.id)?;
+            if reachable(syllable.from, false) {
+                column.extend(bundle, view, syllable.from, &[], syllable.id, None)?;
+            }
             for prefix in &history[syllable.from] {
-                column.extend(bundle, view, prefix.from, &prefix.reading, syllable.id)?;
+                column.extend(
+                    bundle,
+                    view,
+                    prefix.from,
+                    &prefix.reading,
+                    syllable.id,
+                    prefix.correction,
+                )?;
+            }
+        }
+
+        // New edits can follow any exact prefix. Corrected prefixes can
+        // continue across arbitrarily many exact syllables but never re-edit.
+        for (from, id, edit) in correction::incoming(bundle, &input.raw, floor, end) {
+            if reachable(from, true) {
+                column.extend(bundle, view, from, &[], id, Some(edit))?;
+            }
+            for prefix in history[from]
+                .iter()
+                .filter(|p| p.correction.is_none() && reachable(p.from, true))
+            {
+                column.extend(bundle, view, prefix.from, &prefix.reading, id, Some(edit))?;
             }
         }
         Some(column)
@@ -108,7 +165,15 @@ impl Incoming {
         from: usize,
         prefix: &[SyllableId],
         syllable: SyllableId,
+        correction: Option<Correction>,
     ) -> Option<()> {
+        // Degrade the edit branch separately. A dense set of fuzzy prefixes
+        // must not consume the budget for a later exact long word.
+        if correction.is_some()
+            && (self.edited_prefixes >= MAX_EDIT_PREFIXES || self.corrected.len() >= MAX_EDIT_EDGES)
+        {
+            return Some(());
+        }
         let mut reading = Vec::with_capacity(prefix.len() + 1);
         reading.extend_from_slice(prefix);
         reading.push(syllable);
@@ -120,12 +185,13 @@ impl Incoming {
         if let Some(node) = base {
             children = node.has_children();
             if node.terminals().len() > MAX_EDGES - first {
-                return None;
+                return correction.map(|_| ());
             }
             self.edges.extend(node.terminals().map(|id| Edge {
                 from,
                 term: Term::Base(id),
                 source: SegmentSource::Base,
+                correction,
                 personal: 0.,
             }));
         }
@@ -154,7 +220,8 @@ impl Incoming {
                 });
                 // Terminals are in canonical key order. Preserve the base
                 // word's context row when the same word was also learned.
-                if let Ok(i) = self.edges[first..last].binary_search_by(|e| e.key(bundle).cmp(key))
+                if let Ok(i) =
+                    self.edges[first..last].binary_search_by(|e| e.key(bundle).cmp(&Some(*key)))
                 {
                     let shared = &mut self.edges[first + i];
                     shared.source = SegmentSource::Combined;
@@ -166,14 +233,46 @@ impl Incoming {
                         from,
                         term: Term::Personal(Box::new((*key).clone())),
                         source: SegmentSource::Personal,
+                        correction,
                         personal: word_bonus(*evidence, reading.len(), gap),
                     });
                 }
             }
         });
         if children {
-            self.prefixes.push(Prefix { from, reading });
+            self.edited_prefixes += usize::from(correction.is_some());
+            self.prefixes.push(Prefix {
+                from,
+                reading,
+                correction,
+            });
         }
-        (self.prefixes.len() <= MAX_PREFIXES && self.edges.len() <= MAX_EDGES).then_some(())
+        if correction.is_some() {
+            // Rank a bounded number of homophones per edited spelling before
+            // evaluating contextual transitions. Exact edges retain full width.
+            const WIDTH: usize = 5;
+            let alternatives = &mut self.edges[first..];
+            if alternatives.len() > WIDTH {
+                let prior = |e: &Edge| {
+                    e.id().map_or(bundle.model().unseen_log_prob(None), |id| {
+                        bundle.model().log_prob(None, id)
+                    }) + e.personal
+                };
+                alternatives.select_nth_unstable_by(WIDTH, |a, b| {
+                    prior(b)
+                        .total_cmp(&prior(a))
+                        .then_with(|| a.key(bundle).cmp(&b.key(bundle)))
+                });
+                self.edges.truncate(first + WIDTH);
+            }
+            self.corrected.extend(
+                self.edges
+                    .drain(first..)
+                    .take(MAX_EDIT_EDGES - self.corrected.len()),
+            );
+        }
+        (self.prefixes.len() - self.edited_prefixes <= MAX_PREFIXES
+            && self.edges.len() <= MAX_EDGES)
+            .then_some(())
     }
 }

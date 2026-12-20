@@ -5,10 +5,14 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use crate::graph::{Edge, Incoming, Prefix};
+use crate::incremental::Revision;
 use crate::lattice::valid_selection;
+use crate::mixed::{self, Literals};
 use crate::{Bundle, Lang, LexemeKey, PersonalView, SyllableId, WordId};
+use crate::{Correction, LiteralSpan};
 
 const BEAM: usize = 32;
+const EDIT_BEAM: usize = 8;
 const MAX_BEAM: usize = 128;
 const MAX_BYTES: usize = 512;
 const SPLIT_COST: f32 = 0.25;
@@ -26,6 +30,8 @@ pub struct DecodeInput {
     /// Ordered, non-overlapping manual selections for this revision.
     pub fixed: Vec<FixedSpan>,
     pub limit: usize,
+    pub literals: Vec<LiteralSpan>,
+    pub auto_space_cjk_latin: bool,
     pub previous: Option<LexemeKey>,
     pub language: Lang,
 }
@@ -36,6 +42,8 @@ impl DecodeInput {
             raw: raw.into(),
             fixed: Vec::new(),
             limit: 9,
+            literals: Vec::new(),
+            auto_space_cjk_latin: true,
             previous: None,
             language: Lang::Chinese,
         }
@@ -48,6 +56,9 @@ pub enum SegmentSource {
     Personal,
     Combined,
     Fixed,
+    /// An English, version, or punctuation span inside a decoded path.
+    English,
+    /// The entire unmodified input.
     Literal,
 }
 
@@ -59,6 +70,8 @@ pub struct PathSegment {
     pub text: String,
     pub key: Option<LexemeKey>,
     pub source: SegmentSource,
+    /// A spelling edit kept separate from the canonical lexical identity.
+    pub correction: Option<Correction>,
     /// Sum of bounded evidence for this word and its incoming word pair.
     pub personal_score: f32,
 }
@@ -83,6 +96,7 @@ impl PathCandidate {
                 text: raw.into(),
                 key: None,
                 source: SegmentSource::Literal,
+                correction: None,
                 personal_score: 0.,
             }],
             score: f32::MIN,
@@ -92,27 +106,61 @@ impl PathCandidate {
 
 pub struct Decoder {
     bundle: Arc<Bundle>,
+    chart: Chart,
+    revision: Option<Revision>,
 }
 
 impl Decoder {
     pub fn new(bundle: Arc<Bundle>) -> Self {
-        Self { bundle }
+        Self {
+            bundle,
+            chart: Chart::default(),
+            revision: None,
+        }
     }
 
     /// Full recomputation. The raw channel has a reserved slot when the
     /// caller asks for alternatives. A single slot returns the best path.
     pub fn decode(&mut self, input: &DecodeInput, view: &dyn PersonalView) -> Vec<PathCandidate> {
+        Self::new(self.bundle.clone()).update(input, view)
+    }
+
+    /// Discard all composition data, e.g. on focus loss or sensitive input.
+    pub fn reset(&mut self) {
+        self.chart = Chart::default();
+        self.revision = None;
+    }
+
+    /// A session may rebuild DecodeInput on every key. Keep the same immutable
+    /// view for this composition, and reset at composition boundaries.
+    pub fn update(&mut self, input: &DecodeInput, view: &dyn PersonalView) -> Vec<PathCandidate> {
         if input.limit == 0 || input.raw.is_empty() {
+            self.reset();
             return Vec::new();
         }
-        let mut chart = Chart::default();
-        if input.raw.len() > MAX_BYTES
-            || !valid_selection(&input.raw, &input.fixed)
-            || chart.extend(&self.bundle, input, view).is_none()
+        let Some(literals) = (input.raw.len() <= MAX_BYTES
+            && valid_selection(&input.raw, &input.fixed))
+        .then(|| Literals::prepare(input))
+        .flatten() else {
+            self.reset();
+            return vec![PathCandidate::literal(&input.raw)];
+        };
+        let end = self
+            .revision
+            .as_ref()
+            .map_or(0, |r| r.reusable(input, &literals, view));
+        self.chart.prefixes.truncate(end + 1);
+        self.chart.columns.truncate(end + 1);
+        if self
+            .chart
+            .extend(&self.bundle, input, view, &literals)
+            .is_none()
         {
+            self.reset();
             return vec![PathCandidate::literal(&input.raw)];
         }
-        chart.finish(&self.bundle, input)
+        self.revision = Some(Revision::new(input, literals, view));
+        self.chart.finish(&self.bundle, input)
     }
 
     /// Base dictionary choices for explicit local selection. Longer matches
@@ -162,6 +210,7 @@ struct Trace {
     previous: Back,
     score: f64,
     count: usize,
+    edit: f32,
     pair: f32,
 }
 
@@ -182,6 +231,7 @@ impl Chart {
         bundle: &Bundle,
         input: &DecodeInput,
         view: &dyn PersonalView,
+        literals: &Literals,
     ) -> Option<()> {
         if self.columns.is_empty() {
             self.prefixes.push(Vec::new());
@@ -191,31 +241,67 @@ impl Chart {
         let previous = input.previous.as_ref().and_then(|k| bundle.word_id(k));
         for end in self.columns.len()..=input.raw.len() {
             let incoming = if input.raw.is_char_boundary(end) {
-                Incoming::build(bundle, view, input, &self.prefixes, end)?
+                Incoming::build(
+                    bundle,
+                    view,
+                    input,
+                    &self.prefixes,
+                    end,
+                    literals,
+                    |i, needs_exact| {
+                        i == 0
+                            || self.columns[i]
+                                .first()
+                                .is_some_and(|s| !needs_exact || s.traces[0].edit == 0.)
+                    },
+                )?
             } else {
                 Incoming::default()
             };
             let mut states = Vec::new();
+            let mut edited = Vec::new();
             for edge in incoming.edges {
-                let traces = self.transitions(bundle, input, previous, view, &edge);
+                let traces = self.transitions(bundle, input, previous, view, &edge, false);
+                if edge.from > 0 {
+                    let continuations =
+                        self.transitions(bundle, input, previous, view, &edge, true);
+                    if !continuations.is_empty() {
+                        edited.push(State {
+                            edge: edge.clone(),
+                            traces: continuations,
+                        });
+                    }
+                }
                 if !traces.is_empty() {
                     states.push(State { edge, traces });
                 }
             }
-            // Different last words remain distinct context states. First
-            // prune by their best path, then expand alternate histories.
-            states.sort_unstable_by(|a, b| {
-                self.compare(bundle, &a.traces[0], &b.traces[0])
-                    .then_with(|| a.edge.key(bundle).cmp(b.edge.key(bundle)))
-            });
-            states.truncate(width);
-            for state in &mut states {
-                self.alternatives(bundle, state, width);
+            for edge in incoming.corrected {
+                let traces = self.transitions(bundle, input, previous, view, &edge, false);
+                if !traces.is_empty() {
+                    edited.push(State { edge, traces });
+                }
             }
+            // An edit cannot evict an exact predecessor, including when its
+            // language model score is high enough to win the final ranking.
+            self.prune(bundle, &mut states, width);
+            self.prune(bundle, &mut edited, EDIT_BEAM);
+            states.extend(edited);
             self.prefixes.push(incoming.prefixes);
             self.columns.push(states);
         }
         Some(())
+    }
+
+    fn prune(&self, bundle: &Bundle, states: &mut Vec<State>, width: usize) {
+        states.sort_unstable_by(|a, b| {
+            self.compare(bundle, &a.traces[0], &b.traces[0])
+                .then_with(|| a.edge.key(bundle).cmp(&b.edge.key(bundle)))
+        });
+        states.truncate(width);
+        for state in states {
+            self.alternatives(bundle, state, width);
+        }
     }
 
     fn transitions(
@@ -225,28 +311,33 @@ impl Chart {
         previous: Option<WordId>,
         view: &dyn PersonalView,
         edge: &Edge,
+        prior_edit: bool,
     ) -> Vec<Trace> {
         let word = edge.key(bundle);
-        let language = if word.lang() == input.language {
+        let edit = edge.correction.map_or(0., Correction::cost);
+        let language = if word.map_or(Lang::English, LexemeKey::lang) == input.language {
             0.
         } else {
             -1.
         };
         let model = bundle.model();
         let shift = |id, key: Option<&LexemeKey>| {
+            let split = if edge.from == 0 { 0. } else { SPLIT_COST };
+            if let Some((_, prior)) = edge.literal() {
+                return (f64::from(prior.clamp(-64., 8.) + language - split), 0.);
+            }
             let base = match edge.id() {
                 Some(w) => model.log_prob(id, w),
                 None => model.unseen_log_prob(id),
             };
-            let evidence = key.map_or(0., |k| view.pair(k, word));
+            let evidence = key.zip(word).map_or(0., |(k, w)| view.pair(k, w));
             let pair = if evidence.is_finite() {
                 evidence.clamp(0., 3.)
             } else {
                 0.
             };
-            let split = if edge.from == 0 { 0. } else { SPLIT_COST };
             (
-                f64::from(base + edge.personal + pair + language - split),
+                f64::from(base + edge.personal + pair + language - split - edit),
                 pair,
             )
         };
@@ -256,17 +347,26 @@ impl Chart {
                 previous: Back::default(),
                 score,
                 count: 1,
+                edit,
                 pair,
             }];
         }
 
         // The model and the personal pair are evaluated once per previous
         // word, independently of how many paths reach that state.
-        let mut heads: Vec<_> = self.columns[edge.from]
-            .iter()
-            .enumerate()
-            .map(|(state, prior)| {
-                let (delta, pair) = shift(prior.edge.id(), Some(prior.edge.key(bundle)));
+        let column = &self.columns[edge.from];
+        let boundary = column.partition_point(|s| s.traces[0].edit == 0.);
+        let previous = if prior_edit {
+            boundary..column.len()
+        } else if edit > 0. {
+            0..boundary.min(EDIT_BEAM)
+        } else {
+            0..boundary
+        };
+        let mut heads: Vec<_> = previous
+            .map(|state| {
+                let prior = &column[state];
+                let (delta, pair) = shift(prior.edge.id(), prior.edge.key(bundle));
                 let best = prior.traces[0];
                 Trace {
                     previous: Back {
@@ -276,6 +376,7 @@ impl Chart {
                     },
                     score: best.score + delta,
                     count: best.count + 1,
+                    edit: best.edit + edit,
                     pair,
                 }
             })
@@ -313,6 +414,7 @@ impl Chart {
                     },
                     score: path.score + delta,
                     count: path.count + 1,
+                    edit: path.edit + state.edge.correction.map_or(0., Correction::cost),
                     pair: head.pair,
                 };
                 if ranked.len() == width
@@ -349,6 +451,7 @@ impl Chart {
     fn compare(&self, bundle: &Bundle, a: &Trace, b: &Trace) -> Ordering {
         b.score
             .total_cmp(&a.score)
+            .then(a.edit.total_cmp(&b.edit))
             .then(a.count.cmp(&b.count))
             .then_with(|| self.canonical_order(bundle, a.previous, b.previous))
     }
@@ -364,7 +467,7 @@ impl Chart {
                 self.state(a)
                     .edge
                     .key(bundle)
-                    .cmp(self.state(b).edge.key(bundle))
+                    .cmp(&self.state(b).edge.key(bundle))
             })
     }
 
@@ -378,7 +481,7 @@ impl Chart {
                     self.state(a)
                         .edge
                         .key(bundle)
-                        .cmp(self.state(b).edge.key(bundle))
+                        .cmp(&self.state(b).edge.key(bundle))
                 })
         };
         let mut heads: Vec<_> = (0..self.columns[end].len())
@@ -388,16 +491,27 @@ impl Chart {
                 rank: 0,
             })
             .collect();
+        if mixed::case_boundary(&input.raw) {
+            heads.retain(|&back| self.trace(back).edit == 0.);
+        }
         heads.sort_unstable_by(|&a, &b| order(b, a));
         let limit = input.limit.saturating_sub(1).clamp(1, MAX_BEAM);
+        let exact = heads
+            .iter()
+            .rev()
+            .find(|&&b| self.trace(b).edit == 0.)
+            .copied();
         let mut result = Vec::new();
+        let mut has_exact = false;
         while let Some(back) = heads.pop() {
-            let candidate = self.materialize(bundle, &input.raw, back);
+            let candidate = self.materialize(bundle, input, back);
+            let is_exact = self.trace(back).edit == 0.;
             if !result
                 .iter()
                 .any(|p: &PathCandidate| p.text == candidate.text)
             {
                 result.push(candidate);
+                has_exact |= is_exact;
                 if result.len() == limit {
                     break;
                 }
@@ -411,31 +525,51 @@ impl Chart {
                 heads.insert(i, next);
             }
         }
-        if result.len() < input.limit {
+        if let Some(exact) = exact
+            && !has_exact
+            && input.limit > 1
+        {
+            let p = self.materialize(bundle, input, exact);
+            if !result.iter().any(|other| other.text == p.text) {
+                result.pop();
+                result.push(p);
+            }
+        }
+        if result.len() < input.limit && !result.iter().any(|p| p.text == input.raw) {
             result.push(PathCandidate::literal(&input.raw));
         }
         result
     }
 
-    fn materialize(&self, bundle: &Bundle, raw: &str, mut back: Back) -> PathCandidate {
+    fn materialize(&self, bundle: &Bundle, input: &DecodeInput, mut back: Back) -> PathCandidate {
         let score = self.trace(back).score as f32;
         let mut segments = Vec::with_capacity(self.trace(back).count);
         while back.end > 0 {
             let trace = self.trace(back);
             let edge = &self.state(back).edge;
             let key = edge.key(bundle);
-            let start = edge.from + usize::from(raw.as_bytes()[edge.from] == b'\'');
+            let start =
+                edge.from + usize::from(key.is_some() && input.raw.as_bytes()[edge.from] == b'\'');
             segments.push(PathSegment {
                 keys: start..back.end,
-                text: key.text().to_owned(),
-                key: Some(key.clone()),
+                text: key
+                    .map_or_else(|| edge.literal().unwrap().0, LexemeKey::text)
+                    .to_owned(),
+                key: key.cloned(),
+                correction: edge.correction,
                 source: edge.source,
                 personal_score: edge.personal + trace.pair,
             });
             back = trace.previous;
         }
         segments.reverse();
-        let text = segments.iter().map(|s| s.text.as_str()).collect();
+        let text = mixed::render(&segments, input.auto_space_cjk_latin);
+        if text == input.raw && input.fixed.is_empty() {
+            return PathCandidate {
+                score,
+                ..PathCandidate::literal(&text)
+            };
+        }
         PathCandidate {
             text,
             segments,
