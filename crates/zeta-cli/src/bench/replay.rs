@@ -4,8 +4,10 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdout, Command as Process, Stdio};
-use std::time::Instant;
+use std::process::{Child, Command as Process, ExitStatus, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -139,6 +141,11 @@ fn parse(source: &str) -> Result<Vec<User>> {
         }
         for s in u.support.iter().chain(&u.probe) {
             ensure!(
+                matches!(s.variant.as_str(), "terminal" | "password" | "unknown")
+                    == (u.group == "sensitive"),
+                "inconsistent sensitive classification"
+            );
+            ensure!(
                 !s.id.is_empty() && ids.insert(s.id.clone()),
                 "duplicate or empty ID"
             );
@@ -259,22 +266,85 @@ pub fn check_backend(request: Backend, actual: &str) -> Result<()> {
     Ok(())
 }
 
+const DEADLINE: Duration = Duration::from_secs(60);
+type Exchange = (Vec<u8>, mpsc::Sender<Result<Reply>>);
+
 struct Worker {
-    child: Child,
-    output: BufReader<ChildStdout>,
+    child: Option<Child>,
+    pipe: mpsc::Sender<Exchange>,
     _home: tempfile::TempDir,
+}
+
+fn wait_until(child: &mut Child, timeout: Duration) -> Result<ExitStatus> {
+    let start = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        ensure!(start.elapsed() < timeout, "worker shutdown timeout");
+        thread::sleep(Duration::from_millis(5));
+    }
 }
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        if !matches!(self.child.try_wait(), Ok(Some(_))) {
-            let _ = self.child.kill();
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        if !matches!(child.try_wait(), Ok(Some(_))) {
+            let _ = child.kill();
+            if wait_until(&mut child, Duration::from_secs(2)).is_err() {
+                // Never block the caller on a process stuck in kernel I/O.
+                thread::spawn(move || {
+                    let _ = child.wait();
+                });
+            }
         }
-        let _ = self.child.wait();
     }
 }
 
 impl Worker {
+    // A single pipe thread keeps both writes and reads off the caller.
+    // Permit exactly one outstanding command. Dropping the worker closes
+    // the process and its private directory even on a partial response.
+    fn launch(mut command: Process, home: tempfile::TempDir) -> Result<Self> {
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let mut input = child.stdin.take().expect("piped worker stdin");
+        let mut output = BufReader::new(child.stdout.take().expect("piped worker stdout"));
+        let (pipe, queue) = mpsc::channel::<Exchange>();
+        let worker = Self {
+            child: Some(child),
+            pipe,
+            _home: home,
+        };
+        thread::Builder::new()
+            .name("replay-pipe".into())
+            .spawn(move || {
+                for (line, respond) in queue {
+                    let result = (|| -> Result<Reply> {
+                        input.write_all(&line)?;
+                        input.flush()?;
+                        let mut frame = Vec::new();
+                        (&mut output).take(8 << 20).read_until(b'\n', &mut frame)?;
+                        ensure!(
+                            frame.last() == Some(&b'\n'),
+                            "replay worker failed or response truncated"
+                        );
+                        serde_json::from_slice(&frame)
+                            .map_err(|_| anyhow::anyhow!("invalid replay response"))
+                    })();
+                    if respond.send(result).is_err() {
+                        break;
+                    }
+                }
+            })?;
+        Ok(worker)
+    }
+
     fn spawn(open: Open) -> Result<(Self, Identity, String)> {
         let exe = std::env::current_exe()?;
         let cli = hash(fs::read(&exe)?);
@@ -305,17 +375,7 @@ impl Worker {
         ] {
             command.env(key, home.path());
         }
-        let mut child = command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()?;
-        let output = BufReader::new(child.stdout.take().context("worker pipe unavailable")?);
-        let mut runner = Self {
-            child,
-            output,
-            _home: home,
-        };
+        let mut runner = Self::launch(command, home)?;
         let Reply::Ready(id) = runner.send(&open)? else {
             bail!("worker handshake failed")
         };
@@ -346,19 +406,41 @@ impl Worker {
     }
 
     fn send(&mut self, message: &impl Serialize) -> Result<Reply> {
-        let input = self.child.stdin.as_mut().context("worker input closed")?;
-        serde_json::to_writer(&mut *input, message)?;
-        input.write_all(b"\n")?;
-        input.flush()?;
-        let mut frame = Vec::new();
-        (&mut self.output)
-            .take(8 << 20)
-            .read_until(b'\n', &mut frame)?;
+        self.exchange(message, DEADLINE)
+    }
+
+    fn exchange(&mut self, message: &impl Serialize, timeout: Duration) -> Result<Reply> {
+        let mut data = serde_json::to_vec(message)?;
+        data.push(b'\n');
+        let (respond, reply) = mpsc::channel();
+        self.pipe
+            .send((data, respond))
+            .map_err(|_| anyhow::anyhow!("worker pipe unavailable"))?;
+        let response = reply
+            .recv_timeout(timeout)
+            .context("replay worker timeout or disconnect")??;
+        match response {
+            Reply::Unsafe(incident) => Err(incident.into()),
+            Reply::Unavailable => bail!("replay worker unavailable"),
+            other => Ok(other),
+        }
+    }
+
+    fn close(&mut self, timeout: Duration) -> Result<()> {
         ensure!(
-            frame.last() == Some(&b'\n'),
-            "replay worker failed or response truncated"
+            matches!(self.exchange(&Command::Close, timeout)?, Reply::Closed),
+            "worker shutdown refused"
         );
-        serde_json::from_slice(&frame).map_err(|_| anyhow::anyhow!("invalid replay response"))
+        ensure!(
+            wait_until(
+                self.child.as_mut().context("worker already closed")?,
+                timeout
+            )?
+            .success(),
+            "worker shutdown failure"
+        );
+        self.child.take();
+        Ok(())
     }
 
     fn step(&mut self, cmd: Command) -> Result<Trace> {
@@ -386,7 +468,8 @@ pub struct Score {
     receipts: u32,
     rank: Option<usize>,
     page_size: usize,
-    partial_only: bool,
+    partial_only: Option<bool>,
+    safety: Option<Safety>,
     corrected: Option<bool>,
     target: Option<bool>,
     extra: Option<usize>,
@@ -409,13 +492,6 @@ pub fn observe(trace: &Trace, keys: &str, gold: &str, literal: bool) -> Score {
         .take(9)
         .position(|c| c.raw_input == keys && c.text == gold)
         .map(|i| i + 1);
-    let partial_only = !correct
-        && rank.is_none()
-        && trace
-            .candidates
-            .iter()
-            .take(9)
-            .any(|c| !c.text.is_empty() && gold.starts_with(&c.text) && c.text != gold);
     Score {
         correct,
         unconverted: !literal && (raw || trace.preserved || trace.body.is_empty()),
@@ -424,7 +500,10 @@ pub fn observe(trace: &Trace, keys: &str, gold: &str, literal: bool) -> Score {
         receipts: trace.receipts + u32::from(trace.committed),
         rank,
         page_size: trace.candidates.len().min(9),
-        partial_only,
+        // A shorter output can consume the complete input. Only the
+        // full candidate page is known here, not prefix edge coverage.
+        partial_only: None,
+        safety: (literal && !correct).then_some(Safety::ProtectedMismatch),
         corrected: trace
             .candidates
             .first()
@@ -520,6 +599,7 @@ struct Row {
     state: Option<Checkpoint>,
     exposures: usize,
     score: Option<Score>,
+    safety: Option<Safety>,
     times: Vec<Times>,
 }
 
@@ -541,6 +621,7 @@ pub struct RunReport {
     startup_ns: u64,
     elapsed_ns: u64,
     unavailable: Option<&'static str>,
+    pub safety_failures: usize,
     rows: Vec<Row>,
 }
 
@@ -595,6 +676,7 @@ impl Runner {
             pair,
             state: None,
             score: None,
+            safety: None,
             times: Vec::new(),
             exposures: self.exposures,
         };
@@ -607,11 +689,12 @@ impl Runner {
             let t = trial(s, other, !no_echo, false);
             let w = &mut self.worker;
             if self.report.rounds > 0 && !support {
-                let Reply::Measurements(state, measures) = w.send(&Command::Measure {
-                    trial: t,
-                    warmup: self.report.warmup,
-                    rounds: self.report.rounds,
-                })?
+                let Reply::Measurements(state, measures, literal_intact) =
+                    w.send(&Command::Measure {
+                        trial: t,
+                        warmup: self.report.warmup,
+                        rounds: self.report.rounds,
+                    })?
                 else {
                     bail!("missing measurements")
                 };
@@ -621,6 +704,9 @@ impl Runner {
                 );
                 row.state = Some(state);
                 row.times = measures;
+                if user.group == "protected" && !literal_intact {
+                    row.safety = Some(Safety::ProtectedMismatch);
+                }
             } else {
                 let (score, state, times) = if support && s.variant == "compose" {
                     manual(w, s, other, true)?
@@ -630,6 +716,7 @@ impl Runner {
                     if user.group == "protected" && self.report.mode == InputMode::StreamReplace {
                         score.correct = trace.body.strip_suffix(' ') == Some(s.keys.as_str());
                         score.extra = score.correct.then_some(0);
+                        score.safety = (!score.correct).then_some(Safety::ProtectedMismatch);
                     }
                     if no_echo {
                         ensure!(
@@ -637,7 +724,7 @@ impl Runner {
                                 && trace.body == format!("{} ", s.keys)
                                 && !trace.committed
                                 && trace.receipts == 0,
-                            "no-echo safety violation"
+                            Safety::NoEcho
                         );
                     }
                     if let Some([a, b]) = s.target_han {
@@ -672,9 +759,13 @@ impl Runner {
                     self.exposures += 1
                 }
                 row.state = Some(state);
+                row.safety = score.safety;
                 row.score = Some(score);
                 row.times.push(times);
             }
+        }
+        if row.safety.is_some() {
+            self.report.safety_failures += 1;
         }
         self.report.rows.push(row);
         Ok(())
@@ -762,6 +853,7 @@ pub fn run_suite(cfg: &RunConfig) -> Result<RunReport> {
         startup_ns: 0,
         elapsed_ns: 0,
         unavailable: None,
+        safety_failures: 0,
         rows: Vec::new(),
     };
     ensure!(
@@ -813,11 +905,58 @@ pub fn run_suite(cfg: &RunConfig) -> Result<RunReport> {
             }
         }
     }
-    ensure!(
-        matches!(runner.worker.send(&Command::Close)?, Reply::Closed)
-            && runner.worker.child.wait()?.success(),
-        "worker shutdown failure"
-    );
+    runner.worker.close(DEADLINE)?;
     runner.report.elapsed_ns = measure.elapsed().as_nanos() as u64;
     Ok(runner.report)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    fn fake(script: &str) -> Worker {
+        let home = tempfile::tempdir().unwrap();
+        let mut command = Process::new("/bin/sh");
+        command
+            .env_clear()
+            .current_dir(home.path())
+            .arg("-c")
+            .arg(script);
+        Worker::launch(command, home).unwrap()
+    }
+
+    #[test]
+    fn replay_worker_stalls_are_reaped_and_cleaned() {
+        for closing in [false, true] {
+            let script = if closing {
+                r#"printf '"Closed"\n'; exec /bin/sleep 30"#
+            } else {
+                r#"printf 'partial'; exec /bin/sleep 30"#
+            };
+            let mut worker = fake(script);
+            let pid = worker.child.as_ref().unwrap().id();
+            let home = worker._home.path().to_owned();
+            let start = Instant::now();
+            let err = worker.close(Duration::from_millis(200)).unwrap_err();
+            assert!(err.to_string().contains("timeout"));
+            drop(worker);
+            assert!(start.elapsed() < Duration::from_secs(4));
+            assert!(!home.exists());
+            #[cfg(target_os = "linux")]
+            assert!(!Path::new(&format!("/proc/{pid}")).exists());
+        }
+    }
+
+    #[test]
+    fn replay_worker_safety_survives_private_error_boundary() {
+        let mut unsafe_worker = fake(r#"read input; printf '{"Unsafe":"replacement_range"}\n'"#);
+        let err = unsafe_worker.close(Duration::from_secs(1)).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<Safety>(),
+            Some(&Safety::ReplacementRange)
+        );
+        let mut outage = fake(r#"read input; printf '"Unavailable"\n'"#);
+        let err = outage.close(Duration::from_secs(1)).unwrap_err();
+        assert!(err.downcast_ref::<Safety>().is_none());
+    }
 }

@@ -82,3 +82,47 @@ fn replay_unsupported_rime_is_not_zero_errors() {
     assert!(result["unavailable"].is_string());
     assert_eq!(result["rows"], serde_json::json!([]));
 }
+
+#[test]
+fn replay_rejects_inconsistent_privacy_before_launch() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    for variant in ["password", "terminal", "unknown"] {
+        for group in ["ordinary", "protected", "mixed", "no_echo"] {
+            let row = serde_json::json!({"family":"a","group":group,
+                "probe":[{"id":"a","variant":variant,"keys":"sample","gold":"sample"}]});
+            std::fs::write(file.path(), row.to_string()).unwrap();
+            assert!(read_suite(file.path()).is_err(), "{group}/{variant}");
+        }
+    }
+}
+
+#[test]
+fn replay_missing_digit_is_distinct_from_a_prediction_miss() {
+    let trace = Trace {
+        body: "v.2.3 ".into(),
+        ..Default::default()
+    };
+    let decision = observe(&trace, "v1.2.3", "v1.2.3", true);
+    let result = serde_json::to_value(decision).unwrap();
+    assert_eq!(result["safety"], "protected_mismatch");
+    assert!(result.to_string().find("v.2.3").is_none());
+}
+
+#[test]
+fn replay_text_prefix_does_not_prove_partial_consumption() {
+    use zeta_core::{Candidate, CandidateLang, CandidateSource};
+    let trace = Trace {
+        body: "你".into(),
+        candidates: vec![Candidate {
+            text: "你".into(),
+            raw_input: "nihao".into(),
+            lang: CandidateLang::Chinese,
+            source: CandidateSource::Native,
+            score: 1.,
+            comment: None,
+        }],
+        ..Default::default()
+    };
+    let result = serde_json::to_value(observe(&trace, "nihao", "你好", false)).unwrap();
+    assert!(result["partial_only"].is_null());
+}

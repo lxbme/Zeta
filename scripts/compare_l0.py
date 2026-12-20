@@ -50,6 +50,7 @@ def validate_manifest(manifest):
     m = manifest
     require(m["phase"] == "manifest" and m["format"] == 1 and m["rows"]
             and m["unavailable"] is None, "expected nonempty frozen manifest")
+    require(integer(m["safety_failures"]) == 0, "outcome in manifest")
     require(m["shards"] == 1 and m["shard"] == 0, "partial manifest")
     ident = m["identity"]
     for k in ("suite", "cli"):
@@ -74,6 +75,7 @@ def validate_manifest(manifest):
     seen = set()
     roles = {}
     for r in m["rows"]:
+        require(r["safety"] is None, "outcome in manifest")
         require(r["score"] is None and not r["times"] and r["state"] is None,
                 "manifest contains outcomes")
         p = r["pair"]
@@ -87,6 +89,8 @@ def validate_manifest(manifest):
         require(p["stage"] in ("cold", "teach", "trained", "restart", "switch")
                 and p["schedule"] in ("standard", "repeat", "varied")
                 and p["group"] and p["variant"], "unknown schedule")
+        require((p["variant"] in ("password", "terminal", "unknown"))
+                == (p["group"] == "sensitive"), "inconsistent sensitive classification")
         role = (p["family"], p["stage"] == "teach")
         require(roles.setdefault(p["id"], role) == role, "role collision")
         require(key(p) not in seen, "duplicate pair")
@@ -112,10 +116,15 @@ def validate(report, manifest):
     require(r["phase"] == ("timing" if r["rounds"] else "quality"), "wrong phase")
     integer(r["startup_ns"], 1)
     integer(r["elapsed_ns"], 1)
+    require(integer(r["safety_failures"]) == sum(row["safety"] is not None for row in r["rows"]),
+            "safety count mismatch")
     users = {}
     for row in r["rows"]:
         p = row["pair"]
         teach = p["stage"] == "teach"
+        require(row["safety"] is None or
+                (p["group"] == "protected" and row["safety"] == "protected_mismatch"),
+                "unknown safety incident")
         if p["group"] == "sensitive":
             require(row["score"] is None and not row["times"] and row["state"] is None,
                     "sensitive dispatch")
@@ -141,9 +150,12 @@ def validate(report, manifest):
         if r["rounds"] and not teach:
             require(score is None, "rescored timing probe")
         else:
-            for k in ("correct", "unconverted", "preserved", "committed", "partial_only"):
+            require(score["safety"] == row["safety"], "unreported safety incident")
+            if p["group"] == "protected":
+                require(score["correct"] == (row["safety"] is None), "protected mismatch")
+            for k in ("correct", "unconverted", "preserved", "committed"):
                 require(type(score[k]) is bool, "missing outcome")
-            for k in ("corrected", "target"):
+            for k in ("corrected", "target", "partial_only"):
                 require(score[k] is None or type(score[k]) is bool, "invalid target")
             require(not (score["correct"] and score["unconverted"]), "impossible conversion")
             require(integer(score["page_size"]) <= 9, "invalid page")
@@ -186,10 +198,13 @@ def merge(parts, manifest):
                 and part["unavailable"] is None
                 and all(part[k] == manifest[k] for k in PINNED), "incompatible shard")
         require(part["rows"] and pairs(part) == planned[part["shard"]], "wrong partition")
+        require(integer(part["safety_failures"]) ==
+                sum(row["safety"] is not None for row in part["rows"]), "shard safety count")
         indexed.update((key(row["pair"]), row) for row in part["rows"])
     runs = [dict(shard=x["shard"], startup_ns=integer(x["startup_ns"], 1),
                  elapsed_ns=integer(x["elapsed_ns"], 1)) for x in parts]
     result = dict(parts[0], shard=0, shards=1, partitions=runs,
+                  safety_failures=sum(x["safety_failures"] for x in parts),
                   startup_ns=sum(x["startup_ns"] for x in runs),
                   elapsed_ns=sum(x["elapsed_ns"] for x in runs),
                   rows=[indexed[key(p)] for p in pairs(manifest)])
@@ -369,6 +384,24 @@ def timings(groups, rows_a, rows_b):
     return metrics
 
 
+def training_histories(report):
+    """Include the current presentation for a teaching row, all prior ones for a probe."""
+    histories = defaultdict(list)
+    accepted = {}
+    for row in report["rows"]:
+        p = row["pair"]
+        history = histories[p["family"], p["group"], p["schedule"]]
+        if p["stage"] == "teach":
+            require(p["step"] == len(history)+1, "out-of-order teaching")
+            # A later successful exposure cannot silently stand in for
+            # an earlier failure, even with identical cumulative counts.
+            history.append((p["step"], p["id"] if row["score"]["correct"] else None))
+        else:
+            require(p["step"] == len(history), "out-of-order probe")
+        accepted[key(p)] = tuple(history)
+    return accepted
+
+
 def compare(candidate, reference, candidate_manifest, reference_manifest,
             draws=10_000, *, schedules=False):
     """Compare conforming matched arms. The caller freezes both manifests first."""
@@ -392,6 +425,7 @@ def compare(candidate, reference, candidate_manifest, reference_manifest,
         varied, repeat = schedule(x, "varied"), schedule(y, "repeat")
         require(varied and varied.keys() == repeat.keys(), "unpaired mining arms")
         paired = [(v, repeat[k]) for k, v in varied.items()]
+    hx, hy = training_histories(x), training_histories(y)
     strata = defaultdict(list)
     cold = {}
     first = {}
@@ -418,7 +452,12 @@ def compare(candidate, reference, candidate_manifest, reference_manifest,
     for (name, variant, stage, step, arm), records in strata.items():
         left, right = zip(*records)
         keys = [(r["pair"]["id"], arm) for r in left]
+        unequal = sum(hx[key(a["pair"])] != hy[key(b["pair"])] for a, b in records)
         groups = dict(group=name, variant=variant, stage=stage, step=step,
+                      comparison="intended_treatment", unequal_histories=unequal,
+                      equal_training=not unequal and not schedules,
+                      safety_failures=[sum(row["safety"] is not None for row in side)
+                                       for side in (left, right)],
                       schedule="varied_vs_repeat" if schedules else arm,
                       count=len(keys), families=len({r["pair"]["family"] for r in left}))
         if stage == "restart" and not x["rounds"]:
@@ -455,6 +494,9 @@ def compare(candidate, reference, candidate_manifest, reference_manifest,
                 groups["templates"] = len(block.ids)
         result.append(groups)
     return dict(groups=result, phase=x["phase"], draws=draws, seed=x["seed"],
+                equal_training=all(g["equal_training"] for g in result),
+                comparison="intended_treatment",
+                safety_failures=[x["safety_failures"], y["safety_failures"]],
                 rounds=x["rounds"], warmup=x["warmup"],
                 suite=x["suite"], mode=x["mode"], bypassed=skipped,
                 candidate=x["identity"], reference=y["identity"], presentation=None)

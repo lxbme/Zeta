@@ -63,6 +63,15 @@ fn hashes(root: &Path, names: &[&str]) -> Result<String> {
     Ok(hash(bytes))
 }
 
+#[cfg(feature = "rime")]
+fn spelling_pin(shared: &Path) -> Result<Option<String>> {
+    match fs::read_to_string(shared.join("cn_dicts/base.dict.yaml")) {
+        Ok(text) => Ok(Some(hash(text))),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
 struct Assets {
     root: PathBuf,
     identity: Identity,
@@ -117,7 +126,12 @@ impl Assets {
                 let area = root.join("rime");
                 // Query-only engine. The shim clears composition after every
                 // lookup, never commits a choice or updates the user database.
+                let spelling = spelling_pin(shared)?;
                 let rime = RimePinyinEngine::new(shared, &area, "pinyin_simp")?;
+                ensure!(
+                    spelling == spelling_pin(shared)?,
+                    "Rime spelling input changed"
+                );
                 ensure!(rime.schema() == "pinyin_simp", "unexpected Rime schema");
                 id.schema = Some(rime.schema().into());
                 id.deployment = Some(hashes(
@@ -134,7 +148,7 @@ impl Assets {
                     .filter_map(|s| s.split_whitespace().last())
                     .find(|s| s.starts_with('/') && s.contains("/librime.so."))
                     .context("missing librime mapping")?;
-                id.assets = hashes(
+                let system = hashes(
                     shared,
                     &[
                         "pinyin_simp.schema.yaml",
@@ -147,6 +161,9 @@ impl Assets {
                         library,
                     ],
                 )?;
+                // Optional spelling bigrams affect fusion. Pin exact bytes
+                // and distinguish an absent input from an empty dictionary.
+                id.assets = hash(serde_json::to_vec(&(system, spelling))?);
                 Arc::new(rime)
             }
             #[cfg(not(feature = "rime"))]
@@ -250,6 +267,7 @@ struct Field {
     seq: u64,
     revision: u64,
     body: String,
+    whole: Option<String>,
     pending: Option<EditReceipt>,
     times: Times,
     receipts: u32,
@@ -261,6 +279,27 @@ fn nanos(start: Instant) -> u64 {
 }
 
 impl Field {
+    // A fresh, uninterrupted stream composition owns the entire raw
+    // buffer. A matching tail is insufficient evidence for replacing it.
+    fn verify_range(&self, echo: bool, delete: usize, suffix: Option<&str>) -> Result<usize> {
+        if let Some(raw) = &self.whole {
+            ensure!(
+                self.body == *raw && suffix == Some(raw.as_str()),
+                Safety::ReplacementRange
+            );
+        }
+        if delete == 0 {
+            ensure!(suffix.is_none(), Safety::ReplacementRange);
+            return Ok(0);
+        }
+        let expected = suffix.ok_or(Safety::ReplacementRange)?;
+        ensure!(
+            echo && expected.chars().count() == delete && self.body.ends_with(expected),
+            Safety::ReplacementRange
+        );
+        Ok(expected.len())
+    }
+
     async fn resolve(&mut self, state: &Arc<DaemonState>, policy: Policy) -> Result<()> {
         if let Some(receipt) = self.pending.take() {
             let start = Instant::now();
@@ -332,7 +371,7 @@ impl Field {
                 && reply.id.focus_epoch == 1
                 && reply.id.session_id == "replay"
                 && reply.id.daemon_epoch == state.daemon_epoch,
-            "wrong edit target"
+            Safety::WrongTarget
         );
         self.revision = reply.id.revision;
         self.preserved |= reply.preserved_boundary;
@@ -349,15 +388,9 @@ impl Field {
                 delete_before_chars,
                 ..
             } => {
-                if delete_before_chars != 0 {
-                    let suffix = reply.expected_suffix.context("missing suffix")?;
-                    ensure!(
-                        echo && suffix.chars().count() == delete_before_chars
-                            && self.body.ends_with(&suffix),
-                        "unsafe replay edit"
-                    );
-                    self.body.truncate(self.body.len() - suffix.len());
-                }
+                let bytes =
+                    self.verify_range(echo, delete_before_chars, reply.expected_suffix.as_deref())?;
+                self.body.truncate(self.body.len() - bytes);
                 self.body.push_str(&text);
                 self.pending = Some(EditReceipt {
                     id: reply.id,
@@ -394,6 +427,11 @@ impl Field {
                     .all(|b| b.is_ascii_graphic() || b == b' '),
             "invalid keystream"
         );
+        if id.mode == zeta_core::InputMode::StreamReplace
+            && trial.keys.bytes().all(|b| b.is_ascii_alphabetic())
+        {
+            self.whole = Some(trial.keys.clone());
+        }
         let focus = DaemonRequest::FocusIn {
             session_id: "replay".into(),
             app_class: if trial.switch_app {
@@ -416,6 +454,12 @@ impl Field {
             self.press(state, id, KeyEvent::from_char(ch), trial.echo, false)
                 .await?;
         }
+        if let Some(raw) = &self.whole {
+            ensure!(
+                self.body == *raw && self.pending.is_none() && self.receipts == 0,
+                Safety::ReplacementRange
+            );
+        }
         let boundary = if trial.pick {
             KeyEvent::special(
                 keysym::ISO_LEFT_TAB,
@@ -437,7 +481,7 @@ impl Field {
                     && self.preserved
                     && self.receipts == 0
                     && self.body == format!("{} ", trial.keys),
-                "unsafe no-echo delivery"
+                Safety::NoEcho
             );
         }
         let sessions = state.sessions.lock().await;
@@ -564,7 +608,7 @@ async fn session(input: &mut impl BufRead, assets: Assets) -> Result<()> {
                 let checkpoint = settle(&state, id.learning)?;
                 ensure!(
                     policy != Policy::Off || service(&state).status().visible == before,
-                    "probe changed learning"
+                    Safety::ProbePublication
                 );
                 Reply::Finished(checkpoint, times)
             }
@@ -575,9 +619,16 @@ async fn session(input: &mut impl BufRead, assets: Assets) -> Result<()> {
             } if field.is_none() && !trial.pick && rounds > 0 => {
                 let before = service(&state).status().visible;
                 let mut measures = Vec::new();
+                let mut literal_intact = true;
                 for i in 0..(warmup as usize + rounds as usize) {
                     let mut f = Field::default();
                     f.start(&state, id, &trial).await?;
+                    // This invariant is computed for every input. The
+                    // worker does not know which cases require literal text.
+                    literal_intact &= f.body.strip_suffix(' ') == Some(trial.keys.as_str())
+                        || (id.mode == zeta_core::InputMode::PreeditPopup
+                            && f.pending.is_some()
+                            && f.body == trial.keys);
                     let times = f.finish(&state, Some(Policy::Off)).await?;
                     if i >= warmup as usize {
                         measures.push(times)
@@ -585,9 +636,9 @@ async fn session(input: &mut impl BufRead, assets: Assets) -> Result<()> {
                 }
                 ensure!(
                     service(&state).status().visible == before,
-                    "measurement changed learning"
+                    Safety::ProbePublication
                 );
-                Reply::Measurements(settle(&state, id.learning)?, measures)
+                Reply::Measurements(settle(&state, id.learning)?, measures, literal_intact)
             }
             Command::Close if field.is_none() => {
                 settle(&state, id.learning)?;
@@ -601,6 +652,18 @@ async fn session(input: &mut impl BufRead, assets: Assets) -> Result<()> {
 }
 
 pub(super) async fn run() -> Result<()> {
+    let outcome = worker().await;
+    if let Err(error) = &outcome {
+        let reply = match error.downcast_ref::<Safety>() {
+            Some(cause) => Reply::Unsafe(*cause),
+            None => Reply::Unavailable,
+        };
+        let _ = send(reply);
+    }
+    outcome
+}
+
+async fn worker() -> Result<()> {
     let cwd = env::current_dir()?;
     ensure!(
         cwd.file_name()
@@ -629,6 +692,44 @@ pub(super) async fn run() -> Result<()> {
 mod tests {
     use super::*;
     use zeta_core::InputMode;
+
+    #[test]
+    fn replay_rejects_suffix_only_and_insert_only() {
+        let field = Field {
+            whole: Some("womenyaozuodao".into()),
+            body: "womenyaozuodao".into(),
+            ..Default::default()
+        };
+        for (n, expected) in [(4, Some("odao")), (0, None), (4, Some("nope"))] {
+            let err = field.verify_range(true, n, expected).unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<Safety>(),
+                Some(&Safety::ReplacementRange)
+            );
+        }
+        assert_eq!(
+            field
+                .verify_range(true, 14, Some("womenyaozuodao"))
+                .unwrap(),
+            14
+        );
+    }
+
+    #[cfg(feature = "rime")]
+    #[test]
+    fn replay_spelling_pin_distinguishes_absent_empty_and_changed() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        assert!(spelling_pin(root).unwrap().is_none());
+        fs::create_dir(root.join("cn_dicts")).unwrap();
+        let path = root.join("cn_dicts/base.dict.yaml");
+        fs::write(&path, "").unwrap();
+        let empty = spelling_pin(root).unwrap().unwrap();
+        fs::write(&path, "词").unwrap();
+        assert_ne!(empty, spelling_pin(root).unwrap().unwrap());
+        fs::write(path, [0xff]).unwrap();
+        assert!(spelling_pin(root).is_err());
+    }
 
     async fn fixture() -> (tempfile::TempDir, Assets, Arc<DaemonState>) {
         let temp = tempfile::tempdir().unwrap();

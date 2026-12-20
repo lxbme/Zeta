@@ -11,14 +11,14 @@ def fixture(learning="auto", timing=False):
     header = dict(format=1, phase="manifest", requested="native", identity=ident,
                   cli="c"*64, learning=learning, mode="stream_replace", suite="e"*64,
                   seed=1, rounds=2 if timing else 0, warmup=1 if timing else 0,
-                  shard=0, shards=1, startup_ns=1, elapsed_ns=1, unavailable=None)
+                  shard=0, shards=1, startup_ns=1, elapsed_ns=1, unavailable=None, safety_failures=0)
     rows = []
     for n in range(4):
         token = f"{n:064x}"
         pair = dict(id=token, intent=token, family=token, group="name", variant="medial",
                     template=None, stage="cold", step=0, schedule="standard",
                     chars=n+1, keys=2, membership={}, listed=None)
-        rows.append(dict(pair=pair, exposures=0, score=None, times=[], state=None))
+        rows.append(dict(pair=pair, exposures=0, score=None, times=[], state=None, safety=None))
     manifest = dict(header, rows=rows)
     result = copy.deepcopy(manifest)
     result["phase"] = "timing" if timing else "quality"
@@ -30,7 +30,7 @@ def fixture(learning="auto", timing=False):
         if not timing:
             correct = i == 0
             r["score"] = dict(correct=correct, unconverted=False, partial_only=False,
-                              corrected=False, committed=True, preserved=False, receipts=1,
+                              corrected=False, safety=None, committed=True, preserved=False, receipts=1,
                               rank=1 if correct else None, page_size=1, target=None,
                               extra=0 if correct else None, selections=0, attempts=0, pages=0)
     return result, manifest
@@ -144,3 +144,45 @@ class PairedTests(unittest.TestCase):
             self.assertEqual(quantiles[i], c.quantile(expected, 95))
             self.assertAlmostEqual(ratios[i], 100*sum(j+1 for j in sample)
                                    / sum((j+1)**2 for j in sample))
+
+    def test_acceptance_order_is_part_of_training_history(self):
+        # Same number of accepted presentations at step two, opposite successes.
+        for report, plan, successes in [(self.new,self.nm,[False,True]),
+                                          (self.old,self.om,[True,False])]:
+            for doc in (report,plan):
+                for i, row in enumerate(doc["rows"]):
+                    row["pair"].update(family="a"*64, stage=["cold","teach","teach","restart"][i],
+                                       step=[0,1,2,2][i])
+                    if i==3:
+                        row["pair"]["id"]=doc["rows"][0]["pair"]["id"]
+            for i, success in enumerate(successes,1):
+                row=report["rows"][i]
+                row["exposures"]=sum(successes[:i-1])
+                row["score"].update(correct=success, receipts=int(success))
+                row["times"][0].update(receipt_ns=int(success), sequence_ns=9+i+int(success))
+            report["rows"][-1]["exposures"]=1
+        result=self.compare()
+        self.assertEqual(sum(s["count"] for s in result["groups"]),4)
+        self.assertFalse(result["equal_training"])
+        restarted=next(s for s in result["groups"] if s["stage"]=="restart")
+        self.assertEqual(restarted["unequal_histories"],1)
+        self.assertEqual(restarted["comparison"],"intended_treatment")
+
+    def test_protected_loss_preserved_and_counted(self):
+        for doc in (self.new, self.old, self.nm, self.om):
+            doc["rows"][0]["pair"].update(group="protected", variant="version")
+        row = self.new["rows"][0]
+        row.update(safety="protected_mismatch")
+        row["score"].update(correct=False, rank=None, safety="protected_mismatch")
+        with self.assertRaises(ValueError):
+            self.compare()
+        self.new["safety_failures"] = 1
+        result = self.compare()
+        self.assertEqual(result["safety_failures"], [1, 0])
+        self.assertEqual(result["groups"][0]["safety_failures"], [1, 0])
+
+    def test_duplicate_role_rejected(self):
+        for report in [self.new, self.old, self.nm, self.om]:
+            report["rows"][0]["pair"]["variant"] = "password"
+        with self.assertRaises(ValueError):
+            self.compare()

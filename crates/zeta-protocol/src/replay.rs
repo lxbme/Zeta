@@ -102,6 +102,27 @@ pub enum Reply {
     State(Checkpoint),
     Finished(Checkpoint, Times),
     Action(Trace),
-    Measurements(Checkpoint, Vec<Times>),
+    Measurements(Checkpoint, Vec<Times>, bool),
+    Unsafe(Safety),
+    Unavailable,
     Closed,
 }
+
+/// Finite anonymous failure classes. Never forward arbitrary daemon errors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Safety {
+    WrongTarget,
+    ReplacementRange,
+    NoEcho,
+    ProtectedMismatch,
+    ProbePublication,
+}
+
+impl std::fmt::Display for Safety {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "replay safety failure ({self:?})")
+    }
+}
+
+impl std::error::Error for Safety {}
