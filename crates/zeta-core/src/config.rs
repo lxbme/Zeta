@@ -75,9 +75,20 @@ impl Default for InputMode {
     }
 }
 
+/// The requested decoder. A composition pins its actual decoder separately.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecoderKind {
+    #[default]
+    Rime,
+    Native,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GeneralConfig {
+    pub decoder: DecoderKind,
+    pub dictionary_path: Option<PathBuf>,
     pub socket_path: Option<PathBuf>,
     pub memory_db_path: Option<PathBuf>,
     pub rime_schema: String,
@@ -97,6 +108,8 @@ impl Default for GeneralConfig {
     fn default() -> Self {
         let (rime_shared_data_dir, rime_schema) = auto_detect_rime_assets();
         Self {
+            decoder: DecoderKind::Rime,
+            dictionary_path: None,
             socket_path: None,
             memory_db_path: None,
             rime_schema,

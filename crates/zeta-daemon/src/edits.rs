@@ -51,9 +51,6 @@ impl EditLedger {
 
     pub(crate) fn process(&mut self, engine: &mut ZetaEngine, input: &VerifiedKey) -> EditReply {
         let before = input.evidence.confirmed_before.as_deref();
-        if input.evidence.completed_boundary {
-            engine.complete_external_boundary();
-        }
         engine.set_temporary_preedit(input.evidence.temporary_preedit);
         let raw = engine.stream_word().to_owned();
         let previous_id = engine.composition().id();
@@ -110,8 +107,9 @@ impl EditLedger {
         reply
     }
 
-    /// True only when this is the first confirmation of a pending commit.
-    pub(crate) fn accept(&mut self, id: &EditId, result: Outcome) -> bool {
+    /// First resolution of an exact pending commit, including a terminal
+    /// rejection or uncertain send. No later result can reverse this decision.
+    pub(crate) fn resolve(&mut self, id: &EditId, result: Outcome) -> bool {
         let Some(decision) = self.recent.iter_mut().find(|item| item.reply.id == *id) else {
             return false;
         };
@@ -121,7 +119,7 @@ impl EditLedger {
             return false;
         }
         decision.outcome = Some(result);
-        result == Outcome::Applied
+        true
     }
 }
 
@@ -142,9 +140,11 @@ mod tests {
         config.general.stream_fallback_apps.clear();
         config.llm.active_profile.clear();
         Arc::new(DaemonState {
+            learning: Default::default(),
             daemon_epoch: 9,
             config_path: None,
             runtime: RwLock::new(RuntimeBundle {
+                dictionary: None,
                 lexicon: Arc::new(EnglishLexicon::from_config(&config)),
                 llm: Arc::new(LlmClient::new(config.llm.clone())),
                 config,
@@ -212,7 +212,7 @@ mod tests {
         assert_eq!(first.id.revision, session.engine.composition().revision());
         let applied_receipts = [first, retry]
             .iter()
-            .filter(|reply| session.edits.accept(&reply.id, Outcome::Applied))
+            .filter(|reply| session.edits.resolve(&reply.id, Outcome::Applied))
             .count();
         assert_eq!((key_calls, applied_receipts), (1, 1));
     }
@@ -267,7 +267,7 @@ mod tests {
             rejected(&state, key(2, ' ', None)).await;
             let mut sessions = state.sessions.lock().await;
             let entry = sessions.get_mut("ime").unwrap();
-            assert!(!entry.edits.accept(&commit.id, Outcome::Applied));
+            assert!(!entry.edits.resolve(&commit.id, Outcome::Applied));
             assert!(entry.engine.active_raw().is_empty());
         }
         let mut letter = key(3, 'a', None);
@@ -385,7 +385,7 @@ mod tests {
             assert!(matches!(edit.action, EngineAction::Commit { .. }));
             let mut sessions = state.sessions.lock().await;
             let ledger = &mut sessions.get_mut("ime").unwrap().edits;
-            assert!(!ledger.accept(&preedit.id, Outcome::Applied));
+            assert!(!ledger.resolve(&preedit.id, Outcome::Applied));
             let id = edit.id;
             for other in [
                 EditId {
@@ -413,10 +413,10 @@ mod tests {
                     ..id.clone()
                 },
             ] {
-                assert!(!ledger.accept(&other, Outcome::Applied));
+                assert!(!ledger.resolve(&other, Outcome::Applied));
             }
-            assert_eq!(ledger.accept(&id, outcome), outcome == Outcome::Applied);
-            assert!(!ledger.accept(&id, Outcome::Applied));
+            assert!(ledger.resolve(&id, outcome));
+            assert!(!ledger.resolve(&id, Outcome::Applied));
         }
     }
 
@@ -447,8 +447,447 @@ mod tests {
         ));
         let mut sessions = state.sessions.lock().await;
         let ledger = &mut sessions.get_mut("ime").unwrap().edits;
-        assert!(!ledger.accept(&first.id, Outcome::Applied));
-        assert!(!ledger.accept(&second.id, Outcome::Applied));
+        assert!(!ledger.resolve(&first.id, Outcome::Applied));
+        assert!(!ledger.resolve(&second.id, Outcome::Applied));
         assert_eq!(state.telemetry.snapshot(0, 0.0).total_keystrokes, 4);
+    }
+
+    #[tokio::test]
+    async fn native_reconnect() {
+        let state = native_daemon(InputMode::StreamReplace);
+        for (i, ch) in "nihao".chars().enumerate() {
+            send(&state, key(i as u64 + 1, ch, None)).await;
+        }
+        let boundary = key(6, ' ', Some("nihao"));
+        let first = send(&state, boundary.clone()).await;
+        assert_eq!(first, send(&state, boundary).await);
+        let service = state.learning.service.as_ref().unwrap();
+        assert_eq!(service.snapshot().meta().seq, 0);
+        let receipt = EditReceipt {
+            id: first.id,
+            outcome: Outcome::Applied,
+        };
+        for _ in 0..2 {
+            dispatch_request(
+                DaemonRequest::EditReceipts {
+                    session_id: "ime".into(),
+                    receipts: vec![receipt.clone()],
+                },
+                &state,
+            )
+            .await;
+        }
+        let key = zeta_engine::LexemeKey::new(zeta_engine::Lang::Chinese, &["ni", "hao"], "你好")
+            .unwrap();
+        let learn_count = service.snapshot().count(&key);
+        assert_eq!(learn_count, 1);
+    }
+    fn native_daemon(mode: InputMode) -> Arc<DaemonState> {
+        let mut state = daemon();
+        let st = Arc::get_mut(&mut state).unwrap();
+        st.learning = learning::Learning::new(
+            zeta_personal::PersonalService::new(Box::new(
+                zeta_personal::VolatileStore::new().unwrap(),
+            ))
+            .unwrap(),
+        );
+        let runtime = st.runtime.get_mut();
+        runtime.config.llm.active_profile = "disabled".into();
+        runtime.config.llm.semantic_verifier.enabled = false;
+        runtime.config.general.input_mode = mode;
+        runtime.config.general.decoder = zeta_core::DecoderKind::Native;
+        runtime.dictionary = Some(native_fixture::bundle(
+            "王\twang\t20\n丝\tsi\t16\n思\tsi\t1\n荣\trong\t15\n蓉\trong\t1\n",
+        ));
+        state
+    }
+
+    async fn select_words(
+        state: &Arc<DaemonState>,
+        mode: InputMode,
+        raw: &str,
+        words: &[&str],
+    ) -> EditReply {
+        for (i, ch) in raw.chars().enumerate() {
+            send(state, key(i as u64 + 1, ch, None)).await;
+        }
+        let echo = if mode == InputMode::StreamReplace {
+            raw
+        } else {
+            ""
+        };
+        let start = raw.len() as u64 + 1;
+        let mut open = key(start, ' ', Some(echo));
+        open.key = KeyEvent::special(
+            keysym::ISO_LEFT_TAB,
+            zeta_core::KeyModifiers {
+                shift: true,
+                ..Default::default()
+            },
+        );
+        let mut reply = send(state, open).await;
+        for (i, expected) in words.iter().copied().enumerate() {
+            let EngineAction::UpdatePreedit { candidates, .. } = &reply.action else {
+                panic!("picker not opened: {:?}", reply.action)
+            };
+            let index = candidates.iter().position(|c| c.text == expected).unwrap();
+            let choice = key(
+                start + i as u64 + 1,
+                (b'1' + index as u8) as char,
+                Some(echo),
+            );
+            reply = send(state, choice.clone()).await;
+            assert_eq!(reply, send(state, choice).await);
+        }
+        assert!(
+            matches!(&reply.action, EngineAction::Commit { text, .. } if text == &words.concat())
+        );
+        reply
+    }
+
+    #[tokio::test]
+    async fn native_first_use_transfers_only_after_applied() {
+        for mode in [InputMode::PreeditPopup, InputMode::StreamReplace] {
+            let state = native_daemon(mode);
+            let commit = select_words(&state, mode, "linyumo", &["林", "钰", "墨"]).await;
+            let service = state.learning.service.as_ref().unwrap();
+            assert_eq!(service.snapshot().meta().seq, 0);
+            let receipt = EditReceipt {
+                id: commit.id,
+                outcome: Outcome::Applied,
+            };
+            let mut following = key(12, 'n', Some("林钰墨"));
+            following.receipts = vec![receipt.clone(), receipt];
+            send(&state, following).await;
+            let name = zeta_engine::LexemeKey::new(
+                zeta_engine::Lang::Chinese,
+                &["lin", "yu", "mo"],
+                "林钰墨",
+            )
+            .unwrap();
+            let snap = service.snapshot();
+            assert_eq!(snap.entry(&name).unwrap().explicit, 1);
+            assert_eq!(snap.semantic_rows().len(), 1);
+            for (i, ch) in "wojiaolinyumo ".chars().enumerate() {
+                let mut second = key(i as u64 + 1, ch, Some("wojiaolinyumo"));
+                second.session_id = "second".into();
+                let reply = send(&state, second).await;
+                if ch == ' ' {
+                    assert!(
+                        matches!(&reply.action, EngineAction::Commit { text, .. } if text == "我叫林钰墨"),
+                        "{:?}",
+                        reply.action
+                    );
+                }
+            }
+        }
+    }
+
+    async fn confirm(state: &Arc<DaemonState>, reply: &EditReply, outcome: Outcome) {
+        dispatch_request(
+            DaemonRequest::EditReceipts {
+                session_id: reply.id.session_id.clone(),
+                receipts: vec![EditReceipt {
+                    id: reply.id.clone(),
+                    outcome,
+                }],
+            },
+            state,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn native_manual_sentence_stores_only_the_bounded_correction() {
+        use zeta_engine::{Lang, LexemeKey};
+        let name = LexemeKey::new(Lang::Chinese, &["lin", "yu", "mo"], "林钰墨").unwrap();
+        for mode in [InputMode::PreeditPopup, InputMode::StreamReplace] {
+            for (raw, words, reading) in [
+                (
+                    "wojiaolinyumo",
+                    &["我", "叫", "林", "钰", "墨"][..],
+                    &["wo", "jiao", "lin", "yu", "mo"][..],
+                ),
+                (
+                    "linyumolaile",
+                    &["林", "钰", "墨", "来了"][..],
+                    &["lin", "yu", "mo", "lai", "le"][..],
+                ),
+            ] {
+                let state = native_daemon(mode);
+                let reply = select_words(&state, mode, raw, words).await;
+                confirm(&state, &reply, Outcome::Applied).await;
+                let snap = state.learning.service.as_ref().unwrap().snapshot();
+                let sentence = LexemeKey::new(Lang::Chinese, reading, &words.concat()).unwrap();
+                assert_eq!(snap.count(&sentence), 0);
+                assert_eq!(snap.entry(&name).unwrap().explicit, 1);
+                for (syllable, text) in [("lin", "林"), ("yu", "钰"), ("mo", "墨")] {
+                    assert_eq!(
+                        snap.count(&LexemeKey::new(Lang::Chinese, &[syllable], text).unwrap()),
+                        0
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn native_ambiguous_spans_do_not_become_sentence_or_tail_entries() {
+        use zeta_engine::{Lang, LexemeKey};
+        for mode in [InputMode::PreeditPopup, InputMode::StreamReplace] {
+            let state = native_daemon(mode);
+            let reply = select_words(
+                &state,
+                mode,
+                "linyumowojiao",
+                &["林", "钰", "墨", "我", "叫"],
+            )
+            .await;
+            confirm(&state, &reply, Outcome::Applied).await;
+            let snap = state.learning.service.as_ref().unwrap().snapshot();
+            let name = LexemeKey::new(Lang::Chinese, &["lin", "yu", "mo"], "林钰墨").unwrap();
+            assert_eq!(snap.entry(&name).unwrap().explicit, 1);
+            for (raw, words, reading) in [
+                (
+                    "wojiaoyumo",
+                    &["我", "叫", "钰", "墨"][..],
+                    &["wo", "jiao", "yu", "mo"][..],
+                ),
+                (
+                    "wolinyumo",
+                    &["我", "林", "钰", "墨"][..],
+                    &["wo", "lin", "yu", "mo"][..],
+                ),
+            ] {
+                let state = native_daemon(mode);
+                let reply = select_words(&state, mode, raw, words).await;
+                confirm(&state, &reply, Outcome::Applied).await;
+                let snap = state.learning.service.as_ref().unwrap().snapshot();
+                let whole = LexemeKey::new(Lang::Chinese, reading, &words.concat()).unwrap();
+                let tail = LexemeKey::new(Lang::Chinese, &["yu", "mo"], "钰墨").unwrap();
+                assert_eq!(snap.count(&whole), 0);
+                assert_eq!(snap.count(&tail), 0);
+                assert_eq!(snap.count(&name), 0);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn native_unrelated_name_manual_transfer_and_no_implicit_group() {
+        use zeta_engine::{Lang, LexemeKey};
+        for mode in [InputMode::PreeditPopup, InputMode::StreamReplace] {
+            let state = native_daemon(mode);
+            let name = LexemeKey::new(Lang::Chinese, &["wang", "si", "rong"], "王思蓉").unwrap();
+            let reply =
+                select_words(&state, mode, "nihaowangsirong", &["你好", "王", "思", "蓉"]).await;
+            confirm(&state, &reply, Outcome::Applied).await;
+            let snap = state.learning.service.as_ref().unwrap().snapshot();
+            assert_eq!(snap.entry(&name).unwrap().explicit, 1);
+            let sentence = LexemeKey::new(
+                Lang::Chinese,
+                &["ni", "hao", "wang", "si", "rong"],
+                "你好王思蓉",
+            )
+            .unwrap();
+            assert_eq!(snap.count(&sentence), 0);
+            for (i, ch) in "wojiaowangsirong ".chars().enumerate() {
+                let mut next = key(i as u64 + 1, ch, Some("wojiaowangsirong"));
+                next.session_id = "second".into();
+                let reply = send(&state, next).await;
+                if ch == ' ' {
+                    assert!(
+                        matches!(&reply.action, EngineAction::Commit { text, .. } if text == "我叫王思蓉"),
+                        "{:?}",
+                        reply.action
+                    );
+                }
+            }
+        }
+        let state = native_daemon(InputMode::PreeditPopup);
+        let mut index = None;
+        for (i, ch) in "linyumo".chars().enumerate() {
+            let reply = send(&state, key(i as u64 + 1, ch, None)).await;
+            let EngineAction::UpdatePreedit { candidates, .. } = reply.action else {
+                panic!()
+            };
+            index = candidates.iter().position(|c| c.text == "林钰墨");
+        }
+        let picked = send(&state, key(8, (b'1' + index.unwrap() as u8) as char, None)).await;
+        confirm(&state, &picked, Outcome::Applied).await;
+        let snap = state.learning.service.as_ref().unwrap().snapshot();
+        let name = LexemeKey::new(Lang::Chinese, &["lin", "yu", "mo"], "林钰墨").unwrap();
+        let tail = LexemeKey::new(Lang::Chinese, &["yu", "mo"], "钰墨").unwrap();
+        assert_eq!(snap.count(&name), 0);
+        assert_eq!(snap.count(&tail), 0);
+    }
+
+    async fn greeting(state: &Arc<DaemonState>) -> EditReply {
+        for (i, ch) in "nihao".chars().enumerate() {
+            send(state, key(i as u64 + 1, ch, None)).await;
+        }
+        send(state, key(6, ' ', Some("nihao"))).await
+    }
+
+    #[tokio::test]
+    async fn native_tab_semantic_and_undo_are_verified_replacements() {
+        use zeta_engine::{Lang, LexemeKey};
+        for semantic in [false, true] {
+            let state = native_daemon(InputMode::StreamReplace);
+            let service = state.learning.service.as_ref().unwrap();
+            let first = greeting(&state).await;
+            confirm(&state, &first, Outcome::Applied).await;
+            let original = LexemeKey::new(Lang::Chinese, &["ni", "hao"], "你好").unwrap();
+            let alternate = LexemeKey::new(Lang::Chinese, &["ni", "hao"], "拟好").unwrap();
+            assert_eq!(service.snapshot().count(&original), 1);
+            let second = if semantic {
+                let mut sessions = state.sessions.lock().await;
+                let engine = &mut sessions.get_mut("ime").unwrap().engine;
+                assert!(
+                    engine
+                        .prepare_semantic_suggestion(engine.revision(), 1, "拟好".into())
+                        .is_some()
+                );
+                drop(sessions);
+                let mut accept = key(7, ' ', Some("你好"));
+                accept.key = KeyEvent::special(
+                    keysym::RETURN,
+                    zeta_core::KeyModifiers {
+                        alt: true,
+                        ..Default::default()
+                    },
+                );
+                send(&state, accept).await
+            } else {
+                let mut tab = key(7, ' ', Some("你好"));
+                tab.key = KeyEvent::special(keysym::TAB, Default::default());
+                let menu = send(&state, tab).await;
+                assert!(matches!(menu.action, EngineAction::UpdatePreedit { .. }));
+                send(&state, key(8, '2', Some("你好"))).await
+            };
+            assert!(
+                matches!(&second.action,EngineAction::Commit{text,..} if text=="拟好"),
+                "{:?}",
+                second.action
+            );
+            assert_eq!(service.snapshot().count(&original), 1);
+            assert_eq!(service.snapshot().count(&alternate), 0);
+            confirm(&state, &second, Outcome::Applied).await;
+            confirm(&state, &second, Outcome::Applied).await;
+            assert_eq!(service.snapshot().count(&original), 0);
+            assert_eq!(service.snapshot().count(&alternate), 1);
+            let mut undo = key(9, ' ', Some("拟好"));
+            undo.key = KeyEvent::special(
+                keysym::BACKSPACE,
+                zeta_core::KeyModifiers {
+                    alt: true,
+                    ..Default::default()
+                },
+            );
+            let reversed = send(&state, undo).await;
+            assert!(matches!(
+                reversed.action,
+                EngineAction::Commit {
+                    is_undo_flip: true,
+                    ..
+                }
+            ));
+            assert_eq!(service.snapshot().count(&alternate), 1);
+            confirm(&state, &reversed, Outcome::Applied).await;
+            assert_eq!(service.snapshot().count(&alternate), 0);
+            assert_eq!(service.snapshot().count(&original), u64::from(semantic));
+            assert!(state.memory.list_entries(100).unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn native_unknown_pause_and_forget_invalidate_delayed_confirmation() {
+        for outcome in [Outcome::Unknown, Outcome::Rejected] {
+            let state = native_daemon(InputMode::PreeditPopup);
+            let first = greeting(&state).await;
+            confirm(&state, &first, outcome).await;
+            confirm(&state, &first, Outcome::Applied).await;
+            assert_eq!(
+                state
+                    .learning
+                    .service
+                    .as_ref()
+                    .unwrap()
+                    .snapshot()
+                    .meta()
+                    .seq,
+                0
+            );
+        }
+        let state = native_daemon(InputMode::PreeditPopup);
+        let first = greeting(&state).await;
+        let service = state.learning.service.as_ref().unwrap();
+        service.set_paused(true);
+        service.set_paused(false);
+        confirm(&state, &first, Outcome::Applied).await;
+        assert_eq!(service.snapshot().meta().seq, 0);
+
+        let state = native_daemon(InputMode::PreeditPopup);
+        let first = greeting(&state).await;
+        let service = state.learning.service.as_ref().unwrap();
+        let word = zeta_engine::LexemeKey::new(zeta_engine::Lang::Chinese, &["ni", "hao"], "你好")
+            .unwrap();
+        assert!(service.forget(word.clone()).accepted());
+        confirm(&state, &first, Outcome::Applied).await;
+        assert_eq!(service.snapshot().count(&word), 0);
+    }
+    #[tokio::test]
+    async fn native_picker_append_starts_on_new_dictionary_but_confirms_old_edit() {
+        let state = native_daemon(InputMode::StreamReplace);
+        let first = greeting(&state).await;
+        confirm(&state, &first, Outcome::Applied).await;
+        let mut tab = key(7, ' ', Some("你好"));
+        tab.key = KeyEvent::special(keysym::TAB, Default::default());
+        send(&state, tab).await;
+        let next = native_fixture::bundle("你号\tni hao\t5000\n");
+        state.runtime.write().await.dictionary = Some(next.clone());
+        let reply = send(&state, key(8, 'n', Some("你好"))).await;
+        assert_eq!(reply.id.composition_id, first.id.composition_id);
+        assert!(matches!(&reply.action, EngineAction::Commit { text, .. } if text == "拟好n"));
+        {
+            let sessions = state.sessions.lock().await;
+            let e = &sessions["ime"].engine;
+            assert_eq!(e.active_raw(), "n");
+            assert_eq!(e.dictionary_digest(), Some(next.digest()));
+            assert_eq!(
+                e.edit_choice(&reply.id).unwrap().replaces.as_ref(),
+                Some(&first.id)
+            );
+        }
+        confirm(&state, &reply, Outcome::Applied).await;
+        for (i, ch) in "ihao".chars().enumerate() {
+            send(&state, key(9 + i as u64, ch, None)).await;
+        }
+        let result = send(&state, key(13, ' ', Some("拟好nihao"))).await;
+        assert!(matches!(result.action,EngineAction::Commit{text,..} if text=="你号"));
+        let snap = state.learning.service.as_ref().unwrap().snapshot();
+        let word = zeta_engine::LexemeKey::new(zeta_engine::Lang::Chinese, &["ni", "hao"], "拟好")
+            .unwrap();
+        assert_eq!(snap.count(&word), 1);
+    }
+
+    #[tokio::test]
+    async fn native_modifier_can_close_a_local_boundary_once() {
+        let state = native_daemon(InputMode::StreamReplace);
+        send(&state, key(1, 'n', None)).await;
+        let mut modifier = key(2, ' ', None);
+        modifier.key = KeyEvent::special(0xffe1, Default::default());
+        modifier.focus_epoch = 5;
+        modifier.evidence.completed_boundary = true;
+        let first = send(&state, modifier.clone()).await;
+        assert_eq!(first, send(&state, modifier).await);
+        let mut next = key(3, 'n', Some(""));
+        next.focus_epoch = 5;
+        next.evidence.temporary_preedit = true;
+        let result = send(&state, next).await;
+        assert!(
+            matches!(&result.action,EngineAction::UpdatePreedit{preedit,..} if preedit == "n"),
+            "{:?}",
+            result.action
+        );
     }
 }

@@ -1,0 +1,504 @@
+//! Per-session search and the bounded, in-memory trace of verified edits.
+//! No storage or wire types are needed to retain the actual selected reading.
+use std::collections::VecDeque;
+use std::sync::Arc;
+
+use super::ZetaEngine;
+use crate::{Candidate, CandidateLang, CandidateSource, EditId, LlmTrigger, Outcome};
+use zeta_engine::{
+    Bundle, DecodeInput, Decoder, FixedSpan, Lang, LexemeKey, PathCandidate, PersonalView,
+};
+
+pub(super) struct Native {
+    bundle: Arc<Bundle>,
+    view: Arc<dyn PersonalView>,
+    decoder: Decoder,
+    paths: Arc<[PathCandidate]>,
+}
+
+impl Native {
+    fn new(bundle: Arc<Bundle>, view: Arc<dyn PersonalView>) -> Self {
+        let decoder = Decoder::new(bundle.clone());
+        Self {
+            bundle,
+            view,
+            decoder,
+            paths: Arc::default(),
+        }
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.paths = Arc::default();
+        self.decoder.reset();
+    }
+
+    /// Prefix search also includes names not yet present in the base package.
+    pub(super) fn prefixes(&self, syllables: &[&str]) -> Vec<LexemeKey> {
+        let ids: Vec<_> = syllables
+            .iter()
+            .map_while(|s| self.bundle.syllable(s))
+            .collect();
+        let mut personal = Vec::new();
+        for n in 1..=ids.len() {
+            let mut more = false;
+            self.view.visit(&ids[..n], &mut |hit| {
+                more |= hit.has_children();
+                if let Some(key) = hit.key()
+                    && key.lang() == Lang::Chinese
+                    && key.reading() == &syllables[..n]
+                {
+                    personal.push(key.clone());
+                }
+            });
+            if !more {
+                break;
+            }
+        }
+        personal.sort_by_key(|k| std::cmp::Reverse(k.reading().len()));
+        personal.extend(self.decoder.prefixes(&ids, 512));
+        // Keep the character menu reachable even if many longer words exist.
+        if ids.len() > 1 {
+            personal.extend(self.decoder.prefixes(&ids[..1], 512));
+        }
+        personal
+    }
+}
+
+pub(super) enum DecisionKind {
+    Default,
+    Selected,
+    Assembled,
+    Replacement,
+    Reassembled,
+    Semantic(u64),
+}
+
+pub(super) enum Transition {
+    Rime,
+    Native(Arc<Bundle>, Arc<dyn PersonalView>),
+}
+
+/// Only emitted on a first, matched Applied. An unaligned or literal
+/// replacement can reverse a prior contribution without teaching its text.
+#[derive(Clone, Debug)]
+pub struct ConfirmedChoice {
+    /// Complete ranked candidates at the original decision.
+    pub paths: Arc<[PathCandidate]>,
+    pub chosen: Option<PathCandidate>,
+    pub explicit: bool,
+    /// Unchanged word edges with corroborating lexical/context evidence.
+    /// Aligned to the manual path, never reconstructed from a displayed sentence.
+    pub neighbors: Vec<Option<zeta_engine::PathSegment>>,
+    pub replaces: Option<EditId>,
+}
+
+struct Bound {
+    id: EditId,
+    token: Option<u64>,
+    choice: ConfirmedChoice,
+    outcome: Option<Outcome>,
+}
+
+#[derive(Default)]
+pub(super) struct Feedback {
+    draft: Option<(u64, Option<u64>, ConfirmedChoice)>,
+    raw_alternatives: Arc<[PathCandidate]>,
+    records: VecDeque<Bound>,
+    last: Option<EditId>,
+}
+
+impl ZetaEngine {
+    /// An interrupted suffix and an open post-commit menu still own the
+    /// previous backend, even though the raw buffer can be empty.
+    pub fn decoder_idle(&self) -> bool {
+        self.active_raw().is_empty()
+            && !self.composition.needs_echo()
+            && self.syllable_picker.is_none()
+            && !self.stream_picker_active
+    }
+
+    pub fn decoder_name(&self) -> &'static str {
+        if self.native.is_some() {
+            "native"
+        } else {
+            self.pinyin.name()
+        }
+    }
+
+    pub fn dictionary_digest(&self) -> Option<&str> {
+        self.native.as_ref().map(|n| n.bundle.digest())
+    }
+
+    pub fn set_native(&mut self, bundle: Arc<Bundle>, view: Arc<dyn PersonalView>) {
+        self.transition = Some(Transition::Native(bundle, view));
+        self.activate_decoder();
+    }
+
+    pub fn set_rime(&mut self) {
+        self.transition = Some(Transition::Rime);
+        self.activate_decoder();
+    }
+
+    pub(super) fn activate_decoder(&mut self) {
+        if !self.decoder_idle() {
+            return;
+        }
+        if let Some((lexicon, config)) = self.next_lexicon.take() {
+            self.lexicon = lexicon;
+            self.config.lexicon = config;
+        }
+        let Some(next) = self.transition.take() else {
+            return;
+        };
+        match next {
+            Transition::Native(bundle, view) => {
+                if let Some(native) = &mut self.native
+                    && Arc::ptr_eq(&native.bundle, &bundle)
+                {
+                    native.view = view;
+                    native.reset();
+                    return;
+                }
+                self.native = Some(Native::new(bundle, view));
+            }
+            Transition::Rime => {
+                if self.native.take().is_none() {
+                    return;
+                }
+            }
+        }
+        self.clear_candidates();
+        self.feedback.clear_last();
+        self.pending_suggestion = None;
+        self.last_commit = None;
+        self.semantic_window.clear();
+        self.recent_corrections.clear();
+        self.bump_revision();
+    }
+
+    pub fn native_paths(&self) -> &[PathCandidate] {
+        self.native.as_ref().map_or(&[], |n| &n.paths)
+    }
+
+    pub(super) fn previous_paths(&self) -> &[PathCandidate] {
+        self.feedback
+            .last
+            .as_ref()
+            .and_then(|id| self.edit_choice(id))
+            .map_or(&self.feedback.raw_alternatives, |choice| &choice.paths)
+    }
+
+    /// Read-only access for an isolated replay. Never infer an old rank
+    /// from a menu after a subsequent key has changed the composition.
+    pub fn edit_choice(&self, id: &EditId) -> Option<&ConfirmedChoice> {
+        self.feedback
+            .records
+            .iter()
+            .find(|e| e.id == *id)
+            .map(|e| &e.choice)
+    }
+
+    pub(super) fn recompute_native(&mut self) -> Option<LlmTrigger> {
+        let raw = self.active_raw().to_owned();
+        let mut input = DecodeInput::new(&raw);
+        input.auto_space_cjk_latin = self.config.lexicon.auto_space_cjk_latin;
+        input.literals =
+            crate::hybrid::native_literals(&raw, &self.lexicon, &self.config.lexicon, &self.ctx);
+        if self.ctx.is_english_sentence_context_before(&raw) {
+            input.language = Lang::English;
+        }
+        let native = self.native.as_mut()?;
+        native.paths = native.decoder.update(&input, native.view.as_ref()).into();
+        self.candidates = native
+            .paths
+            .iter()
+            .enumerate()
+            .map(|(rank, path)| {
+                let has_chinese = path.segments.iter().any(|s| s.key.is_some());
+                let lang = if !has_chinese {
+                    CandidateLang::English
+                } else if path.segments.iter().any(|s| s.key.is_none()) {
+                    CandidateLang::Mixed
+                } else {
+                    CandidateLang::Chinese
+                };
+                Candidate {
+                    raw_input: raw.clone(),
+                    text: path.text.clone(),
+                    lang,
+                    score: 1. / (1. + rank as f32),
+                    source: if path.is_literal() {
+                        CandidateSource::RawFallback
+                    } else if path.segments.iter().any(|s| s.correction.is_some()) {
+                        CandidateSource::PinyinCorrection
+                    } else if self.verified_edits {
+                        CandidateSource::Native
+                    } else {
+                        CandidateSource::HybridSplit
+                    },
+                    comment: None,
+                }
+            })
+            .collect();
+        self.selected_index = 0;
+        if self.config.llm.active_profile == "disabled" || self.candidates.len() < 2 {
+            return None;
+        }
+        let prefix = self
+            .ctx
+            .line_buf
+            .prefix_context(self.config.llm.max_context_chars + raw.len());
+        Some(LlmTrigger {
+            revision: self.revision(),
+            prefix_context: prefix
+                .strip_suffix(self.stream_word())
+                .unwrap_or(&prefix)
+                .into(),
+            raw_input: raw,
+            app_class: self.ctx.window.app_class.clone(),
+            app_category: self.ctx.app_category,
+            sub_mode: self.ctx.sub_mode,
+            candidates: self.candidates.clone(),
+        })
+    }
+
+    /// The picker retains exact canonical spellings through backtracking.
+    /// Never infer a reading from the rendered Han string.
+    pub(super) fn fixed_spans(&self) -> Option<Vec<FixedSpan>> {
+        let readings = self.composition.selected_readings();
+        self.composition
+            .selected_spans()
+            .iter()
+            .map(|span| {
+                let key = LexemeKey::new(
+                    Lang::Chinese,
+                    readings.get(span.syllables.clone())?,
+                    &span.text,
+                )
+                .ok()?;
+                Some(FixedSpan {
+                    keys: span.keys.clone(),
+                    key,
+                })
+            })
+            .collect()
+    }
+
+    pub(super) fn stage_choice(&mut self, raw: &str, text: &str, kind: DecisionKind) {
+        if !self.verified_edits {
+            return;
+        }
+        let assembled = matches!(kind, DecisionKind::Assembled | DecisionKind::Reassembled);
+        let explicit = !matches!(kind, DecisionKind::Default);
+        let semantic = match kind {
+            DecisionKind::Semantic(token) => Some(token),
+            _ => None,
+        };
+        let replace = matches!(
+            kind,
+            DecisionKind::Replacement | DecisionKind::Reassembled | DecisionKind::Semantic(_)
+        );
+        let prior = if replace {
+            self.feedback.records.iter().rev().find(|r| match semantic {
+                Some(token) => r.token == Some(token),
+                None => self.feedback.last.as_ref() == Some(&r.id),
+            })
+        } else {
+            None
+        };
+        let token = semantic.or_else(|| {
+            self.semantic_window
+                .back()
+                .filter(|t| t.raw_input == raw)
+                .map(|t| t.id)
+        });
+        let replaces = prior.map(|r| r.id.clone());
+        let paths = if let Some(prior) = prior {
+            prior.choice.paths.clone()
+        } else if replace {
+            self.feedback.raw_alternatives.clone()
+        } else {
+            self.native
+                .as_ref()
+                .map_or_else(Arc::default, |n| n.paths.clone())
+        };
+        let chosen = if assembled {
+            let mut input = DecodeInput::new(raw);
+            input.fixed = self.fixed_spans().unwrap_or_default();
+            self.native
+                .as_mut()
+                .filter(|_| !input.fixed.is_empty())
+                .and_then(|n| {
+                    n.decoder
+                        .update(&input, n.view.as_ref())
+                        .into_iter()
+                        .find(|p| p.text == text && !p.is_literal())
+                })
+        } else {
+            paths.iter().find(|p| p.text == text).cloned()
+        };
+        let neighbors = match (&self.native, paths.first(), &chosen) {
+            (Some(native), Some(base), Some(selected)) if assembled => {
+                native.neighbors(base, selected)
+            }
+            _ => Vec::new(),
+        };
+        self.feedback.clear_last();
+        if !paths.is_empty() || chosen.is_some() || replaces.is_some() {
+            self.feedback.draft = Some((
+                self.composition.id(),
+                token,
+                ConfirmedChoice {
+                    paths,
+                    chosen,
+                    neighbors,
+                    explicit,
+                    replaces,
+                },
+            ));
+        }
+    }
+
+    /// Bind the decision to the final transport ID, including the case where
+    /// one key accepts the old choice and starts the next composition.
+    pub fn bind_edit(&mut self, id: &EditId) {
+        if self.composition.focus_epoch != Some(id.focus_epoch) || id.revision != self.revision() {
+            return;
+        }
+        if self.feedback.draft.as_ref().map(|d| d.0) != Some(id.composition_id) {
+            return;
+        }
+        let Some((_, token, choice)) = self.feedback.draft.take() else {
+            return;
+        };
+        if self.feedback.records.len() == 64 {
+            self.feedback.records.pop_front();
+        }
+        self.feedback.last = Some(id.clone());
+        self.feedback.records.push_back(Bound {
+            id: id.clone(),
+            token,
+            choice,
+            outcome: None,
+        });
+    }
+
+    pub fn confirm_edit(&mut self, id: &EditId, outcome: Outcome) -> Option<ConfirmedChoice> {
+        let record = self.feedback.records.iter_mut().find(|r| &r.id == id)?;
+        if record.outcome.is_some() {
+            return None;
+        }
+        record.outcome = Some(outcome);
+        if outcome != Outcome::Applied {
+            if self.feedback.last.as_ref() == Some(id) {
+                self.last_commit = None;
+                self.feedback.last = None;
+                self.pending_suggestion = None;
+                self.semantic_window.clear();
+            }
+            return None;
+        }
+        Some(record.choice.clone())
+    }
+
+    pub(super) fn stage_raw_alternatives(&mut self) {
+        self.feedback.clear_last();
+        if self.verified_edits
+            && let Some(native) = &self.native
+        {
+            self.feedback.raw_alternatives = native.paths.clone();
+        }
+    }
+
+    pub(super) fn begin_key(&mut self) {
+        self.feedback.draft = None;
+        self.activate_decoder();
+    }
+}
+
+impl Native {
+    // Fixed single-character picks can include an unchanged prefix or
+    // suffix. Keep those established word boundaries outside a new term.
+    fn neighbors(
+        &self,
+        base: &PathCandidate,
+        selected: &PathCandidate,
+    ) -> Vec<Option<zeta_engine::PathSegment>> {
+        let mut result = vec![None; selected.segments.len()];
+        // A user may have picked each character of an unchanged base
+        // word separately. Count the word once, using the actual reading.
+        if base.segments.len() > 1 {
+            for word in &base.segments {
+                let Some(key) = word.key.as_ref() else {
+                    continue;
+                };
+                if key.reading().len() < 2 || word.correction.is_some() {
+                    continue;
+                }
+                let start = selected
+                    .segments
+                    .partition_point(|e| e.keys.start < word.keys.start);
+                let end = selected
+                    .segments
+                    .partition_point(|e| e.keys.end <= word.keys.end);
+                if start >= end {
+                    continue;
+                }
+                let group = &selected.segments[start..end];
+                if group[0].keys.start == word.keys.start
+                    && group[group.len() - 1].keys.end == word.keys.end
+                    && group
+                        .iter()
+                        .flat_map(|e| e.text.chars())
+                        .eq(word.text.chars())
+                    && group
+                        .iter()
+                        .filter_map(|e| e.key.as_ref())
+                        .flat_map(|k| k.reading())
+                        .eq(key.reading())
+                {
+                    result[start..end].fill(Some(word.clone()));
+                }
+            }
+        }
+        let model = self.bundle.model();
+        let mut previous = None;
+        for (i, edge) in selected.segments.iter().enumerate() {
+            let prior = previous.take();
+            let Some(source) = base
+                .segments
+                .iter()
+                .find(|s| s.keys == edge.keys && s.key == edge.key && s.correction.is_none())
+            else {
+                continue;
+            };
+            let Some(key) = edge.key.as_ref() else {
+                continue;
+            };
+            let Some(word) = self.bundle.word_id(key) else {
+                continue;
+            };
+            if let Some((left, prev)) = prior
+                && model.log_prob(Some(left), word) > model.log_prob(None, word)
+            {
+                result[i - 1] = Some(prev);
+                result[i] = Some(source.clone());
+            }
+            previous = Some((word, source.clone()));
+        }
+        result
+    }
+
+    pub(super) fn rerank(&mut self, text: &str) {
+        if let Some(index) = self.paths.iter().position(|p| p.text == text) {
+            Arc::make_mut(&mut self.paths)[..=index].rotate_right(1);
+        }
+    }
+}
+
+impl Feedback {
+    pub(super) fn clear_last(&mut self) {
+        self.raw_alternatives = Arc::default();
+        self.last = None;
+    }
+}

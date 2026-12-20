@@ -1429,6 +1429,65 @@ fn should_trigger_llm(
     false
 }
 
+/// Lexical arcs for the native word graph. In particular, don't run Rime,
+/// old SQLite correction lookup or sentence fusion over the native result.
+pub(crate) fn native_literals(
+    raw: &str,
+    lexicon: &EnglishLexicon,
+    cfg: &LexiconConfig,
+    ctx: &ContextTracker,
+) -> Vec<zeta_engine::LiteralSpan> {
+    use zeta_engine::LiteralSpan;
+    if raw.len() > 512 || raw.is_empty() || !raw.is_ascii() {
+        return Vec::new();
+    }
+    if ctx.should_force_english_token(raw, lexicon) {
+        return vec![LiteralSpan {
+            keys: 0..raw.len(),
+            text: raw.into(),
+            language_prior: 0.,
+            passthrough: true,
+        }];
+    }
+    let lower = raw.to_ascii_lowercase();
+    let pinyin = is_valid_full_pinyin_sequence(&lower);
+    let mut spans = Vec::new();
+    for start in 0..raw.len() {
+        for end in start + 2..=raw.len().min(start + 32) {
+            let word = &lower[start..end];
+            let whole = start == 0 && end == raw.len();
+            let original = &raw[start..end];
+            if !whole && !lexicon.has_literal_fragment(word, !pinyin || original != word) {
+                continue;
+            }
+            let phrase = lexicon.expand_compact_phrase(original, cfg.preserve_case);
+            let prior = if phrase.is_some() || lexicon.is_user_word(word) {
+                -1.
+            } else if lexicon.is_strong_tech(word) && (!pinyin || original != word)
+                && (word.len() >= 3 || original != word)
+            {
+                -2.
+            } else if whole && lexicon.contains(word)
+                && (!pinyin || ctx.is_english_sentence_context_before(raw) || raw != word)
+            {
+                -2.
+            } else {
+                continue;
+            };
+            spans.push(LiteralSpan {
+                keys: start..end,
+                text: phrase.unwrap_or_else(|| if cfg.preserve_case { original } else { word }.into()),
+                language_prior: prior,
+                passthrough: false,
+            });
+            if spans.len() == 512 {
+                return spans;
+            }
+        }
+    }
+    spans
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

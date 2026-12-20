@@ -20,6 +20,8 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 zip = { version = "2", default-features = false, features = ["deflate"] }
 zeta-core = { path = "../zeta-core" }
+zeta-engine = { path = "../zeta-engine" }
+zeta-personal = { path = "../zeta-personal" }
 zeta-protocol = { path = "../zeta-protocol", features = ["tokio-ipc"] }
 zeta-rime = { path = "../zeta-rime", optional = true }
 zeta-llm = { path = "../zeta-llm" }

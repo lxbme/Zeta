@@ -499,6 +499,14 @@ impl EnglishLexicon {
             || self.word_ranks.get(lower).is_some_and(|&r| r <= 12_000)
     }
 
+    /// Fast negative check for an already lowercased slice. Avoid allocating
+    /// three normalized strings per possible arc in the native word graph.
+    pub(crate) fn has_literal_fragment(&self, lower: &str, allow_tech: bool) -> bool {
+        self.user_words.contains(lower)
+            || self.compact_phrases.contains_key(lower)
+            || (allow_tech && self.strong_tech_words.contains(lower))
+    }
+
     pub fn is_strong_tech(&self, word: &str) -> bool {
         self.strong_tech_words.contains(&word.to_ascii_lowercase())
     }

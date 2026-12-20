@@ -2,6 +2,9 @@
 # Copy to ~/.config/zeta/config.toml
 
 [general]
+# Set decoder to "native" and provide a compiled ZET dictionary to opt in.
+decoder = "rime"
+# dictionary_path = "/path/to/dictionary.zet"
 # Unix domain socket path (defaults to $XDG_RUNTIME_DIR/zeta.sock)
 # socket_path = "/run/user/1000/zeta.sock"
 # SQLite user memory path (defaults to ~/.local/share/zeta/memory.db)

@@ -79,6 +79,44 @@ fn split_syllables(raw: &str) -> Option<Vec<&'static str>> {
 }
 
 impl ZetaEngine {
+    /// An offer must be a real word with a known reading. Looking at a
+    /// menu does not commit it or grant permission to mutate the document.
+    pub fn highlighted_key(&self) -> Option<zeta_engine::LexemeKey> {
+        if self.is_password_field || !self.verified_edits {
+            return None;
+        }
+        let (paths, text) = if let Some(picker) = &self.syllable_picker {
+            let choice = picker.menu.choices.get(picker.menu.cursor)?;
+            if choice.alternative.is_none() {
+                let reading = self.composition.remaining().get(..choice.consumed)?;
+                return zeta_engine::LexemeKey::new(
+                    zeta_engine::Lang::Chinese,
+                    reading,
+                    &choice.text,
+                )
+                .ok();
+            }
+            (self.previous_paths(), &choice.text)
+        } else if self.stream_picker_active {
+            let candidate = self
+                .last_commit
+                .as_ref()?
+                .alternatives
+                .get(self.stream_picker_cursor)?;
+            (self.previous_paths(), &candidate.text)
+        } else {
+            (
+                self.native_paths(),
+                &self.candidates.get(self.selected_index)?.text,
+            )
+        };
+        let path = paths.iter().find(|p| &p.text == text)?;
+        let [word] = path.segments.as_slice() else {
+            return None;
+        };
+        word.key.clone()
+    }
+
     pub(super) fn try_open_syllable_picker(&mut self, event: &KeyEvent) -> Option<EngineAction> {
         if !matches!(event.keyval, keysym::TAB | keysym::ISO_LEFT_TAB)
             || event.modifiers.has_non_shift()
@@ -125,10 +163,29 @@ impl ZetaEngine {
     }
 
     fn manual_menu(&self, syllables: &[&str], replacing: bool) -> Option<Menu> {
-        let chars = self.pinyin.query_characters(syllables[0]);
-        if chars.is_empty() {
-            return None;
-        }
+        let (chars, prefixes) = if let Some(native) = &self.native {
+            let mut chars = Vec::new();
+            let mut words = Vec::new();
+            for key in native.prefixes(syllables) {
+                if key.reading().len() == 1 {
+                    chars.push(key.text().chars().next()?);
+                } else {
+                    words.push(key.text().to_owned());
+                }
+            }
+            (chars, words)
+        } else {
+            let chars = self.pinyin.query_characters(syllables[0]);
+            if chars.is_empty() {
+                return None;
+            }
+            let words = if syllables.len() > 1 {
+                self.pinyin.query_words(syllables)
+            } else {
+                Vec::new()
+            };
+            (chars, words)
+        };
         let mut full = Vec::new();
         let mut words = Vec::new();
         let mut seen = std::collections::HashSet::new();
@@ -148,7 +205,7 @@ impl ZetaEngine {
             next = Some((last.alt_cursor + 1) % last.alternatives.len().max(1));
         }
         if n > 1 {
-            for text in self.pinyin.query_words(syllables) {
+            for text in prefixes {
                 if seen.insert(text.clone()) {
                     let consumed = text.chars().count();
                     if !(2..=n).contains(&consumed) || !text.chars().all(crate::context::is_han) {
@@ -166,7 +223,7 @@ impl ZetaEngine {
         let mut singles = chars
             .into_iter()
             .map(|ch| ch.to_string())
-            .filter(|text| !seen.contains(text))
+            .filter(|text| seen.insert(text.clone()))
             .map(|text| Choice {
                 text,
                 consumed: 1,
@@ -185,7 +242,7 @@ impl ZetaEngine {
         let cursor = next
             .and_then(|idx| choices.iter().position(|c| c.alternative == Some(idx)))
             .unwrap_or(0);
-        Some(Menu { choices, cursor })
+        (!choices.is_empty()).then_some(Menu { choices, cursor })
     }
 
     fn show_syllable_picker(&mut self, picker: SyllablePicker) -> EngineAction {
@@ -216,7 +273,11 @@ impl ZetaEngine {
                     raw_input: remaining[..choice.consumed].concat(),
                     lang: CandidateLang::Chinese,
                     score: 1.0,
-                    source: CandidateSource::Rime,
+                    source: match (&self.native, self.verified_edits) {
+                        (Some(_), true) => CandidateSource::Native,
+                        (Some(_), false) => CandidateSource::HybridSplit,
+                        (None, _) => CandidateSource::Rime,
+                    },
                     comment: None,
                 }
             })

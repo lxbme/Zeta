@@ -46,8 +46,28 @@ pub trait PinyinEngine: Send + Sync {
         )
     }
     fn name(&self) -> &'static str;
+    fn available(&self) -> bool {
+        true
+    }
     fn bigrams(&self) -> Option<&PinyinBigrams> {
         None
+    }
+}
+
+/// No substitute dictionary is allowed to generate edits during an outage.
+pub struct RawPinyinEngine;
+
+impl PinyinEngine for RawPinyinEngine {
+    fn query(&self, _: &str, _: usize) -> Vec<PinyinCandidate> {
+        Vec::new()
+    }
+
+    fn name(&self) -> &'static str {
+        "raw"
+    }
+
+    fn available(&self) -> bool {
+        false
     }
 }
 

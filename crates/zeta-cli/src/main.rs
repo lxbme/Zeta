@@ -268,6 +268,53 @@ struct BenchCase {
     category: String,
 }
 
+/// Offline sandbox and fixed-case comparisons do not consult a live user
+/// database. Share the validated dictionary, never a session's search state.
+struct OfflineDecoder {
+    legacy: Arc<dyn PinyinEngine>,
+    dictionary: Option<Arc<zeta_engine::Bundle>>,
+    lexicon: Arc<zeta_core::EnglishLexicon>,
+}
+
+impl OfflineDecoder {
+    fn load(config: &ZetaConfig, mock: bool) -> Result<Self> {
+        let dictionary = if !mock && config.general.decoder == zeta_core::DecoderKind::Native {
+            let path = config.general.dictionary_path.as_deref()
+                .context("native decoding requires general.dictionary_path")?;
+            Some(Arc::new(zeta_engine::Bundle::open(path)?))
+        } else {
+            None
+        };
+        let legacy = if dictionary.is_some() {
+            Arc::new(zeta_core::RawPinyinEngine) as Arc<dyn PinyinEngine>
+        } else {
+            build_pinyin(config, mock)
+        };
+        Ok(Self {
+            legacy,
+            dictionary,
+            lexicon: Arc::new(zeta_core::EnglishLexicon::from_config(config)),
+        })
+    }
+
+    fn name(&self) -> &'static str {
+        if self.dictionary.is_some() { "native" } else { self.legacy.name() }
+    }
+
+    fn session(&self, cfg: ZetaConfig) -> Result<ZetaEngine> {
+        let mut engine = ZetaEngine::new_with_lexicon(
+            cfg,
+            self.legacy.clone(),
+            self.lexicon.clone(),
+            Arc::new(MemoryStore::open_in_memory()?),
+        );
+        if let Some(dictionary) = &self.dictionary {
+            engine.set_native(dictionary.clone(), Arc::new(zeta_engine::EmptyView));
+        }
+        Ok(engine)
+    }
+}
+
 fn build_pinyin(config: &ZetaConfig, force_mock: bool) -> Arc<dyn PinyinEngine> {
     if force_mock {
         return Arc::new(MockPinyinEngine::default());
@@ -832,16 +879,15 @@ async fn cmd_sandbox(
     app_class: String,
     app_title: String,
 ) -> Result<()> {
-    let pinyin = build_pinyin(&config, mock_pinyin);
-    let memory = Arc::new(MemoryStore::open_in_memory()?);
+    let decoder = OfflineDecoder::load(&config, mock_pinyin)?;
     let llm = LlmClient::new(config.llm.clone());
-    let mut engine = ZetaEngine::new(config, pinyin.clone(), memory);
+    let mut engine = decoder.session(config)?;
     engine.set_window(WindowInfo {
         app_class,
         app_title,
     });
 
-    println!("Zeta Interactive Sandbox (pinyin={})", pinyin.name());
+    println!("Zeta Interactive Sandbox (pinyin={})", decoder.name());
     println!("Commands:");
     println!("  :app <class> <title...>   Switch active window");
     println!("  :undo                     Trigger Alt+Backspace (Undo & Flip)");
@@ -937,7 +983,7 @@ async fn cmd_bench(
     let raw = std::fs::read_to_string(&file)
         .with_context(|| format!("reading benchmark cases from {}", file.display()))?;
     let cases: Vec<BenchCase> = serde_json::from_str(&raw)?;
-    let pinyin = build_pinyin(&config, mock_pinyin);
+    let decoder = OfflineDecoder::load(&config, mock_pinyin)?;
 
     if let Some(ref prof) = llm_profile {
         config.llm.active_profile = prof.clone();
@@ -969,12 +1015,12 @@ async fn cmd_bench(
         vec![("L0+L1 (Standalone)".into(), None)]
     };
 
-    let mut summary = BenchSummary::new(pinyin.name());
+    let mut summary = BenchSummary::new(decoder.name());
     if !jsonl {
         println!(
             "=== Zeta Benchmark Suite ({} cases, pinyin={}) ===\n",
             cases.len(),
-            pinyin.name()
+            decoder.name()
         );
     }
 
@@ -1020,12 +1066,11 @@ async fn cmd_bench(
         let mut llm_errors = 0usize;
 
         for case in &cases {
-            let memory = Arc::new(MemoryStore::open_in_memory()?);
             let mut case_cfg = config.clone();
             if strat.is_none() {
                 case_cfg.llm.active_profile = "disabled".into();
             }
-            let mut engine = ZetaEngine::new(case_cfg, pinyin.clone(), memory);
+            let mut engine = decoder.session(case_cfg)?;
             engine.set_window(WindowInfo {
                 app_class: case.app_class.clone(),
                 app_title: case.app_title.clone(),
@@ -1476,4 +1521,59 @@ async fn cmd_theme(config: &ZetaConfig, action: ThemeCmd) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod native_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn native_cli_missing_package_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = ZetaConfig::default();
+        config.general.decoder = zeta_core::DecoderKind::Native;
+        config.general.dictionary_path = Some(dir.path().join("missing"));
+        config.general.memory_db_path = Some(dir.path().join("legacy.db"));
+        assert!(OfflineDecoder::load(&config, false).is_err());
+        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+    }
+    #[tokio::test]
+    async fn native_cli_uses_only_private_socket() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        use zeta_protocol::ipc::AsyncIpcListener;
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        let socket = dir.path().join("native.sock");
+        #[cfg(windows)]
+        let socket = PathBuf::from(format!(r"\\.\pipe\zeta-native-{}", std::process::id()));
+        let mut listener = AsyncIpcListener::bind(&socket).unwrap();
+        let server = tokio::spawn(async move {
+            let stream = listener.accept().await.unwrap();
+            let mut reader = tokio::io::BufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            assert!(matches!(serde_json::from_str(&line).unwrap(), DaemonRequest::Ping));
+            let reply = DaemonResponse::Pong {
+                protocol_version: zeta_protocol::PROTOCOL_VERSION,
+                version: "test".into(),
+                pinyin_engine: "native".into(),
+                llm_profile: "disabled".into(),
+                verified_edits_v1: true,
+                daemon_epoch: Some(14),
+            };
+            let mut bytes = serde_json::to_vec(&reply).unwrap();
+            bytes.push(b'\n');
+            reader.get_mut().write_all(&bytes).await.unwrap();
+            listener.cleanup();
+        });
+        let mut cfg = ZetaConfig::default();
+        cfg.general.socket_path = Some(socket);
+        cfg.general.memory_db_path = Some(dir.path().join("legacy.db"));
+        let response = send_daemon_request(&cfg, None, &DaemonRequest::Ping).await.unwrap();
+        assert!(matches!(response, DaemonResponse::Pong { pinyin_engine, llm_profile,
+            verified_edits_v1: true, .. } if pinyin_engine == "native" && llm_profile == "disabled"));
+        server.await.unwrap();
+        assert!(!cfg.resolved_memory_db_path().exists());
+        assert!(!dir.path().join("personal-v1.db").exists());
+    }
 }
