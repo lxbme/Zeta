@@ -77,7 +77,14 @@ impl DaemonClient {
             DaemonRequest::Ping | DaemonRequest::Status => {
                 self.exchange(req).or_else(|| self.exchange(req))
             }
-            DaemonRequest::CloseSession { session_id } => {
+            // A focus notification may discard the old ledger immediately.
+            // Serialize its final outcomes before revoking the target. A
+            // concurrent idle flush is harmless because IDs resolve once.
+            DaemonRequest::FocusIn { session_id, .. }
+            | DaemonRequest::SetContext { session_id, .. }
+            | DaemonRequest::Reset { session_id }
+            | DaemonRequest::VoiceCommitted { session_id }
+            | DaemonRequest::CloseSession { session_id } => {
                 if let Some(queue) = &self.receipts {
                     let pending = Arc::clone(&queue.pending);
                     ReceiptDrain::flush(&pending, self, Some(session_id));
@@ -504,41 +511,60 @@ mod tests {
     }
 
     #[test]
-    fn edit_v1_close_session_flushes_receipts_before_discarding_session() {
-        let (_dir, mut client, listener) = socket();
-        let server = std::thread::spawn(move || {
-            let mut peer = handshake(&listener, Some(9));
-            let DaemonRequest::VerifiedKey(first) = receive(&mut peer) else {
-                panic!()
-            };
-            let id = reply(&mut peer, &first);
-            let DaemonRequest::EditReceipts { receipts, .. } = receive(&mut peer) else {
-                panic!("session closed before final receipt")
-            };
-            assert_eq!(
-                receipts,
-                [EditReceipt {
-                    id,
-                    outcome: Outcome::Applied
-                }]
-            );
-            writeln!(peer.get_mut(), r#"{{"op":"ok"}}"#).unwrap();
-            assert!(matches!(
-                receive(&mut peer),
-                DaemonRequest::CloseSession { .. }
-            ));
-            writeln!(peer.get_mut(), r#"{{"op":"ok"}}"#).unwrap();
-        });
-        let id = press(&mut client).unwrap().id;
-        client.queue_receipt(EditReceipt {
-            id,
-            outcome: Outcome::Applied,
-        });
-        let closed = client.request(&DaemonRequest::CloseSession {
-            session_id: "ime".into(),
-        });
-        server.join().unwrap();
-        assert!(matches!(closed, Some(DaemonResponse::Ok { .. })));
+    fn edit_v1_focus_transitions_flush_receipts_before_discarding_session() {
+        let session_id = "ime".to_owned();
+        for request in [
+            DaemonRequest::FocusIn {
+                session_id: session_id.clone(),
+                app_class: String::new(),
+                app_title: String::new(),
+                is_password: false,
+            },
+            DaemonRequest::Reset {
+                session_id: session_id.clone(),
+            },
+            DaemonRequest::SetContext {
+                session_id: session_id.clone(),
+                app_class: String::new(),
+                app_title: String::new(),
+                is_password: true,
+            },
+            DaemonRequest::VoiceCommitted {
+                session_id: session_id.clone(),
+            },
+            DaemonRequest::CloseSession { session_id },
+        ] {
+            let expected = serde_json::to_value(&request).unwrap();
+            let (_dir, mut client, listener) = socket();
+            let server = std::thread::spawn(move || {
+                let mut peer = handshake(&listener, Some(9));
+                let DaemonRequest::VerifiedKey(first) = receive(&mut peer) else {
+                    panic!()
+                };
+                let id = reply(&mut peer, &first);
+                let DaemonRequest::EditReceipts { receipts, .. } = receive(&mut peer) else {
+                    panic!("context invalidated before final receipt")
+                };
+                assert_eq!(
+                    receipts,
+                    [EditReceipt {
+                        id,
+                        outcome: Outcome::Applied
+                    }]
+                );
+                writeln!(peer.get_mut(), r#"{{"op":"ok"}}"#).unwrap();
+                assert_eq!(serde_json::to_value(receive(&mut peer)).unwrap(), expected);
+                writeln!(peer.get_mut(), r#"{{"op":"ok"}}"#).unwrap();
+            });
+            let id = press(&mut client).unwrap().id;
+            client.queue_receipt(EditReceipt {
+                id,
+                outcome: Outcome::Applied,
+            });
+            let closed = client.request(&request);
+            server.join().unwrap();
+            assert!(matches!(closed, Some(DaemonResponse::Ok { .. })));
+        }
     }
 
     #[test]

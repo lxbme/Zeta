@@ -33,7 +33,7 @@ impl EditLedger {
         }
     }
 
-    pub(crate) fn replay(&mut self, key: &VerifiedKey) -> Result<Option<EditReply>, &'static str> {
+    pub(crate) fn replay(&self, key: &VerifiedKey) -> Result<Option<EditReply>, &'static str> {
         if self.focus.is_some_and(|current| key.focus_epoch < current) {
             return Err("expired focus");
         }
@@ -48,14 +48,17 @@ impl EditLedger {
                 .map(|decision| Some(decision.reply.clone()))
                 .ok_or("expired sequence");
         }
-        if self.focus != Some(key.focus_epoch) {
-            self.recent.clear();
-            self.focus = Some(key.focus_epoch);
-        }
         Ok(None)
     }
 
     pub(crate) fn process(&mut self, engine: &mut ZetaEngine, input: &VerifiedKey) -> EditReply {
+        // Only advance after request validation and the exact terminal
+        // receipts piggybacked on this key. A cursor jump can advance the
+        // epoch before the idle drainer has seen a confirmed prior edit.
+        if self.focus != Some(input.focus_epoch) {
+            self.recent.clear();
+            self.focus = Some(input.focus_epoch);
+        }
         let before = input.evidence.confirmed_before.as_deref();
         engine.set_temporary_preedit(input.evidence.temporary_preedit);
         let raw = engine.stream_word().to_owned();
@@ -1058,6 +1061,57 @@ mod tests {
         assert!(!ledger.resolve(&first.id, Outcome::Applied));
         assert!(!ledger.resolve(&second.id, Outcome::Applied));
         assert_eq!(state.telemetry.snapshot(0, 0.0).total_keystrokes, 4);
+    }
+
+    #[tokio::test]
+    async fn edit_v1_cursor_change_resolves_prior_terminal_receipts_before_revocation() {
+        for outcome in [Outcome::Applied, Outcome::Rejected, Outcome::Unknown] {
+            let state = native_daemon(InputMode::PreeditPopup);
+            for (i, ch) in "nihao".chars().enumerate() {
+                send(&state, key(i as u64 + 1, ch, None)).await;
+            }
+            let commit = send(&state, key(6, ' ', Some(""))).await;
+            let word = homophone("你好");
+            let count = || {
+                state
+                    .learning
+                    .service
+                    .as_ref()
+                    .unwrap()
+                    .snapshot()
+                    .count(&word)
+            };
+            let applied = EditReceipt {
+                id: commit.id.clone(),
+                outcome: Outcome::Applied,
+            };
+            let mut next = key(7, 'n', Some(""));
+            next.focus_epoch -= 1;
+            next.receipts.push(applied.clone());
+            rejected(&state, next.clone()).await;
+            assert_eq!(count(), 0, "expired request");
+            next.focus_epoch += 2;
+            next.receipts = vec![
+                EditReceipt {
+                    id: EditId {
+                        revision: commit.id.revision + 1,
+                        ..commit.id.clone()
+                    },
+                    outcome: Outcome::Applied,
+                },
+                EditReceipt {
+                    id: commit.id.clone(),
+                    outcome,
+                },
+                applied.clone(),
+            ];
+            let new = send(&state, next.clone()).await;
+            assert_eq!(count(), u64::from(outcome == Outcome::Applied));
+            assert_eq!(new, send(&state, next).await);
+            confirm(&state, &commit, Outcome::Applied).await;
+            assert_eq!(count(), u64::from(outcome == Outcome::Applied));
+            rejected(&state, key(6, ' ', Some(""))).await;
+        }
     }
 
     #[tokio::test]
