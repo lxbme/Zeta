@@ -192,31 +192,35 @@ def latency(ns=16_000_000, count=30):
     return dict(count=count, p50=ns, p95=ns, p99=ns, maximum=ns)
 
 
-def faster(count):
-    return dict(candidate=latency(count=count), reference=latency(17_000_000, count),
-                delta=-1_000_000, interval=[-1_500_000, -500_000], direction="better")
+def improved(a, b, delta):
+    return dict(candidate=a, reference=b, delta=delta,
+                interval=sorted([delta*0.5, delta*1.5]) if delta else None,
+                direction="better" if delta else "hold")
 
 
-def quality_metrics():
-    up = dict(candidate=dict(numerator=8, denominator=10, rate=0.8),
-              reference=dict(numerator=6, denominator=10, rate=0.6),
-              delta=0.2, interval=[0.1, 0.3], direction="better")
-    down = dict(candidate=dict(numerator=1, denominator=10, rate=0.1),
-                reference=dict(numerator=2, denominator=10, rate=0.2),
-                delta=-0.1, interval=[-0.2, -0.05], direction="better")
-    cost = dict(candidate=dict(numerator=1, denominator=100, rate=1),
-                reference=dict(numerator=2, denominator=100, rate=2),
-                delta=-1, interval=[-2, -0.1], direction="better")
-    # The cold sample was right in 8 vs 6 cases. The trained observations
-    # lost 1 vs 2 of those and still missed 1 vs 3 earlier misses.
-    harm = dict(candidate=dict(numerator=1, denominator=8, rate=0.125),
-                reference=dict(numerator=2, denominator=6, rate=2/6),
-                delta=0.125-2/6, interval=[-0.4, -0.05], direction="better")
-    repeat = dict(candidate=dict(numerator=1, denominator=2, rate=0.5),
-                  reference=dict(numerator=3, denominator=4, rate=0.75),
-                  delta=-0.25, interval=[-0.5, -0.05], direction="better")
-    return dict(top1=up, first_screen=copy.deepcopy(up), extra_per_100=cost,
-                unconverted=down, harm_after_training=harm, repeat_need=repeat)
+def faster(count, x=0, y=1):
+    a, b = ((16+i)*1_000_000 for i in (x, y))
+    return improved(latency(a, count), latency(b, count), a-b)
+
+
+def quality_metrics(x, y, stage):
+    # Arm 0 to 3 loses more previously correct probes and misses more
+    # previously incorrect probes. Each arm has one set of observations.
+    def side(i):
+        def rate(n, d=10, scale=1):
+            return dict(numerator=n, denominator=d, rate=scale*n/d)
+        cold = 7-i
+        hit = 9 if stage == "teach" else cold
+        data = {}
+        if stage not in ("cold", "teach"):
+            data.update(harm_after_training=rate(i, cold), repeat_need=rate(2+i, 10-cold))
+            hit = 10-i-(2+i)
+        cost = 1 if stage == "teach" else i+1
+        data.update(top1=rate(hit), first_screen=rate(hit+1), unconverted=rate(cost),
+                    extra_per_100=rate(cost, 100, 100))
+        return data
+    a, b = side(x), side(y)
+    return {k: improved(a[k], b[k], a[k]["rate"]-b[k]["rate"]) for k in a}
 
 
 def release_fixture():
@@ -238,7 +242,7 @@ def release_fixture():
                             "bad_delete", "suffix_only", "private_ipc", "sensitive_learning",
                             "unverified_learning", "duplicate_learning", "unsafe_replay"), 0)
     safety.update(cancelled_presses=0, cancellation_cases=0, cancellations=[])
-    baseline = dict(identity=pins, plans={})
+    baseline = dict(identity=pins, plans=dict(applications=[], presentation=[]))
     report = dict(identity=copy.deepcopy(pins), checks=checks, safety=safety,
                   fixed=dict(mock=[10, 8], librime=[10, 8]),
                   internal=dict(warmup=3, rounds=30, startup_ns=123, restart_ns=67,
@@ -248,31 +252,41 @@ def release_fixture():
                   human=dict(paired=True, randomized=True, blind=True, completion=True,
                              operations=True, candidate=3, reference=2, tied=1, trials=6),
                   applications=[], presentation=[], arms=[], comparisons=[])
-    for app in ("gtk", "chromium", "electron", "terminal"):
+    for app in ("gtk", "chromium", "electron", "terminal", "controlled"):
         for mode in ("stream_replace", "preedit_popup"):
+            planned = dict(app=app, mode=mode, unknown=0, sensitive=0)
             row = dict(app=app, mode=mode, platform="hyprland", edit=True, focus=True,
                        offline=True, reconnect=True, rollback=True, private_local=True,
-                       violations=[])
+                       unknown_local=0, sensitive_local=0, violations=[])
             if app == "terminal":
-                row.update(echo_local=True, no_echo_local=True)
+                planned.update(echo=1, no_echo=1, scheduled=2)
+                row.update(echo_local=1, no_echo_local=1)
+            elif app == "controlled":
+                planned.update(unknown=1, sensitive=2, scheduled=3)
+                row.update(unknown_local=1, sensitive_local=2)
             else:
-                row.update(ordinary=2, confirmed=2, temporary=0, unconfirmed=0, raw=0)
+                planned.update(ordinary=2, sensitive=1, scheduled=3)
+                row.update(ordinary=2, confirmed=2, temporary=0, unconfirmed=0, raw=0,
+                           sensitive_local=1)
+            baseline["plans"]["applications"].append(planned)
             report["applications"].append(row)
-        if app != "terminal":
+        if app not in ("terminal", "controlled"):
             for endpoint in ("stream_raw", "stream_final", "preedit_candidate"):
+                baseline["plans"]["presentation"].append(dict(
+                    app=app, endpoint=endpoint, observations_per_pass=10, families=10))
                 report["presentation"].append(dict(
                     platform="hyprland", app=app, endpoint=endpoint, physical=True,
                     source="presentation", matched=True, missing=0, warmup=3,
-                    rounds=30, families=10, **faster(30)))
+                    rounds=30, families=10, **faster(300)))
     for phase in ("quality", "timing"):
         timing = phase == "timing"
         steps = [("cold", 0), ("teach", 1), ("trained", 1),
                  ("switch", 1), ("restart", 1)]
         strata = [dict(group="mining", variant="novel", stage=stage, step=step,
-                       schedule=schedule, count=10, families=10)
+                       schedule=schedule, count=10, families=10, expected_updates_per_pass=20)
                   for stage, step in steps for schedule in ("varied", "repeat")]
         expected = dict(rows=100, teach=20, probes=80, bypassed=0,
-                        observations=2400 if timing else 80, basic_keys_per_pass=300)
+                        observations=2400 if timing else 80, basic_keys_per_pass=240)
         plan = dict(strata=strata, expected=expected, order_sha256="d"*64, manifests={})
         baseline["plans"][phase] = plan
         for mode in ("stream_replace", "preedit_popup"):
@@ -291,6 +305,7 @@ def release_fixture():
                 plan["manifests"][mode+"/"+name] = sha
                 report["arms"].append(dict(
                     mode=mode, phase=phase, learning=treatment, requested=backend,
+                    librime_version=None if native else "1.18",
                     identity=copy.deepcopy(identity), manifest_sha256=sha, order_sha256="d"*64,
                     suite_sha256=pins[phase+"_suite"], status="validated", exit_code=0,
                     fatal_safety=None, safety_failures=0, seed=1, execution="serial",
@@ -308,20 +323,20 @@ def release_fixture():
             ]:
                 groups = []
                 schedule = x == y
+                rank = ["native_auto", "native_explicit", "native_off", "rime_off"]
+                i, j = rank.index(x), rank.index(y)
                 for st in strata:
                     if st["stage"] == "teach" and (timing or schedule):
                         continue
                     if schedule and st["schedule"] != "varied":
                         continue
-                    metrics = (dict(first_ns=faster(300), update_ns=faster(600),
-                                    sequence_ns=faster(300), boundary_ns=faster(300))
-                               if timing else quality_metrics())
-                    if not timing and st["stage"] in ("trained", "switch", "restart"):
-                        metrics["top1"].update(reference=dict(numerator=5, denominator=10,
-                                                              rate=0.5), delta=0.3)
+                    metrics = (dict(first_ns=faster(300, i, j), update_ns=faster(600, i, j),
+                                    sequence_ns=faster(300, i, j), boundary_ns=faster(300, i, j))
+                               if timing else quality_metrics(i, j, st["stage"]))
                     g = dict(st, equal_training=not schedule, unequal_histories=0,
                              comparison="intended_treatment", safety_failures=[0, 0],
                              metrics=metrics)
+                    del g["expected_updates_per_pass"]
                     if schedule:
                         g["schedule"] = "varied_vs_repeat"
                     groups.append(g)
@@ -389,6 +404,13 @@ class GateTests(unittest.TestCase):
         self.report["safety"]["cancellations"] = []
         self.assertEqual(self.gate(self.report), "fail")
 
+    def test_either_cancellation_total_requires_proof_even_if_partial(self):
+        for field in ("cancellation_cases", "cancelled_presses"):
+            self.assertEqual(self.gate({"safety": {field: 1}}), "fail")
+            self.assertEqual(c.evaluate_gate(None, {"safety": {field: 1}}), "fail")
+            self.assertEqual(self.gate({"applications": [{field: 1, "cancellations": []}]}),
+                             "fail")
+
     def test_critical_missing_or_malformed_evidence(self):
         for field in self.report:
             with self.subTest(field=field):
@@ -412,7 +434,25 @@ class GateTests(unittest.TestCase):
             report = copy.deepcopy(self.report)
             report["applications"][2].update(change)
             self.assertEqual(self.gate(report), "hold")
-        self.report["applications"][-1]["no_echo_local"] = False
+        self.report["applications"][7]["no_echo_local"] = False
+        self.assertEqual(self.gate(self.report), "hold")
+
+    def test_private_counts_are_separate_and_independently_planned(self):
+        for index, change in [(0, dict(ordinary=1, confirmed=1)),
+                              (0, dict(sensitive_local=0, unknown_local=1)),
+                              (0, dict(sensitive_local=True)),
+                              (8, dict(unknown_local=0, sensitive_local=3)),
+                              (8, dict(unknown_local=None))]:
+            with self.subTest(index=index, change=change):
+                report = copy.deepcopy(self.report)
+                report["applications"][index].update(change)
+                self.assertEqual(self.gate(report), "hold")
+        self.baseline["plans"]["applications"][0]["scheduled"] += 1
+        self.assertEqual(self.gate(self.report), "hold")
+
+    def test_zero_unknown_coverage_cannot_pass(self):
+        self.baseline["plans"]["applications"][8].update(unknown=0, scheduled=2)
+        self.report["applications"][8]["unknown_local"] = 0
         self.assertEqual(self.gate(self.report), "hold")
 
     def test_budgets_and_fixed_regressions(self):
@@ -425,7 +465,7 @@ class GateTests(unittest.TestCase):
         self.assertEqual(self.gate(self.report), "fail")
 
     def test_frame_target_is_distinct_from_paired_improvement(self):
-        candidate = latency(16_000_001)
+        candidate = latency(16_000_001, 300)
         self.report["presentation"][2].update(candidate=candidate, delta=-999_999)
         self.assertEqual(self.gate(self.report), "fail")
 
@@ -438,6 +478,62 @@ class GateTests(unittest.TestCase):
             self.assertEqual(self.gate(report), "hold")
         self.report["arms"][-1]["identity"]["backend"] = "mock"
         self.assertEqual(self.gate(self.report), "hold")
+
+    def test_observed_rime_version_required_on_each_arm(self):
+        for arm in self.report["arms"]:
+            if arm["requested"] == "rime":
+                version = arm.pop("librime_version")
+                self.assertEqual(self.gate(self.report), "hold")
+                arm["librime_version"] = "stale"
+                self.assertEqual(self.gate(self.report), "hold")
+                arm["librime_version"] = version
+
+    def test_reused_arm_must_have_the_same_observations(self):
+        # All individual rate, direction and denominator checks still pass.
+        g = self.report["comparisons"][1]["groups"][0]
+        g["metrics"]["first_screen"].update(
+            candidate=dict(numerator=7, denominator=10, rate=0.7), delta=0.2,
+            interval=[0.1, 0.3])
+        self.assertEqual(self.gate(self.report), "hold")
+
+    def test_reused_arm_timing_and_schedule_consistency(self):
+        for pair, group, side in [(10, 0, "reference"), (14, 0, "candidate"),
+                                  (14, 2, "reference")]:
+            with self.subTest(pair=pair, group=group, side=side):
+                report = copy.deepcopy(self.report)
+                m = report["comparisons"][pair]["groups"][group]["metrics"]["first_ns"]
+                m[side]["p50"] -= 1
+                self.assertEqual(self.gate(report), "hold")
+
+    def test_cross_checks_exclude_pair_dependent_outcomes(self):
+        for i, pair in enumerate(self.report["comparisons"][:5]):
+            pair["groups"][0]["metrics"]["newly_wrong"] = dict(
+                candidate=dict(numerator=i, denominator=10, rate=i/10),
+                reference=dict(numerator=0, denominator=10, rate=0))
+        self.assertEqual(self.gate(self.report), "pass")
+
+    def test_different_missingness_on_opponent_does_not_change_arm_counts(self):
+        pairs = self.report["comparisons"]
+        known = dict(known_numerator=2, known_denominator=10)
+        for i in (0, 2, 3, 4):
+            pairs[i]["groups"][0]["metrics"]["target"] = dict(
+                candidate=dict(numerator=2, denominator=10, rate=0.2),
+                reference=dict(numerator=2, denominator=10, rate=0.2))
+        for pair in pairs[:4]:
+            pair["groups"][1]["metrics"]["target"] = copy.deepcopy(
+                pairs[4]["groups"][0]["metrics"]["target"])
+        pairs[1]["groups"][0]["metrics"]["target"] = dict(
+            candidate=known, reference=dict(known_numerator=0, known_denominator=0),
+            missing_candidate=0, missing_reference=10)
+        self.assertEqual(self.gate(self.report), "pass")
+        known["known_numerator"] = 1
+        self.assertEqual(self.gate(self.report), "hold")
+
+    def test_malformed_observation_maps_hold(self):
+        for name in ("metrics", "histograms", "base_membership"):
+            report = copy.deepcopy(self.report)
+            report["comparisons"][0]["groups"][0][name] = None
+            self.assertEqual(self.gate(report), "hold")
 
     def test_missing_duplicate_or_conditioned_comparisons(self):
         for field in ("arms", "applications", "presentation", "comparisons"):
@@ -462,8 +558,11 @@ class GateTests(unittest.TestCase):
 
     def test_paired_regression_overrides_pooled_success(self):
         m = self.report["comparisons"][1]["groups"][0]["metrics"]["unconverted"]
-        m.update(candidate=m["reference"], reference=m["candidate"], delta=0.1,
+        m.update(reference=dict(numerator=2, denominator=10, rate=0.2), delta=0.1,
                  interval=[0.05, 0.2], direction="worse")
+        self.assertEqual(self.gate(self.report), "fail")
+        group = self.report["comparisons"][1]["groups"][0]
+        group.update(templates=4, by_template=copy.deepcopy(group["metrics"]))
         self.assertEqual(self.gate(self.report), "fail")
 
     def test_metric_integrity_and_uncertainty(self):
@@ -489,6 +588,22 @@ class GateTests(unittest.TestCase):
         for pair in self.report["comparisons"]:
             if pair["phase"] == "timing":
                 pair["groups"][0]["metrics"]["update_ns"] = faster(301)
+        self.assertEqual(self.gate(self.report), "hold")
+
+    def test_equal_truncation_of_both_timing_arms(self):
+        # Remove one key from all arms of one stratum, including schedule pairs.
+        for pair in self.report["comparisons"][10:15]:
+            metric = pair["groups"][0]["metrics"]["update_ns"]
+            for side in ("candidate", "reference"):
+                metric[side]["count"] -= 30
+        self.assertEqual(self.gate(self.report), "hold")
+
+    def test_independent_timing_plan_matches_basic_key_count(self):
+        self.baseline["plans"]["timing"]["strata"][0]["expected_updates_per_pass"] -= 1
+        self.assertEqual(self.gate(self.report), "hold")
+
+    def test_equal_truncation_of_both_physical_frame_series(self):
+        self.report["presentation"][0].update(faster(270))
         self.assertEqual(self.gate(self.report), "hold")
 
     def test_partial_cost_and_missing_timing(self):

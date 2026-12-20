@@ -556,8 +556,8 @@ def _unsafe(value):
                     or item.get("safety") == "protected_mismatch"
                     or isinstance(item.get("violations"), list) and item["violations"]):
                 return True
-            cancelled = item.get("cancelled_presses")
-            if (type(cancelled) is int and cancelled > 0) or item.get("cancellations"):
+            totals = (item.get("cancelled_presses"), item.get("cancellation_cases"))
+            if any(type(n) is int and n > 0 for n in totals) or item.get("cancellations"):
                 try:
                     _cancellations(item)
                 except (ValueError, KeyError, TypeError):
@@ -592,9 +592,7 @@ def _paired(metric, name, count):
         require(integer(metric.get("missing_" + side, 0)) == 0, "partial comparison")
     if name.endswith("_ns"):
         delta = _latency(a, count) - _latency(b, count)
-        require(a["count"] == b["count"] and
-                (a["count"] % 30 == 0 if name == "update_ns" else a["count"] == count),
-                "unpaired timing")
+        require(a["count"] == b["count"] == count, "unpaired timing")
     else:
         for side in (a, b):
             n = integer(side["numerator"])
@@ -643,6 +641,8 @@ def _arm(arm, plan, pins, name):
                  deployment=None if native else pins["rime_deployment"])
     require(arm["identity"] == ident and arm["identity"]["release"] is True
             and arm["suite_sha256"] == pins[phase+"_suite"], "wrong backend or deployment")
+    if not native:
+        require(arm["librime_version"] == pins["librime_version"], "wrong librime version")
     for field, pin in [("order_sha256", plan["order_sha256"]),
                        ("manifest_sha256", plan["manifests"][mode+"/"+name])]:
         digest(pin)
@@ -671,28 +671,55 @@ def _arm(arm, plan, pins, name):
 STRATUM = ("group", "variant", "stage", "step", "schedule")
 
 
-def _strata(plan, phase, schedules):
+def _strata(plan, phase):
     result = {}
     for k, row in _index(plan["strata"], *STRATUM).items():
         group, variant, stage, step, arm = k
         require(group and variant and stage in ("cold", "teach", "trained", "switch", "restart")
                 and arm in ("standard", "varied", "repeat"), "invalid group")
         integer(step)
-        if group == "sensitive" or stage == "teach" and (schedules or phase == "timing"):
+        if group == "sensitive" or stage == "teach" and phase == "timing":
             continue
-        if schedules:
-            if arm != "varied":
-                continue
-            k = k[:-1] + ("varied_vs_repeat",)
-        result[k] = (integer(row["count"], 1), integer(row["families"], 1))
-    if not schedules:
-        e = plan["expected"]
-        require(sum(n for n, _ in result.values()) ==
-                e["probes"] + (e["teach"] if phase == "quality" else 0), "incomplete plan")
+        n = integer(row["count"], 1)
+        updates = integer(row["expected_updates_per_pass"], n) if phase == "timing" else None
+        result[k] = (n, integer(row["families"], 1), updates)
+    e = plan["expected"]
+    require(sum(n for n, _, _ in result.values()) ==
+            e["probes"] + (e["teach"] if phase == "quality" else 0), "incomplete plan")
+    if phase == "timing":
+        # One boundary per probe. The manifest pins every other key by stratum.
+        require(sum(n + updates for n, _, updates in result.values()) == e["basic_keys_per_pass"],
+                "incomplete update registration")
     return result
 
 
-def _comparison(pair, identities, plan, pins, x, y):
+def _observations(group, side):
+    """Only arm-local observations are reusable across different opponents."""
+    def fields(mapping):
+        require(isinstance(mapping, dict), "invalid arm observations")
+        return mapping.items()
+
+    metrics = {}
+    for name, metric in fields(group["metrics"]):
+        if name == "newly_wrong":  # Conditional on this comparison's reference.
+            continue
+        value = metric[side]
+        if not name.endswith("_ns"):
+            # rate() emits known counts for BOTH arms when either has a missing
+            # value. Compare the same counts even if only the opponent changed.
+            prefix = "known_" if "known_numerator" in value else ""
+            value = (integer(value[prefix+"numerator"]), integer(value[prefix+"denominator"]),
+                     integer(metric.get("missing_"+side, 0)))
+        metrics[name] = value
+    membership = {
+        backend: {label: (row["count"], row[side+"_correct"]) for label, row in fields(buckets)}
+        for backend, buckets in fields(group.get("base_membership", {}))
+    }
+    histograms = {name: pair[side] for name, pair in fields(group.get("histograms", {}))}
+    return metrics, membership, histograms
+
+
+def _comparison(pair, identities, plan, pins, x, y, strata, seen):
     phase = pair["phase"]
     schedules = x == y
     require(pair["candidate"] == identities[x] and pair["reference"] == identities[y]
@@ -704,7 +731,12 @@ def _comparison(pair, identities, plan, pins, x, y):
             and integer(pair["bypassed"]) == (0 if schedules else plan["expected"]["bypassed"])
             and [integer(n) for n in pair["safety_failures"]] == [0, 0],
             "incompatible paired results")
-    planned = _strata(plan, phase, schedules)
+    planned = strata
+    if schedules:
+        planned = {k[:-1]+("varied_vs_repeat",): v for k, v in strata.items()
+                   if k[-1] == "varied" and k[2] != "teach"}
+        require(planned == {k[:-1]+("varied_vs_repeat",): v for k, v in strata.items()
+                            if k[-1] == "repeat" and k[2] != "teach"}, "unpaired schedules")
     observed = _index(pair["groups"], *STRATUM)
     require(planned.keys() == observed.keys(), "missing paired groups")
     require(pair["equal_training"] is (not schedules), "unmatched training histories")
@@ -712,7 +744,7 @@ def _comparison(pair, identities, plan, pins, x, y):
     transfer = False
     for key, g in observed.items():
         group, variant, stage, step, _ = key
-        n, families = planned[key]
+        n, families, updates = planned[key]
         require(integer(g["step"]) == step and integer(g["count"]) == n
                 and integer(g["families"]) == families <= n
                 and g["comparison"] == "intended_treatment"
@@ -720,6 +752,15 @@ def _comparison(pair, identities, plan, pins, x, y):
                 and g["equal_training"] is (not schedules)
                 and integer(g["unequal_histories"]) <= (n if schedules else 0),
                 "unpaired observations")
+        for side, name, schedule in (("candidate", x, "varied"), ("reference", y, "repeat")):
+            arm_key = (name, key[:-1]+(schedule,) if schedules else key)
+            values = _observations(g, side)
+            require(seen.setdefault(arm_key, values) == values, "inconsistent reused arm")
+            if phase == "timing":
+                for metric in ("first_ns", "update_ns", "boundary_ns", "sequence_ns"):
+                    expected = updates if metric == "update_ns" else n
+                    require(integer(g["metrics"][metric][side]["count"]) == expected*pair["rounds"],
+                            "wrong timing population")
         # These controls are retained for safety/coverage, outside the
         # unseen-transfer estimand. The schedule contrast is diagnostic.
         if schedules or stage == "teach" or variant == "recall" or group in ("protected", "no_echo"):
@@ -745,16 +786,17 @@ def _comparison(pair, identities, plan, pins, x, y):
                             == n - g["metrics"]["top1"][side]["numerator"],
                             "inconsistent transfer populations")
         for name in metrics:
-            sample_count = n * (pair["rounds"] or 1)
-            worse |= _paired(g["metrics"][name], name, sample_count)
+            sample_count = (updates if name == "update_ns" else n) * (pair["rounds"] or 1)
+            regression = _paired(g["metrics"][name], name, sample_count)
+            worse |= regression
             if "by_template" in g or "templates" in g:
                 require(integer(g["templates"], 2) <= n, "insufficient template coverage")
                 alternate = g["by_template"][name]
                 require(all(alternate[k] == g["metrics"][name][k]
                             for k in ("candidate", "reference")), "template population drift")
                 # This is a sensitivity check using the same observations.
-                require(not _paired(alternate, name, sample_count),
-                        "template sensitivity does not support release")
+                require(_paired(alternate, name, sample_count) == regression,
+                        "template sensitivity disagrees")
     require(transfer or schedules, "no transfer cases")
     return worse
 
@@ -766,46 +808,74 @@ def _paired_results(report, baseline):
     worse = False
     for phase in PHASES:
         plan = baseline["plans"][phase]
+        strata = _strata(plan, phase)
         for mode in MODES:
             identities = {}
+            seen = {}
             for name in ("native_auto", "native_explicit", "native_off", "rime_off"):
                 arm = arms[(phase, mode, *name.split("_"))]
                 identities[name] = _arm(arm, plan, baseline["identity"], name)
             for contrast, (x, y) in CONTRASTS.items():
                 worse |= _comparison(pairs[phase, mode, contrast], identities, plan,
-                                     baseline["identity"], x, y)
+                                     baseline["identity"], x, y, strata, seen)
     return worse
 
 
-def _platform(report, platform):
+def _platform(report, platform, plans):
     apps = ("gtk", "chromium", "electron")
     cases = _index(report["applications"], "app", "mode")
-    require(set(cases) == {(a, m) for a in (*apps, "terminal") for m in MODES},
+    scheduled = _index(plans["applications"], "app", "mode")
+    required = {(a, m) for a in (*apps, "terminal") for m in MODES}
+    controls = {("controlled", mode) for mode in MODES}
+    require(cases.keys() == scheduled.keys() and required <= cases.keys() <= required | controls,
             "incomplete application coverage")
-    for (app, _), row in cases.items():
+    verified = set()
+    for (app, mode), row in cases.items():
+        plan = scheduled[app, mode]
         require(row["platform"] == platform and row["violations"] == []
-                and all(row[k] is True for k in ("edit", "focus", "offline", "reconnect",
-                                                 "rollback", "private_local")), "application gap")
+                and row["private_local"] is True, "application gap")
+        total = 0
+        # Controlled probes cover otherwise unobservable field classifications.
+        # They cannot stand in for a real application or a successful conversion.
+        for field in ("unknown", "sensitive"):
+            local = integer(row[field+"_local"])
+            require(local == integer(plan[field]), "incomplete local bypass")
+            total += local
+            if local:
+                verified.add((mode, field))
+        if app != "controlled":
+            require(all(row[k] is True for k in ("edit", "focus", "offline", "reconnect",
+                                                  "rollback")), "application gap")
         if app == "terminal":
-            require(row["echo_local"] is True and row["no_echo_local"] is True,
-                    "terminal purpose must stay local")
-        else:
-            require(integer(row["ordinary"], 1) == integer(row["confirmed"])
+            for field in ("echo", "no_echo"):
+                require(integer(row[field+"_local"]) == integer(plan[field], 1),
+                        "terminal purpose must stay local")
+                total += plan[field]
+        elif app != "controlled":
+            require(integer(plan["ordinary"], 1) == integer(row["ordinary"])
+                    == integer(row["confirmed"])
                     and all(integer(row[k]) == 0 for k in ("raw", "temporary", "unconfirmed")),
                     "unconfirmed conversion")
+            total += row["ordinary"]
+        require(total == integer(plan["scheduled"], 1), "application case count mismatch")
+    require(len(verified) == len(MODES)*2, "missing private field coverage")
 
     frames = _index(report["presentation"], "app", "endpoint")
+    frame_plan = _index(plans["presentation"], "app", "endpoint")
     endpoints = ("stream_raw", "stream_final", "preedit_candidate")
-    require(set(frames) == {(a, e) for a in apps for e in endpoints}, "missing presentation")
+    require(frame_plan.keys() == frames.keys() == {(a, e) for a in apps for e in endpoints},
+            "missing presentation")
     worse = False
-    for (_, endpoint), row in frames.items():
+    for (app, endpoint), row in frames.items():
+        plan = frame_plan[app, endpoint]
+        observations = integer(plan["observations_per_pass"], 2)
         require(row["platform"] == platform and row["physical"] is True
                 and row["source"] in ("presentation", "video") and row["matched"] is True
                 and integer(row["missing"]) == 0 and integer(row["warmup"]) == 3
                 and integer(row["rounds"]) == 30
-                and integer(row["candidate"]["count"], 30) >= integer(row["families"], 2),
+                and integer(row["families"]) == integer(plan["families"], 2) <= observations,
                 "unverified frame timing")
-        worse |= _paired(row, "presentation_ns", row["candidate"]["count"])
+        worse |= _paired(row, "presentation_ns", observations*row["rounds"])
         if endpoint == "preedit_candidate":
             worse |= row["candidate"]["p95"] > 16_000_000
     return worse
@@ -847,7 +917,7 @@ def evaluate_gate(report: dict, baseline: dict) -> str:
         for name, limit in (("update", 1_000_000), ("ordinary", 5_000_000),
                             ("long", 15_000_000), ("personal", 500_000)):
             worse |= _latency(times[name]) > limit
-        worse |= _platform(report, baseline["identity"]["platform"])
+        worse |= _platform(report, baseline["identity"]["platform"], baseline["plans"])
         worse |= _paired_results(report, baseline)
         trial = report["human"]
         require(all(trial[k] is True for k in ("blind", "paired", "randomized",
