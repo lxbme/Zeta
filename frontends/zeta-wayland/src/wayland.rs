@@ -60,6 +60,15 @@ struct PendingImState {
 }
 
 impl PendingImState {
+    fn unsafe_cursor(&self) -> bool {
+        self.has_surrounding
+            && !delivery::safe_cursor(
+                &self.surrounding_text,
+                self.surrounding_cursor,
+                self.surrounding_anchor,
+            )
+    }
+
     // The protocol counts bytes. Never ask the client to erase an unconfirmed
     // range, a selection, or part of a multi-byte character.
     fn delete_bytes(&self, before: Option<&str>, chars: usize) -> Option<u32> {
@@ -94,6 +103,12 @@ struct RepeatState {
     interval: Duration,
 }
 
+struct GrabEvent {
+    target: u64,
+    restricted: bool,
+    event: zwp_input_method_keyboard_grab_v2::Event,
+}
+
 pub struct WaylandImeState {
     pub conn: Connection,
     pub session_id: String,
@@ -120,7 +135,7 @@ pub struct WaylandImeState {
 
     // Double-buffered input-method-v2 state
     im_queue: Option<wayland_client::EventQueue<Self>>,
-    keyboard_events: VecDeque<(u64, zwp_input_method_keyboard_grab_v2::Event)>,
+    keyboard_events: VecDeque<GrabEvent>,
     focus_epoch: u64,
     // A cursor move invalidates evidence. Only a different target invalidates
     // the physical press itself, including the original boundary key.
@@ -560,8 +575,12 @@ impl WaylandImeState {
     }
 
     fn change_target(&mut self) {
-        self.focus_epoch = self.focus_epoch.wrapping_add(1);
+        self.reset_context();
         self.target_epoch = self.focus_epoch;
+    }
+
+    fn reset_context(&mut self) {
+        self.focus_epoch = self.focus_epoch.wrapping_add(1);
         if let Some(receipt) = self.delivery.change_focus(self.focus_epoch) {
             self.client.queue_receipt(receipt);
         }
@@ -573,16 +592,22 @@ impl WaylandImeState {
         self.hide_popup();
     }
 
+    fn restricted(&self) -> bool {
+        self.is_password || self.is_address || self.pending.is_password || self.pending.is_address
+    }
+
     /// Wayland exposes no handle for delivering a delayed key to a widget
     /// which has lost focus. Never send it (or its release) to a new widget.
-    fn check_target(&mut self, target: u64, keycode: u32, edit: Option<&EditReply>) -> bool {
+    fn check_target(
+        &mut self,
+        target: u64,
+        time: u32,
+        keycode: u32,
+        edit: Option<&EditReply>,
+    ) -> bool {
         self.dispatch_im(true);
-        if self.target_epoch == target
-            && self.active
-            && !self.is_password
-            && !self.is_address
-            && !self.should_exit
-        {
+        let same_widget = self.target_epoch == target && self.active && !self.should_exit;
+        if same_widget && !self.restricted() {
             return true;
         }
         if let Some(edit) = edit
@@ -591,7 +616,11 @@ impl WaylandImeState {
             self.client
                 .queue_receipt(self.delivery.reject(edit.id.clone()));
         }
-        if self.target_epoch != target {
+        if same_widget {
+            // The widget just switched to a private or address mode. Its
+            // physical press still belongs here, but cannot go through IME.
+            self.forward_app_press(time, keycode);
+        } else if self.target_epoch != target {
             self.cancel_press(keycode);
         } else {
             // Transport failures are not confirmed focus-loss cancellations.
@@ -665,15 +694,20 @@ impl WaylandImeState {
         status
     }
 
-    /// When negotiation fails, forward exactly once. Never let a reconnected
-    /// daemon see just the end of a word started during an outage.
-    fn bypass_key(&mut self, key: &KeyEvent, time: u32, evdev_key: u32) {
-        self.last_revision = u64::MAX;
-        self.hide_popup();
+    /// Only the raw letters already consumed by this widget are restored.
+    /// Do not submit a conversion, delete text or request learning feedback.
+    fn flush_raw_preedit(&mut self) {
         if self.has_active_preedit {
             let raw = std::mem::take(&mut self.preedit_text);
             self.apply_delete_and_commit(0, &raw, None);
         }
+    }
+
+    /// Forward the actual press once and keep a bypassed word together.
+    fn bypass_key(&mut self, key: &KeyEvent, time: u32, evdev_key: u32) {
+        self.last_revision = u64::MAX;
+        self.hide_popup();
+        self.flush_raw_preedit();
         if !self.bypass_word {
             // The lost reply may have changed the remote composition. A
             // later successful request must not resume that stale buffer.
@@ -696,7 +730,7 @@ impl WaylandImeState {
         qh: &QueueHandle<Self>,
     ) {
         // When no text input field is focused, or compositor hasn't activated us, pass straight through
-        if !self.active || self.is_address || self.is_password || self.pending.is_password {
+        if !self.active || self.restricted() {
             self.forward_app_press(time, evdev_key);
             return;
         }
@@ -710,7 +744,7 @@ impl WaylandImeState {
 
         let key = KeyEvent::special(keyval, self.current_modifiers());
         let target = self.target_epoch;
-        if self.bypass_word {
+        if self.bypass_word || self.pending.unsafe_cursor() {
             self.bypass_key(&key, time, evdev_key);
             return;
         }
@@ -723,7 +757,7 @@ impl WaylandImeState {
         if self.delivery.deadline().is_some() || (boundary && self.delivery.has_predictions()) {
             let deadline = Instant::now() + Duration::from_millis(3);
             loop {
-                if !self.check_target(target, evdev_key, None) {
+                if !self.check_target(target, time, evdev_key, None) {
                     return;
                 }
                 if !(self.delivery.deadline().is_some()
@@ -735,6 +769,10 @@ impl WaylandImeState {
                 std::thread::sleep(Duration::from_micros(150));
             }
             self.finish_uncertain("new key before confirmation");
+            if self.bypass_word || self.pending.unsafe_cursor() {
+                self.bypass_key(&key, time, evdev_key);
+                return;
+            }
         }
 
         let evidence = self.delivery.evidence(self.chromium_client);
@@ -746,13 +784,20 @@ impl WaylandImeState {
         );
         // Includes pass-through, preedit and transport failure. All of these
         // used to be able to forward an old field's key after a slow reply.
-        if !self.check_target(target, evdev_key, reply.as_ref()) {
+        if !self.check_target(target, time, evdev_key, reply.as_ref()) {
             return;
         }
         let Some(edit) = reply else {
             self.bypass_key(&key, time, evdev_key);
             return;
         };
+        if edit.id.focus_epoch != self.focus_epoch || self.pending.unsafe_cursor() {
+            if matches!(edit.action, EngineAction::Commit { .. }) {
+                self.client.queue_receipt(self.delivery.reject(edit.id));
+            }
+            self.bypass_key(&key, time, evdev_key);
+            return;
+        }
         self.chromium_client = edit.chromium_client;
         self.last_revision = u64::MAX;
         if edit.preserved_boundary {
@@ -762,9 +807,7 @@ impl WaylandImeState {
             match self.deliver(&edit, &evidence) {
                 SendStatus::Rejected => {
                     self.client.queue_receipt(self.delivery.reject(edit.id));
-                    self.hide_popup();
-                    self.delivery.forward(&key);
-                    self.forward_app_press(time, evdev_key);
+                    self.bypass_key(&key, time, evdev_key);
                     return;
                 }
                 SendStatus::Duplicate | SendStatus::Unknown => {
@@ -1145,7 +1188,10 @@ impl Dispatch<ZwpInputMethodV2, ()> for WaylandImeState {
                 let changed_type = state.is_address != state.pending.is_address
                     || state.is_password != state.pending.is_password;
                 if changed_type && was_active && !activated && state.pending.active {
-                    state.change_target();
+                    // Same widget. Finish only its existing local raw preview,
+                    // then forget the previous context before accepting keys.
+                    state.flush_raw_preedit();
+                    state.reset_context();
                 }
                 state.active = state.pending.active;
                 state.is_address = state.pending.is_address;
@@ -1171,6 +1217,7 @@ impl Dispatch<ZwpInputMethodV2, ()> for WaylandImeState {
                         // without lifting a fallback in the same field.
                         state.focus_epoch = epoch;
                         state.last_revision = u64::MAX;
+                        state.bypass_word |= state.has_active_preedit;
                         state.hide_popup();
                     }
                 }
@@ -1220,22 +1267,37 @@ impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for WaylandImeState {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        state.keyboard_events.push_back((state.target_epoch, event));
+        state.keyboard_events.push_back(GrabEvent {
+            target: state.target_epoch,
+            restricted: state.restricted(),
+            event,
+        });
     }
 }
 
 impl WaylandImeState {
     fn drain_keyboard(&mut self, qh: &QueueHandle<Self>) {
-        while let Some((target, event)) = self.keyboard_events.pop_front() {
-            if target != self.target_epoch
-                && let zwp_input_method_keyboard_grab_v2::Event::Key {
-                    key,
-                    state: WEnum::Value(KeyState::Pressed),
-                    ..
-                } = event
+        while let Some(GrabEvent {
+            target,
+            restricted,
+            event,
+        }) = self.keyboard_events.pop_front()
+        {
+            if let zwp_input_method_keyboard_grab_v2::Event::Key {
+                time,
+                key,
+                state: WEnum::Value(KeyState::Pressed),
+                ..
+            } = event
             {
-                self.cancel_press(key);
-                continue;
+                if target != self.target_epoch {
+                    self.cancel_press(key);
+                    continue;
+                }
+                if restricted || self.restricted() {
+                    self.forward_app_press(time, key);
+                    continue;
+                }
             }
             self.handle_grab_event(event, qh);
         }

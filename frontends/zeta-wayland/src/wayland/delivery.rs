@@ -18,12 +18,17 @@ pub(super) struct Echo {
     pub anchor: usize,
 }
 
+pub(super) fn safe_cursor(text: &str, cursor: usize, anchor: usize) -> bool {
+    cursor == anchor
+        && text.is_char_boundary(cursor)
+        && GraphemeCursor::new(cursor, text.len(), true).is_boundary(text, 0) == Ok(true)
+}
+
 pub(super) fn delete_bytes(text: &str, cursor: usize, anchor: usize, chars: usize) -> Option<u32> {
     let before = text.get(..cursor)?;
     let (start, _) = before.char_indices().rev().nth(chars.checked_sub(1)?)?;
     // A scalar boundary can still split an accent or a ZWJ emoji.
-    let boundary = |i| GraphemeCursor::new(i, text.len(), true).is_boundary(text, 0) == Ok(true);
-    if cursor != anchor || !boundary(start) || !boundary(cursor) {
+    if !safe_cursor(text, start, start) || !safe_cursor(text, cursor, anchor) {
         return None;
     }
     (cursor - start).try_into().ok()
@@ -31,7 +36,7 @@ pub(super) fn delete_bytes(text: &str, cursor: usize, anchor: usize, chars: usiz
 
 impl Echo {
     fn before(&self) -> Option<&str> {
-        if self.cursor != self.anchor {
+        if !safe_cursor(&self.text, self.cursor, self.anchor) {
             return None;
         }
         self.text.get(..self.cursor)
@@ -86,6 +91,9 @@ struct Waiting {
 /// the application reports the exact same buffer and collapsed cursor.
 #[derive(Default)]
 pub(super) struct Delivery {
+    // A cursor change revokes permission to edit but a late rejection still
+    // applies to this widget until a new focus or privacy context starts.
+    context_start: u64,
     focus_epoch: u64,
     observed: Option<Echo>,
     predictions: VecDeque<Echo>,
@@ -101,6 +109,7 @@ impl Delivery {
     pub fn change_focus(&mut self, epoch: u64) -> Option<EditReceipt> {
         let pending = self.waiting.take();
         *self = Self {
+            context_start: epoch,
             focus_epoch: epoch,
             fallbacks: self.fallbacks,
             ..Self::default()
@@ -181,7 +190,7 @@ impl Delivery {
     }
 
     pub fn reject(&mut self, id: EditId) -> EditReceipt {
-        if id.focus_epoch == self.focus_epoch {
+        if (self.context_start..=self.focus_epoch).contains(&id.focus_epoch) {
             self.last = Some((id.daemon_epoch, id.op_seq));
             self.degrade("unverified range");
         }
@@ -385,6 +394,24 @@ mod tests {
         d.change_focus(1);
         d.observe(&echo(text));
         d
+    }
+
+    #[test]
+    fn delivery_stale_commit_in_same_widget_enables_temporary_preedit() {
+        let mut d = ready("ab");
+        let request = d.evidence(false);
+        let reply = edit(1, "", "你");
+        let mut moved = echo("ab");
+        moved.cursor = 1;
+        moved.anchor = 1;
+        d.observe(&moved);
+        assert_eq!(d.take_external_edit(), Some(2));
+        assert_eq!(d.plan(&reply, &request), DeliveryPlan::Reject);
+        assert_eq!(d.reject(reply.id.clone()).outcome, Outcome::Rejected);
+        assert!(d.evidence(false).request().temporary_preedit);
+        d.change_focus(3);
+        assert_eq!(d.reject(reply.id).outcome, Outcome::Rejected);
+        assert!(!d.evidence(false).request().temporary_preedit);
     }
 
     #[test]
