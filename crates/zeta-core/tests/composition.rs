@@ -287,3 +287,29 @@ fn legacy_reset_after_window_change_ignores_the_previous_fields_echo() {
         assert!(e.stream_word().is_empty());
     }
 }
+
+#[test]
+fn rejected_undo_shortcut_is_not_typed_text_or_a_boundary() {
+    let mut e = engine();
+    let mut config = e.config.clone();
+    config.shortcuts.undo_flip = "Ctrl+9".into();
+    e.apply_hot_reload(config, LEXICON.clone());
+    type_keys(&mut e, 1, RAW);
+    assert!(matches!(
+        e.process_verified_key(&KeyEvent::from_char(' '), 1, Some(RAW)),
+        EngineAction::Commit { text, .. } if text == "我们要做到"
+    ));
+    let undo = KeyEvent::special(
+        '9' as u32,
+        KeyModifiers {
+            ctrl: true,
+            ..Default::default()
+        },
+    );
+    assert!(matches!(
+        e.process_verified_key(&undo, 1, None),
+        EngineAction::PassThrough { .. }
+    ));
+    assert!(!e.preserved_boundary());
+    assert_eq!(e.ctx.line_buf.current_line(), "我们要做到");
+}

@@ -435,7 +435,10 @@ impl ZetaEngine {
         }
         let undo = self.preedit().is_empty() && self.undo_flip_combo.matches(event);
         let ascii = event.as_ascii_char();
-        let picker_choice = self.is_stream_picker_active()
+        // The picker declines Ctrl/Alt/Super chords. A configured shortcut
+        // must still verify its edit even if the same digit selects a prefix.
+        let picker_key = self.is_stream_picker_active() && !event.modifiers.has_non_shift();
+        let picker_choice = picker_key
             && (matches!(
                 event.keyval,
                 keysym::SPACE | keysym::RETURN | keysym::KP_ENTER
@@ -447,7 +450,7 @@ impl ZetaEngine {
             return false;
         }
         let edit_previous = self.stream_word().is_empty()
-            && self.is_stream_picker_active()
+            && picker_key
             && (picker_choice || ascii.is_some_and(|ch| ch.is_ascii_alphabetic()));
         if undo || edit_previous {
             let missing = self
@@ -507,7 +510,9 @@ impl ZetaEngine {
             self.last_commit_was_chinese = false;
             self.semantic_window.clear();
             self.pending_suggestion = None;
-            if let Some(ch) = event.as_ascii_char() {
+            if !event.modifiers.has_non_shift()
+                && let Some(ch) = event.as_ascii_char()
+            {
                 self.ctx.observe_passthrough_char(ch);
             }
             return EngineAction::PassThrough {

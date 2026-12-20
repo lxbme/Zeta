@@ -526,3 +526,51 @@ fn no_echo_picker_boundaries_request_fallback() {
         assert!(!e.preserved_boundary());
     }
 }
+
+#[test]
+fn modified_picker_digits_require_undo_evidence() {
+    let lexicon = Arc::new(EnglishLexicon::new_builtin());
+    for digit in ['9', '5'] {
+        for echo in [None, Some("旧文"), Some("林墨")] {
+            let (mut e, _) = engine(InputMode::StreamReplace);
+            let mut config = e.config.clone();
+            config.shortcuts.undo_flip = format!("Ctrl+{digit}");
+            e.apply_hot_reload(config, lexicon.clone());
+            type_raw(&mut e, "linmo");
+            assert!(matches!(
+                press(&mut e, keysym::SPACE),
+                EngineAction::Commit { text, .. } if text == "林墨"
+            ));
+            let choices = page(press(&mut e, keysym::TAB), "");
+            // Plain 9 is out of range and plain 5 selects a prefix.
+            assert!(choices.len() < 9);
+            assert_eq!(choices[4].raw_input, "lin");
+            let shortcut = KeyEvent::special(
+                digit as u32,
+                KeyModifiers {
+                    ctrl: true,
+                    ..Default::default()
+                },
+            );
+            let action = e.process_verified_key(&shortcut, 1, echo);
+            if echo == Some("林墨") {
+                assert!(
+                    matches!(
+                        &action,
+                        EngineAction::Commit { text, delete_before_chars: 2, is_undo_flip: true, .. }
+                            if text == "linmo"
+                    ),
+                    "{digit}: {action:?}"
+                );
+            } else {
+                assert!(
+                    matches!(action, EngineAction::PassThrough { .. }),
+                    "{digit}: {action:?}"
+                );
+                assert_eq!(e.ctx.line_buf.current_line(), "林墨");
+            }
+            assert!(!e.preserved_boundary());
+            assert!(e.recent_glossary(1).is_empty());
+        }
+    }
+}
