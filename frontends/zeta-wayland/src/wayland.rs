@@ -138,6 +138,7 @@ pub struct WaylandImeState {
 
     // Double-buffered input-method-v2 state
     im_queue: Option<wayland_client::EventQueue<Self>>,
+    sync_after_focus_request: bool,
     keyboard_events: VecDeque<GrabEvent>,
     focus_epoch: u64,
     // A cursor move invalidates evidence. Only a different target invalidates
@@ -197,6 +198,7 @@ impl WaylandImeState {
             grab: None,
             vk: None,
             im_queue: None,
+            sync_after_focus_request: false,
             keyboard_events: VecDeque::new(),
             focus_epoch: 0,
             target_epoch: 0,
@@ -427,27 +429,33 @@ impl WaylandImeState {
 
     pub fn dispatch_im(&mut self, sync: bool) -> bool {
         let Some(mut queue) = self.im_queue.take() else {
-            self.flush_deferred_raw();
+            // A nested call during dispatch cannot establish a fresh serial.
+            // Leave any pending raw text to the outermost synchronization.
             return self.active && !self.is_password && !self.is_address;
         };
         let epoch = self.focus_epoch;
-        let result = if sync {
+        let mut result = if sync {
             queue.roundtrip(self)
         } else {
             queue.dispatch_pending(self)
         };
-        // A privacy change can block on FocusIn while further Done or
-        // Deactivate events arrive. Synchronize again before the local flush.
-        let result = if result.is_ok() && self.deferred_raw.is_some() {
-            queue.roundtrip(self)
-        } else {
-            result
-        };
+        // A sync callback can arrive in the same read as a Done that blocks
+        // on the daemon. Each such pass needs a *new* sync before any text
+        // or queued press can use the current target and serial.
+        while result.is_ok()
+            && !self.should_exit
+            && std::mem::take(&mut self.sync_after_focus_request)
+        {
+            result = queue.roundtrip(self);
+        }
         let handle = queue.handle();
         self.im_queue = Some(queue);
         if let Err(err) = result {
             tracing::warn!(%err, "input method synchronization failed");
             self.should_exit = true;
+            return false;
+        }
+        if self.should_exit {
             return false;
         }
         if sync {
@@ -1277,6 +1285,7 @@ impl Dispatch<ZwpInputMethodV2, ()> for WaylandImeState {
 
                 if state.active && (activated || !was_active || changed_type) {
                     state.prepare_voice_popup();
+                    state.sync_after_focus_request = true;
                     let focus = state.client.request(&DaemonRequest::FocusIn {
                         session_id: state.session_id.clone(),
                         app_class: String::new(),
@@ -1293,6 +1302,7 @@ impl Dispatch<ZwpInputMethodV2, ()> for WaylandImeState {
                     state.has_active_preedit = false;
                     state.active_repeat = None;
                     state.hide_popup();
+                    state.sync_after_focus_request = true;
                     let _ = state.client.request(&DaemonRequest::Reset {
                         session_id: state.session_id.clone(),
                     });

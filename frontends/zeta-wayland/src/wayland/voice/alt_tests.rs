@@ -15,6 +15,27 @@ enum Event {
 }
 use Event::{Key, Mods};
 
+fn pack(words: &[u32]) -> Vec<u8> {
+    words.iter().flat_map(|n| n.to_ne_bytes()).collect()
+}
+
+fn im_event_code(name: &str) -> u32 {
+    ZwpInputMethodV2::interface()
+        .events
+        .iter()
+        .position(|e| e.name == name)
+        .unwrap() as u32
+}
+
+fn answer_sync(socket: &mut UnixStream, mut bytes: Vec<u8>) {
+    let mut sync = [0; 12];
+    socket.read_exact(&mut sync).unwrap();
+    assert_eq!(&sync[..8], &pack(&[1, 12 << 16]));
+    bytes.extend(&sync[8..]);
+    bytes.extend(pack(&[12 << 16, 0]));
+    socket.write_all(&bytes).unwrap();
+}
+
 struct Keyboard {
     ime: WaylandImeState,
     queue: Option<wayland_client::EventQueue<WaylandImeState>>,
@@ -83,46 +104,51 @@ impl Keyboard {
         self.im_event(zwp_input_method_v2::Event::Done);
     }
 
-    // Inject a genuine IM-v2 event during the sync immediately after IPC,
-    // before the delayed reply is allowed to touch the widget.
-    fn change_during_reply(&mut self, code: u32, text: &str, cursor: u32, anchor: u32) {
+    fn compositor(
+        &self,
+        run: impl FnOnce(&mut UnixStream) + Send + 'static,
+    ) -> std::thread::JoinHandle<()> {
         let mut socket = self.server.try_clone().unwrap();
         socket.set_nonblocking(false).unwrap();
         socket
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
+        std::thread::spawn(move || {
+            run(&mut socket);
+            socket.set_nonblocking(true).unwrap();
+        })
+    }
+
+    // Place each batch and its wl_callback.done in one read. A batch that
+    // blocks on the daemon cannot observe the next one without another sync.
+    fn sync_batches(&self, batches: Vec<Vec<u8>>) -> std::thread::JoinHandle<()> {
+        self.compositor(move |socket| {
+            for bytes in batches {
+                answer_sync(socket, bytes);
+            }
+        })
+    }
+
+    // Inject a genuine IM-v2 event during the sync immediately after IPC,
+    // before the delayed reply is allowed to touch the widget.
+    fn change_during_reply(&mut self, code: u32, text: &str, cursor: u32, anchor: u32) {
         let id = self.ime.im.as_ref().unwrap().id().protocol_id();
-        let event = |name| {
-            ZwpInputMethodV2::interface()
-                .events
-                .iter()
-                .position(|e| e.name == name)
-                .unwrap() as u32
-        };
         let mut bytes = vec![];
-        let pack = |nums: &[u32]| {
-            nums.iter()
-                .flat_map(|n| n.to_ne_bytes())
-                .collect::<Vec<_>>()
-        };
         let size = (text.len() + 1).next_multiple_of(4);
         bytes.extend(pack(&[
             id,
-            (((20 + size) as u32) << 16) | event("surrounding_text"),
+            (((20 + size) as u32) << 16) | im_event_code("surrounding_text"),
             (text.len() + 1) as u32,
         ]));
         bytes.extend(text.as_bytes());
         bytes.resize(12 + size, 0);
-        bytes.extend(pack(&[cursor, anchor, id, (8 << 16) | event("done")]));
-        let compositor = std::thread::spawn(move || {
-            let mut sync = [0; 12];
-            socket.read_exact(&mut sync).unwrap();
-            assert_eq!(&sync[..8], &pack(&[1, 12 << 16]));
-            bytes.extend(&sync[8..]);
-            bytes.extend(pack(&[12 << 16, 0]));
-            socket.write_all(&bytes).unwrap();
-            socket.set_nonblocking(true).unwrap();
-        });
+        bytes.extend(pack(&[
+            cursor,
+            anchor,
+            id,
+            (8 << 16) | im_event_code("done"),
+        ]));
+        let compositor = self.sync_batches(vec![bytes]);
         self.ime.im_queue = self.queue.take();
         self.key(code, Pressed);
         self.queue = self.ime.im_queue.take();
@@ -289,20 +315,28 @@ fn delivery_same_widget_privacy_change_preserves_queued_keys_without_ipc() {
 
 #[test]
 fn delivery_same_widget_private_transition_after_ipc_keeps_raw_and_press() {
-    use zwp_input_method_v2::Event::*;
     let mut kb = Keyboard::new();
     let target = kb.ime.target_epoch;
     kb.ime.queue_preedit("ni", 2);
     assert!(kb.events().is_empty());
     kb.im_requests.clear();
-    kb.im_event(ContentType {
-        hint: WEnum::Value(ContentHint::SensitiveData),
-        purpose: WEnum::Value(ContentPurpose::Normal),
-    });
-    kb.im_event(Done);
+    let id = kb.ime.im.as_ref().unwrap().id().protocol_id();
+    let compositor = kb.sync_batches(vec![
+        pack(&[
+            id,
+            (16 << 16) | im_event_code("content_type"),
+            ContentHint::SensitiveData.bits(),
+            ContentPurpose::Normal as u32,
+            id,
+            (8 << 16) | im_event_code("done"),
+        ]),
+        vec![],
+    ]);
+    kb.ime.im_queue = kb.queue.take();
     // The old request lost its reply during the switch. Its physical
     // boundary must be delivered to the same widget without another RPC.
     assert!(!kb.ime.check_target(target, 1, 57, None));
+    compositor.join().unwrap();
     kb.key(57, Released);
     assert_eq!(kb.events(), [Key(57, Pressed), Key(57, Released)]);
     assert_eq!(kb.ime.cancelled_keys, 0);
@@ -319,6 +353,84 @@ fn delivery_same_widget_private_transition_after_ipc_keeps_raw_and_press() {
 }
 
 #[test]
+fn delivery_rechecks_every_focus_request_before_flushing_raw_on_redraw() {
+    for changes in [2, 6] {
+        verify_focus_batches(changes, false);
+    }
+}
+
+#[test]
+fn delivery_rechecks_every_focus_request_before_flushing_raw_on_blur() {
+    for changes in [2, 6] {
+        verify_focus_batches(changes, true);
+    }
+}
+
+fn verify_focus_batches(changes: u32, blur: bool) {
+    let mut kb = Keyboard::new();
+    kb.ime.queue_preedit("ni", 2);
+    assert!(kb.events().is_empty());
+    kb.im_requests.clear();
+    let id = kb.ime.im.as_ref().unwrap().id().protocol_id();
+    let event = |name| pack(&[id, (8 << 16) | im_event_code(name)]);
+    let mut batches = vec![];
+    for i in 0..changes {
+        let purpose = if i % 2 == 0 {
+            ContentPurpose::Password
+        } else {
+            ContentPurpose::Normal
+        };
+        let mut batch = pack(&[
+            id,
+            (16 << 16) | im_event_code("content_type"),
+            0,
+            purpose as u32,
+        ]);
+        batch.extend(event("done"));
+        if i == 0 {
+            let grab = kb.ime.grab.as_ref().unwrap().id().protocol_id();
+            let key = ZwpInputMethodKeyboardGrabV2::interface()
+                .events
+                .iter()
+                .position(|e| e.name == "key")
+                .unwrap() as u32;
+            for state in [Pressed, Released] {
+                batch.extend(pack(&[grab, (24 << 16) | key, 42, 1, F, state as u32]));
+            }
+        }
+        batches.push(batch);
+    }
+    if blur {
+        // Reset and the next FocusIn each block on their own request.
+        for name in ["deactivate", "activate"] {
+            batches.push([event(name), event("done")].concat());
+        }
+        batches.push(vec![]);
+    } else {
+        batches.push(event("done"));
+    }
+    let compositor = kb.sync_batches(batches);
+    kb.ime.im_queue = kb.queue.take();
+    kb.ime.dispatch_im(true);
+    compositor.join().unwrap();
+    kb.ime.drain_keyboard(&kb.qh);
+    if blur {
+        assert!(kb.events().is_empty());
+        assert_eq!(kb.ime.cancelled_keys, 1);
+        assert!(kb.im_requests.is_empty());
+    } else {
+        assert_eq!(kb.events(), [Key(F, Pressed), Key(F, Released)]);
+        assert_eq!(kb.ime.cancelled_keys, 0);
+        assert_eq!(
+            kb.im_requests.iter().map(|r| r.0).collect::<Vec<_>>(),
+            ["set_preedit_string", "commit_string", "commit"]
+        );
+        assert_eq!(&kb.im_requests[1].1[4..7], b"ni\0");
+        assert_eq!(kb.im_requests[2].1, (changes + 1).to_ne_bytes());
+    }
+}
+
+#[test]
 fn delivery_queued_type_changes_flush_public_raw_once_at_final_serial_or_cancel_on_blur() {
     use zwp_input_method_v2::Event::*;
     for blur in [false, true] {
@@ -332,6 +444,11 @@ fn delivery_queued_type_changes_flush_public_raw_once_at_final_serial_or_cancel_
         });
         kb.im_event(Done);
         kb.queue_pair(F);
+        // The outer dispatcher still owns the queue. A nested call cannot
+        // release the preview at the first Done's serial.
+        assert!(!kb.ime.dispatch_im(true));
+        assert!(kb.events().is_empty());
+        assert!(kb.im_requests.is_empty());
         if blur {
             kb.im_event(Deactivate);
             kb.im_event(Done);
@@ -707,6 +824,47 @@ fn delivery_sends_delete_commit_and_next_preedit_in_one_transaction() {
     assert!(kb.events().is_empty());
     assert_eq!(kb.im_requests.len(), 4);
     daemon.join().unwrap();
+}
+
+#[test]
+fn delivery_rechecks_queued_keys_and_repeats_after_voice_notification() {
+    for queued in [false, true] {
+        let mut kb = Keyboard::new();
+        if queued {
+            kb.queue_pair(F);
+        } else {
+            kb.ime.active_repeat = Some(RepeatState {
+                keycode: F,
+                next_fire: Instant::now(),
+                interval: Duration::from_millis(40),
+            });
+        }
+        let id = kb.ime.im.as_ref().unwrap().id().protocol_id();
+        let compositor = kb.compositor(move |socket| {
+            answer_sync(socket, vec![]);
+            let mut voice = [0; 28]; // commit_string("ni"), commit(serial)
+            socket.read_exact(&mut voice).unwrap();
+            assert_eq!(&voice[12..15], b"ni\0");
+            answer_sync(
+                socket,
+                pack(&[
+                    id,
+                    (8 << 16) | im_event_code("deactivate"),
+                    id,
+                    (8 << 16) | im_event_code("done"),
+                ]),
+            );
+            answer_sync(socket, vec![]);
+        });
+        kb.ime.im_queue = kb.queue.take();
+        kb.ime.commit_voice("ni");
+        compositor.join().unwrap();
+        kb.ime.drain_keyboard(&kb.qh);
+        assert!(kb.ime.active_repeat.is_none());
+        assert_eq!(kb.ime.cancelled_keys, u64::from(queued));
+        assert!(kb.events().is_empty());
+        assert!(kb.im_requests.is_empty());
+    }
 }
 
 #[test]

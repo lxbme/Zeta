@@ -224,6 +224,11 @@ impl WaylandImeState {
         let _ = self.client.request(&DaemonRequest::VoiceCommitted {
             session_id: self.session_id.clone(),
         });
+        // A queued key or pending repeat can lose its target while this
+        // final daemon request blocks. Recheck before the grab loop resumes.
+        if !self.keyboard_events.is_empty() || self.active_repeat.is_some() {
+            self.dispatch_im(true);
+        }
     }
 
     pub fn receive_voice(&mut self, qh: &QueueHandle<Self>) {
