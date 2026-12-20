@@ -171,13 +171,47 @@ fn restore_keeps_independent_versions_and_suppression() {
 }
 
 #[test]
+fn factory_rejects_overlapping_legacy_path_before_creation() {
+    let dir = tempfile::tempdir().unwrap();
+    let legacy = dir.path().join("personal-v1.db");
+    assert!(StoreConfig::beside_legacy(&legacy).is_err());
+    assert!(!legacy.exists());
+    for suffix in ["-journal", "-shm", "-wal"] {
+        let sidecar = dir.path().join(format!("personal-v1.db{suffix}"));
+        assert!(StoreConfig::beside_legacy(&sidecar).is_err());
+        assert!(!sidecar.exists());
+    }
+    fs::write(&legacy, b"synthetic legacy bytes").unwrap();
+    assert!(StoreConfig::beside_legacy(&legacy).is_err());
+    assert_eq!(fs::read(&legacy).unwrap(), b"synthetic legacy bytes");
+}
+
+#[cfg(unix)]
+#[test]
+fn factory_rejects_aliased_legacy_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let legacy = dir.path().join("memory.db");
+    let personal = dir.path().join("personal-v1.db");
+    std::os::unix::fs::symlink(&personal, &legacy).unwrap();
+    assert!(StoreConfig::beside_legacy(&legacy).is_err());
+    assert!(!personal.exists());
+    fs::write(&personal, b"synthetic legacy bytes").unwrap();
+    assert!(StoreConfig::beside_legacy(&legacy).is_err());
+    let alias = dir.path().join("old.db");
+    fs::hard_link(&personal, &alias).unwrap();
+    assert!(StoreConfig::beside_legacy(&alias).is_err());
+    assert_eq!(fs::read(&personal).unwrap(), b"synthetic legacy bytes");
+}
+
+#[test]
 fn factory_isolates_two_users_and_never_overwrites_legacy() {
     let (alice, bob) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let legacy = alice.path().join("memory.db");
     fs::write(&legacy, b"synthetic legacy bytes").unwrap();
-    let cfg = StoreConfig::beside_legacy(&legacy);
+    let cfg = StoreConfig::beside_legacy(&legacy).unwrap();
     let mut a = open_store(&cfg).unwrap();
-    let mut b = open_store(&StoreConfig::beside_legacy(&bob.path().join("memory.db"))).unwrap();
+    let cfg_b = StoreConfig::beside_legacy(&bob.path().join("memory.db")).unwrap();
+    let mut b = open_store(&cfg_b).unwrap();
     let k = key("星辰", &["xing", "chen"]);
     let (batch, saved) = write(&mut *a, vec![word(&k)]);
     assert_eq!(b.apply(&batch), Err(StoreError::WrongStore));

@@ -1,4 +1,4 @@
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -19,8 +19,43 @@ pub enum StoreConfig {
 
 impl StoreConfig {
     /// Resolve this in the daemon using the local user's legacy database path.
-    pub fn beside_legacy(legacy: &Path) -> Self {
-        Self::Sqlite(legacy.with_file_name("personal-v1.db"))
+    pub fn beside_legacy(legacy: &Path) -> StoreResult<Self> {
+        const NAME: &str = "personal-v1.db";
+        let name = legacy.file_name().ok_or(StoreError::InvalidStorage)?;
+        // A dangling legacy symlink could start resolving to the new file.
+        let source = existing_file(legacy)?
+            .map(|_| legacy.metadata().map_err(|_| StoreError::Io))
+            .transpose()?;
+        // Reserve the database and SQLite's companion files even before creation.
+        for suffix in ["", "-journal", "-wal", "-shm"] {
+            let sibling = format!("{NAME}{suffix}");
+            if name.eq_ignore_ascii_case(&sibling) {
+                return Err(StoreError::InvalidStorage);
+            }
+            let path = legacy.with_file_name(sibling);
+            let Some(target) = existing_file(&path)? else {
+                continue;
+            };
+            if target.is_symlink() {
+                return Err(StoreError::InvalidStorage);
+            }
+            let Some(source) = &source else { continue };
+            #[cfg(unix)]
+            let overlap = {
+                use std::os::unix::fs::MetadataExt;
+                source.dev() == target.dev() && source.ino() == target.ino()
+            };
+            #[cfg(not(unix))]
+            let overlap = {
+                let _ = source;
+                legacy.canonicalize().map_err(|_| StoreError::Io)?
+                    == path.canonicalize().map_err(|_| StoreError::Io)?
+            };
+            if overlap {
+                return Err(StoreError::InvalidStorage);
+            }
+        }
+        Ok(Self::Sqlite(legacy.with_file_name(NAME)))
     }
 }
 
@@ -112,77 +147,99 @@ fn database_path(path: &Path) -> StoreResult<PathBuf> {
     Ok(parent.join(name))
 }
 
-// Only an exclusively created file may receive a schema. Never interpret an
-// existing zero-length or unrelated database as an invitation to initialize.
-fn create_if_missing(path: &Path) -> StoreResult<(bool, fs::Metadata)> {
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    match opts.open(path) {
-        Ok(file) => Ok((true, file.metadata().map_err(|_| StoreError::Io)?)),
-        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-            let metadata = fs::symlink_metadata(path).map_err(|_| StoreError::Io)?;
-            if !metadata.is_file() || metadata.permissions().readonly() {
-                return Err(StoreError::Io);
-            }
-            Ok((false, metadata))
-        }
+fn existing_file(path: &Path) -> StoreResult<Option<fs::Metadata>> {
+    match fs::symlink_metadata(path) {
+        Ok(file) => Ok(Some(file)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(_) => Err(StoreError::Io),
     }
+}
+
+fn connect(path: &Path) -> StoreResult<Connection> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    conn.busy_timeout(Duration::ZERO)?;
+    if conn.is_readonly(rusqlite::MAIN_DB)? {
+        return Err(StoreError::Io);
+    }
+    conn.execute_batch(
+        "PRAGMA foreign_keys=ON;
+         PRAGMA trusted_schema=OFF;
+         PRAGMA synchronous=FULL;
+         PRAGMA secure_delete=ON;
+         PRAGMA journal_size_limit=0;",
+    )?;
+    Ok(conn)
+}
+
+// A failed schema transaction must leave the destination absent. Close SQLite
+// before publishing so the new name never depends on a temporary journal.
+fn initialize(path: &Path, schema: &str) -> StoreResult<()> {
+    let parent = path.parent().ok_or(StoreError::Io)?;
+    let pending = tempfile::NamedTempFile::new_in(parent)
+        .map_err(|_| StoreError::Io)?
+        .into_temp_path();
+    let mut conn = connect(&pending)?;
+    let tx = conn.transaction()?;
+    let meta = Meta::fresh()?;
+    tx.execute_batch(schema)?;
+    tx.pragma_update(None, "application_id", APPLICATION_ID)?;
+    tx.pragma_update(None, "user_version", STORE_FORMAT)?;
+    tx.execute(
+        "INSERT INTO meta(id,format,store_id,generation,seq,legacy_imported) VALUES(1,?,?,?,?,?)",
+        params![
+            meta.format,
+            meta.store_id,
+            meta.generation.to_be_bytes(),
+            meta.seq.to_be_bytes(),
+            meta.legacy_imported,
+        ],
+    )?;
+    tx.commit()?;
+    conn.close().map_err(|(_, e)| StoreError::from(e))?;
+    pending
+        .persist_noclobber(path)
+        .map_err(|e| match e.error.kind() {
+            ErrorKind::AlreadyExists => StoreError::Busy,
+            _ => StoreError::Io,
+        })?;
+    #[cfg(unix)]
+    fs::File::open(parent)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|_| StoreError::Io)?;
+    Ok(())
 }
 
 impl SqliteStore {
     pub fn open(path: &Path) -> StoreResult<Self> {
         let resolved = database_path(path)?;
-        let (fresh, _file) = create_if_missing(&resolved)?;
-        #[cfg(unix)]
-        let binding = FileBinding::new(path, &_file);
-        let mut conn = Connection::open_with_flags(
-            resolved,
-            OpenFlags::SQLITE_OPEN_READ_WRITE
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX
-                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )?;
-        conn.busy_timeout(Duration::ZERO)?;
-        if conn.is_readonly(rusqlite::MAIN_DB)? {
+        let file = match existing_file(&resolved)? {
+            Some(file) => file,
+            None => {
+                initialize(&resolved, include_str!("schema.sql"))?;
+                existing_file(&resolved)?.ok_or(StoreError::Io)?
+            }
+        };
+        if !file.is_file() || file.permissions().readonly() {
             return Err(StoreError::Io);
         }
+        if file.len() == 0 {
+            return Err(StoreError::InvalidStorage);
+        }
+        #[cfg(unix)]
+        let binding = FileBinding::new(path, &file);
+        let mut conn = connect(&resolved)?;
         // Acquire the lock now and retain it between batches. A competing
         // daemon must report unavailable storage instead of waiting or forking.
-        conn.execute_batch(
-            "PRAGMA locking_mode=EXCLUSIVE;
-             PRAGMA foreign_keys=ON;
-             PRAGMA trusted_schema=OFF;
-             PRAGMA synchronous=FULL;
-             PRAGMA secure_delete=ON;
-             PRAGMA journal_size_limit=0;",
-        )?;
+        conn.execute_batch("PRAGMA locking_mode=EXCLUSIVE;")?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Exclusive)?;
         #[cfg(unix)]
         binding.check()?;
-        let snapshot = if fresh {
-            let meta = Meta::fresh()?;
-            tx.execute_batch(include_str!("schema.sql"))?;
-            tx.pragma_update(None, "application_id", APPLICATION_ID)?;
-            tx.pragma_update(None, "user_version", STORE_FORMAT)?;
-            tx.execute(
-                "INSERT INTO meta(id,format,store_id,generation,seq,legacy_imported) VALUES(1,?,?,?,?,?)",
-                params![
-                    meta.format,
-                    meta.store_id,
-                    meta.generation.to_be_bytes(),
-                    meta.seq.to_be_bytes(),
-                    meta.legacy_imported,
-                ],
-            )?;
-            Snapshot::from_rows(meta, None, [])?
-        } else {
-            read_snapshot(&tx)?
-        };
+        let snapshot = read_snapshot(&tx)?;
         tx.commit()?;
         Ok(Self {
             conn,
@@ -392,8 +449,43 @@ fn persist(tx: &Transaction<'_>, next: &Snapshot, changes: Changes) -> StoreResu
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use crate::{Flags, LearningStore, Mutation, SqliteStore};
     use zeta_engine::{Lang, LexemeKey};
+
+    #[test]
+    fn failed_initialization_can_be_retried_without_clobbering_another_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("trial.db");
+        // A partial schema causes the metadata insertion to fail.
+        assert!(super::initialize(&path, "CREATE TABLE entry(id INTEGER)").is_err());
+        assert!(!path.exists());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+        let id = SqliteStore::open(&path)
+            .unwrap()
+            .load()
+            .unwrap()
+            .meta()
+            .store_id;
+        let before = fs::read(&path).unwrap();
+        // A racing opener already published its initialized file.
+        assert!(super::initialize(&path, include_str!("schema.sql")).is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(
+            SqliteStore::open(&path)
+                .unwrap()
+                .load()
+                .unwrap()
+                .meta()
+                .store_id,
+            id
+        );
+        let unknown = dir.path().join("empty.db");
+        fs::write(&unknown, []).unwrap();
+        assert!(SqliteStore::open(&unknown).is_err());
+        assert_eq!(fs::metadata(&unknown).unwrap().len(), 0);
+    }
 
     #[test]
     fn rollback() {
