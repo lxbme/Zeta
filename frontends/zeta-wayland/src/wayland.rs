@@ -327,10 +327,11 @@ pub struct WaylandImeState {
     sync_after_focus_request: bool,
     keyboard_events: VecDeque<GrabEvent>,
     focus_epoch: u64,
-    // A cursor move invalidates evidence. Only a different target invalidates
-    // the physical press itself, including the original boundary key.
+    // A cursor move revokes editing evidence. Activation changes also
+    // revoke authority to send a delayed physical press, even a boundary.
+    // IM-v2 cannot distinguish reactivation from a widget switch.
     target_epoch: u64,
-    cancelled_keys: u64,
+    uncertain_presses: u64,
     chromium_client: bool,
     delivery: Delivery,
     bypass_word: bool,
@@ -392,7 +393,7 @@ impl WaylandImeState {
             keyboard_events: VecDeque::new(),
             focus_epoch: 0,
             target_epoch: 0,
-            cancelled_keys: 0,
+            uncertain_presses: 0,
             chromium_client: false,
             delivery: Delivery::default(),
             bypass_word: false,
@@ -918,8 +919,11 @@ impl WaylandImeState {
     }
 
     fn change_target(&mut self) {
+        // A password reveal can deactivate and reactivate the very same
+        // widget. Keep only the literal-word bit. Even a fresh empty echo
+        // may be followed by the earlier private text.
+        self.bypass_word |= self.has_active_preedit || self.deferred_raw.is_some();
         self.deferred_raw = None;
-        self.bypass_word = false;
         self.guard_echo |= self.pending.hide_context;
         self.reset_context();
         self.target_epoch = self.focus_epoch;
@@ -978,8 +982,8 @@ impl WaylandImeState {
         }
     }
 
-    /// Wayland exposes no handle for delivering a delayed key to a widget
-    /// which has lost focus. Never send it (or its release) to a new widget.
+    /// There is no target-bound delayed send. Matching text, window class
+    /// or activation order cannot prove a key still belongs to this field.
     fn check_target(
         &mut self,
         target: u64,
@@ -1003,7 +1007,7 @@ impl WaylandImeState {
             // physical press still belongs here, but cannot go through IME.
             self.forward_restricted(time, keycode);
         } else if self.target_epoch != target {
-            self.cancel_press(keycode);
+            self.withhold_press(keycode);
         } else {
             // Transport failures are not confirmed focus-loss cancellations.
             self.grabbed_keys.insert(keycode);
@@ -1013,13 +1017,16 @@ impl WaylandImeState {
         false
     }
 
-    fn cancel_press(&mut self, keycode: u32) {
+    fn withhold_press(&mut self, keycode: u32) {
         self.grabbed_keys.insert(keycode);
         self.active_repeat = None;
-        self.cancelled_keys = self.cancelled_keys.saturating_add(1);
+        // A withheld Space did not reach the app. Only a subsequent
+        // delivered boundary can end this word. Keep no private key data.
+        self.bypass_word = true;
+        self.uncertain_presses = self.uncertain_presses.saturating_add(1);
         tracing::warn!(
-            count = self.cancelled_keys,
-            "cancelled in-flight key after losing its target"
+            uncertain_presses = self.uncertain_presses,
+            "withheld in-flight key after ambiguous target change"
         );
     }
 
@@ -1105,7 +1112,11 @@ impl WaylandImeState {
         }
     }
 
-    fn continues_word(key: &KeyEvent) -> bool {
+    fn continues_word(&self, key: &KeyEvent) -> bool {
+        if self.bypass_word {
+            // A shortcut, cursor move or modifier supplies no separator.
+            return !Delivery::word_boundary(key);
+        }
         !key.modifiers.has_non_shift()
             && (key.keyval == keysym::BACKSPACE
                 || key
@@ -1119,7 +1130,7 @@ impl WaylandImeState {
         let sym = self.keyval_for_evdev(evdev_key);
         if !keysym::is_modifier(sym) {
             self.bypass_word =
-                Self::continues_word(&KeyEvent::special(sym, self.current_modifiers()));
+                self.continues_word(&KeyEvent::special(sym, self.current_modifiers()));
         }
         self.forward_app_press(time, evdev_key);
     }
@@ -1134,7 +1145,7 @@ impl WaylandImeState {
             // later successful request must not resume that stale buffer.
             self.focus_epoch = self.delivery.invalidate_composition();
         }
-        self.bypass_word = Self::continues_word(key);
+        self.bypass_word = self.continues_word(key);
         self.delivery.bypassed(key);
         self.forward_app_press(time, evdev_key);
     }
@@ -1841,7 +1852,7 @@ impl WaylandImeState {
             } = event
             {
                 if target != self.target_epoch {
-                    self.cancel_press(key);
+                    self.withhold_press(key);
                     continue;
                 }
                 if restricted || self.restricted() {

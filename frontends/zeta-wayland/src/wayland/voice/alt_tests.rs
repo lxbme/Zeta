@@ -114,6 +114,7 @@ impl Keyboard {
     }
 
     fn assert_direct(&mut self, keys: &[u32]) {
+        let before = self.ime.uncertain_presses;
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("daemon.sock");
         let listener = UnixListener::bind(&path).unwrap();
@@ -130,7 +131,7 @@ impl Keyboard {
         assert_eq!(self.events(), expected);
         assert!(self.im_requests.is_empty());
         assert!(self.ime.active_repeat.is_none());
-        assert_eq!(self.ime.cancelled_keys, 0);
+        assert_eq!(self.ime.uncertain_presses, before);
         assert_eq!(
             listener.accept().unwrap_err().kind(),
             io::ErrorKind::WouldBlock
@@ -341,7 +342,7 @@ fn delivery_same_widget_privacy_change_preserves_queued_keys_without_ipc() {
         kb.ime.drain_keyboard(&kb.qh);
         assert_eq!(kb.events(), [Key(code, Pressed), Key(code, Released)]);
         assert_eq!(kb.ime.target_epoch, target);
-        assert_eq!(kb.ime.cancelled_keys, 0);
+        assert_eq!(kb.ime.uncertain_presses, 0);
         assert!(kb.im_requests.is_empty());
         assert_eq!(
             listener.accept().unwrap_err().kind(),
@@ -376,7 +377,7 @@ fn delivery_same_widget_private_transition_after_ipc_keeps_raw_and_press() {
     compositor.join().unwrap();
     kb.key(57, Released);
     assert_eq!(kb.events(), [Key(57, Pressed), Key(57, Released)]);
-    assert_eq!(kb.ime.cancelled_keys, 0);
+    assert_eq!(kb.ime.uncertain_presses, 0);
     assert_eq!(
         kb.im_requests.iter().map(|r| r.0).collect::<Vec<_>>(),
         ["set_preedit_string", "commit_string", "commit"]
@@ -459,11 +460,11 @@ fn verify_focus_batches(changes: u32, blur: bool) {
     kb.ime.drain_keyboard(&kb.qh);
     if blur {
         assert!(kb.events().is_empty());
-        assert_eq!(kb.ime.cancelled_keys, 1);
+        assert_eq!(kb.ime.uncertain_presses, 1);
         assert!(kb.im_requests.is_empty());
     } else {
         assert_eq!(kb.events(), [Key(F, Pressed), Key(F, Released)]);
-        assert_eq!(kb.ime.cancelled_keys, 0);
+        assert_eq!(kb.ime.uncertain_presses, 0);
         assert_eq!(
             kb.im_requests.iter().map(|r| r.0).collect::<Vec<_>>(),
             ["set_preedit_string", "commit_string", "commit"]
@@ -507,11 +508,11 @@ fn delivery_queued_type_changes_flush_public_raw_once_at_final_serial_or_cancel_
         kb.ime.drain_keyboard(&kb.qh);
         if blur {
             assert!(kb.events().is_empty());
-            assert_eq!(kb.ime.cancelled_keys, 1);
+            assert_eq!(kb.ime.uncertain_presses, 1);
             assert!(kb.im_requests.is_empty());
         } else {
             assert_eq!(kb.events(), [Key(F, Pressed), Key(F, Released)]);
-            assert_eq!(kb.ime.cancelled_keys, 0);
+            assert_eq!(kb.ime.uncertain_presses, 0);
             assert_eq!(
                 kb.im_requests.iter().map(|r| r.0).collect::<Vec<_>>(),
                 ["set_preedit_string", "commit_string", "commit"]
@@ -566,7 +567,7 @@ impl Keyboard {
         self.ime.drain_keyboard(&self.qh);
         assert_eq!(self.events(), [Key(code, Pressed), Key(code, Released)]);
         assert!(self.im_requests.is_empty());
-        assert_eq!(self.ime.cancelled_keys, 0);
+        assert_eq!(self.ime.uncertain_presses, 0);
     }
 
     fn gtk_echo(&mut self, text: &str, cause: ChangeCause) {
@@ -708,6 +709,57 @@ fn corrected_greeting(mut kb: Keyboard, short: bool) -> Keyboard {
 }
 
 #[test]
+fn delivery_same_target_no_echo_forwards_one_real_boundary_then_recovers() {
+    let mut kb = Keyboard::new();
+    kb.ime.chromium_client = false;
+    let daemon = serve(&mut kb, 6, |input| {
+        assert_eq!(input.evidence.temporary_preedit, matches!(input.seq, 4 | 5));
+        match input.seq {
+            1 | 2 => passthrough(),
+            3 => {
+                assert!(input.evidence.confirmed_before.is_none());
+                let mut reply = passthrough();
+                reply["preserved_boundary"] = true.into();
+                reply
+            }
+            4 => preview("n"),
+            5 => serde_json::json!({"action": {
+                "type":"commit", "mode_badge":"", "text":"你", "delete_before_chars":0
+            }}),
+            6 => {
+                assert_eq!(input.receipts.len(), 1);
+                assert_eq!(input.receipts[0].outcome, zeta_core::Outcome::Applied);
+                assert_eq!(input.evidence.confirmed_before.as_deref(), Some("ni 你"));
+                passthrough()
+            }
+            _ => unreachable!(),
+        }
+    });
+    for code in [49, 23, SPACE] {
+        kb.physical(code);
+    }
+    kb.echo("ni ", 3, 3);
+    kb.queue_pair(49);
+    kb.queue_pair(SPACE);
+    kb.ime.drain_keyboard(&kb.qh);
+    assert!(kb.events().is_empty());
+    assert_eq!(
+        kb.im_requests.iter().map(|r| r.0).collect::<Vec<_>>(),
+        [
+            "set_preedit_string",
+            "commit",
+            "set_preedit_string",
+            "commit_string",
+            "commit"
+        ]
+    );
+    kb.im_requests.clear();
+    kb.echo("ni 你", 6, 6);
+    kb.physical(F);
+    daemon.join().unwrap();
+}
+
+#[test]
 fn delivery_backspace_other_recovers_after_distinct_letter() {
     corrected_greeting(Keyboard::new(), false);
 }
@@ -723,7 +775,7 @@ fn delivery_backspace_preserves_private_echo_guard() {
     let mut kb = Keyboard::new();
     kb.content_type(ContentPurpose::Password, ContentHint::empty());
     kb.im_event(Done);
-    kb.assert_direct(&[F, 23, 45, 20, 22, 19, 18]);
+    kb.assert_direct(&[F, 23, 45, 20, 22, 19, 18, SPACE]);
     kb.im_event(Deactivate);
     kb.im_event(Done);
     kb.im_event(Activate);
@@ -1055,7 +1107,7 @@ fn delivery_backspace_rechecks_focus_and_inflight_replies() {
         kb.ime.drain_keyboard(&kb.qh);
         assert!(kb.events().is_empty());
         assert!(kb.im_requests.is_empty());
-        assert_eq!(kb.ime.cancelled_keys, 1);
+        assert_eq!(kb.ime.uncertain_presses, 1);
         assert_eq!(
             kb.ime.edit_evidence().request().confirmed_before.as_deref(),
             Some("B")
@@ -1107,7 +1159,7 @@ fn delivery_backspace_rechecks_focus_and_inflight_replies() {
         };
         assert_eq!(kb.events(), expected);
         assert!(kb.im_requests.is_empty());
-        assert_eq!(kb.ime.cancelled_keys, u64::from(change == "focus"));
+        assert_eq!(kb.ime.uncertain_presses, u64::from(change == "focus"));
     }
 }
 
@@ -1223,7 +1275,7 @@ fn delivery_invalid_start_bypasses_preedit_through_the_boundary() {
             io::ErrorKind::WouldBlock
         );
         assert!(kb.im_requests.is_empty());
-        assert_eq!(kb.ime.cancelled_keys, 0);
+        assert_eq!(kb.ime.uncertain_presses, 0);
     }
 }
 
@@ -1245,7 +1297,7 @@ fn delivery_delayed_preedit_preserves_key_after_same_field_cursor_move() {
     assert_eq!(kb.events(), [Key(F, Pressed), Key(F, Released)]);
     assert!(kb.im_requests.is_empty());
     assert!(!kb.ime.has_active_preedit);
-    assert_eq!(kb.ime.cancelled_keys, 0);
+    assert_eq!(kb.ime.uncertain_presses, 0);
     kb.key(34, Pressed);
     kb.key(34, Released);
     assert_eq!(kb.events(), [Key(34, Pressed), Key(34, Released)]);
@@ -1277,7 +1329,7 @@ fn delivery_rejected_preedit_keeps_raw_and_boundary_before_next_character() {
         kb.change_during_reply(57, text, cursor, anchor);
         assert_eq!(kb.events(), [Key(57, Pressed), Key(57, Released)]);
         assert!(!kb.ime.has_active_preedit);
-        assert_eq!(kb.ime.cancelled_keys, 0);
+        assert_eq!(kb.ime.uncertain_presses, 0);
         kb.echo("ni ", 3, 3);
         kb.key(F, Pressed);
         kb.key(F, Released);
@@ -1327,11 +1379,11 @@ fn delivery_wire_order_binds_a_queued_press_to_its_original_field() {
     assert!(kb.events().is_empty());
     assert!(kb.ime.grabbed_keys.is_empty());
     assert!(kb.ime.active_repeat.is_none());
-    assert_eq!(kb.ime.cancelled_keys, 1);
+    assert_eq!(kb.ime.uncertain_presses, 1);
 }
 
 #[test]
-fn delivery_lost_focus_during_daemon_roundtrip_cancels_press_and_release() {
+fn delivery_ambiguous_focus_during_daemon_roundtrip_withholds_press_and_release() {
     use zwp_input_method_v2::Event::*;
     let mut kb = Keyboard::new();
     let original = kb.ime.target_epoch;
@@ -1353,7 +1405,7 @@ fn delivery_lost_focus_during_daemon_roundtrip_cancels_press_and_release() {
         assert!(kb.events().is_empty());
     }
     assert!(kb.im_requests.is_empty());
-    assert_eq!(kb.ime.cancelled_keys, 2);
+    assert_eq!(kb.ime.uncertain_presses, 2);
     assert_eq!(
         kb.ime
             .delivery
@@ -1582,7 +1634,7 @@ fn delivery_revealing_password_across_reactivation_keeps_echo_private() {
         let mut kb = Keyboard::new();
         kb.content_type(ContentPurpose::Password, ContentHint::empty());
         kb.im_event(Done);
-        kb.assert_direct(&[F]);
+        kb.assert_direct(&[49]); // n
         // Toggling visibility may reactivate the same input element.
         kb.im_event(Deactivate);
         kb.im_event(Done);
@@ -1594,7 +1646,10 @@ fn delivery_revealing_password_across_reactivation_keeps_echo_private() {
         } else {
             kb.im_event(Done);
         }
+        kb.assert_direct(&[23, 35]); // ih after revealing
         kb.echo("fixture", 7, 7);
+        kb.assert_direct(&[30, 24, 57]); // ao and one literal boundary
+        assert!(!kb.ime.bypass_word);
         let daemon = serve(&mut kb, 1, |input| {
             assert!(input.evidence.confirmed_before.is_none());
             assert!(input.evidence.temporary_preedit);
@@ -1606,6 +1661,73 @@ fn delivery_revealing_password_across_reactivation_keeps_echo_private() {
         assert!(kb.ime.pending.surrounding_text.is_empty());
         assert!(kb.events().is_empty());
         assert_eq!(kb.ime.preedit_text, "f");
+    }
+}
+
+#[test]
+fn delivery_unclassified_or_terminal_word_stays_local_through_reactivation() {
+    use zwp_input_method_v2::Event::*;
+    for field in [
+        None,
+        Some(ContentPurpose::Terminal),
+        Some(ContentPurpose::Password),
+    ] {
+        for separate_batch in [true, false] {
+            let mut kb = Keyboard::new();
+            kb.im_event(Activate);
+            if let Some(purpose) = field {
+                kb.content_type(purpose, ContentHint::empty());
+            }
+            kb.im_event(Done);
+            kb.events();
+            kb.im_requests.clear();
+            kb.assert_direct(&[49]);
+            kb.im_event(Deactivate);
+            if separate_batch {
+                kb.im_event(Done);
+            }
+            kb.im_event(Activate);
+            kb.content_type(ContentPurpose::Normal, ContentHint::empty());
+            kb.echo("", 0, 0);
+            kb.assert_direct(&[23, 35, 30, 24, 57]);
+            assert!(!kb.ime.bypass_word);
+            assert!(kb.ime.edit_evidence().request().temporary_preedit);
+        }
+    }
+}
+
+#[test]
+fn delivery_ambiguous_queued_or_inflight_press_withholds_suffix_through_real_boundary() {
+    use zwp_input_method_v2::Event::*;
+    for queued in [false, true] {
+        for key in [57, 35] {
+            let mut kb = Keyboard::new();
+            let original = kb.ime.target_epoch;
+            kb.echo("ni", 2, 2);
+            if queued {
+                kb.queue_pair(key);
+            }
+            kb.im_event(Deactivate);
+            kb.im_event(Done);
+            kb.im_event(Activate);
+            kb.content_type(ContentPurpose::Normal, ContentHint::empty());
+            // The identical echo cannot establish the identity of a widget.
+            kb.echo("ni", 2, 2);
+            if queued {
+                kb.ime.drain_keyboard(&kb.qh);
+            } else {
+                assert!(!kb.ime.check_target(original, 1, key, None));
+                kb.key(key, Released);
+            }
+            assert!(kb.events().is_empty());
+            assert!(kb.im_requests.is_empty());
+            assert!(kb.ime.grabbed_keys.is_empty());
+            assert_eq!(kb.ime.uncertain_presses, 1);
+            assert!(kb.ime.bypass_word);
+            kb.assert_direct(&[30, 24, 57]);
+            assert!(!kb.ime.bypass_word);
+            assert!(kb.ime.edit_evidence().request().temporary_preedit);
+        }
     }
 }
 
@@ -1648,7 +1770,7 @@ fn matched_letter_after_password() -> Keyboard {
     let mut kb = Keyboard::new();
     kb.content_type(ContentPurpose::Password, ContentHint::empty());
     kb.im_event(Done);
-    kb.assert_direct(&[F, 23, 45, 20, 22, 19, 18]); // synthetic fixture
+    kb.assert_direct(&[F, 23, 45, 20, 22, 19, 18, 57]); // private fixture and boundary
     kb.im_event(Deactivate);
     kb.im_event(Done);
     kb.im_event(Activate);
@@ -2118,7 +2240,7 @@ fn delivery_rechecks_queued_keys_and_repeats_after_voice_notification() {
         compositor.join().unwrap();
         kb.ime.drain_keyboard(&kb.qh);
         assert!(kb.ime.active_repeat.is_none());
-        assert_eq!(kb.ime.cancelled_keys, u64::from(queued));
+        assert_eq!(kb.ime.uncertain_presses, u64::from(queued));
         assert!(kb.events().is_empty());
         assert!(kb.im_requests.is_empty());
     }

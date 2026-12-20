@@ -151,15 +151,18 @@ impl Delivery {
         }
     }
 
-    pub fn bypassed(&mut self, key: &KeyEvent) {
-        self.forget_echo();
-        if !key.modifiers.has_non_shift()
+    pub fn word_boundary(key: &KeyEvent) -> bool {
+        !key.modifiers.has_non_shift()
             && (matches!(key.keyval, keysym::RETURN | keysym::KP_ENTER)
                 || matches!(
                     key.as_ascii_char(),
                     Some(' ' | ',' | '.' | '?' | '!' | ';' | ':')
                 ))
-        {
+    }
+
+    pub fn bypassed(&mut self, key: &KeyEvent) {
+        self.forget_echo();
+        if Self::word_boundary(key) {
             self.completed_boundary = true;
             self.degrade("locally forwarded boundary");
         }
