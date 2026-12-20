@@ -136,6 +136,17 @@ fn volatile_contract() {
 }
 
 #[test]
+fn sqlite_contract() {
+    let dir = tempfile::tempdir().unwrap();
+    let stores = std::cell::Cell::new(0);
+    run_contract(|| {
+        let i = stores.get();
+        stores.set(i + 1);
+        Box::new(zeta_personal::SqliteStore::open(&dir.path().join(format!("{i}.db"))).unwrap())
+    });
+}
+
+#[test]
 fn wrong_generation() {
     let mut store = VolatileStore::new().unwrap();
     let mut stale = store

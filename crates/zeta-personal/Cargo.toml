@@ -9,3 +9,7 @@ thiserror.workspace = true
 sha2 = "0.10"
 getrandom = "0.4"
 rpds = "1.2"
+rusqlite.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

@@ -2865,7 +2865,9 @@ version = "0.2.1"
 dependencies = [
  "getrandom 0.4.3",
  "rpds",
+ "rusqlite",
  "sha2",
+ "tempfile",
  "thiserror",
  "zeta-engine",
 ]
