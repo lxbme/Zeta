@@ -1,5 +1,6 @@
 mod voice;
 mod assets;
+mod edits;
 #[cfg(unix)]
 mod hyprland;
 #[cfg(unix)]
@@ -12,6 +13,7 @@ mod window;
 mod wlr_toplevel;
 
 use std::collections::HashMap;
+use std::hash::{BuildHasher, RandomState};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -34,7 +36,7 @@ use zeta_llm::{LlmClient, LlmError};
 use zeta_protocol::ipc::{AsyncIpcListener, AsyncIpcStream};
 use zeta_protocol::{
     AssetInstallKind, CheckSeverity, ConfigSummary, DaemonRequest, DaemonResponse, DoctorCheck,
-    DoctorReport, LlmProfileDto, LlmProfileUpsert, LocalBackendMode, MemoryEntryDto,
+    DoctorReport, EditReceipt, LlmProfileDto, LlmProfileUpsert, LocalBackendMode, MemoryEntryDto,
     ModelStatusDto, ModelsOverviewDto, PROTOCOL_VERSION, ProfileProbeResult, RuntimeBackend,
     RuntimeConfigPatch,
 };
@@ -75,6 +77,7 @@ fn typing_debounce(ms: u64, gap: Duration, cloud: bool, typo: bool) -> Duration 
 
 struct SessionEntry {
     engine: ZetaEngine,
+    edits: edits::EditLedger,
     pending_llm: Option<AbortHandle>,
     pending_semantic: Option<AbortHandle>,
     async_update: Option<DaemonResponse>,
@@ -84,6 +87,15 @@ struct SessionEntry {
 }
 
 impl SessionEntry {
+    fn receive_edits(&mut self, receipts: &[EditReceipt]) {
+        for receipt in receipts {
+            // Only this transition may publish feedback for the original edit.
+            if self.edits.accept(&receipt.id, receipt.outcome) {
+                tracing::trace!(seq = receipt.id.op_seq, "edit confirmed");
+            }
+        }
+    }
+
     fn emit_async(&mut self, resp: DaemonResponse) {
         if let Some(ref tx) = self.push_tx {
             if tx.send(resp.clone()).is_ok() {
@@ -104,6 +116,7 @@ struct RuntimeBundle {
 }
 
 struct DaemonState {
+    daemon_epoch: u64,
     config_path: Option<PathBuf>,
     runtime: RwLock<RuntimeBundle>,
     pinyin: Arc<dyn PinyinEngine>,
@@ -131,6 +144,7 @@ impl DaemonState {
         );
         SessionEntry {
             engine,
+            edits: edits::EditLedger::default(),
             pending_llm: None,
             pending_semantic: None,
             async_update: None,
@@ -1024,6 +1038,7 @@ async fn main() -> Result<()> {
 
     let initial_theme = ThemeConfig::load_or_default(None).unwrap_or_default();
     let state = Arc::new(DaemonState {
+        daemon_epoch: RandomState::new().hash_one(std::process::id()),
         config_path,
         runtime: RwLock::new(RuntimeBundle {
             config: config.clone(),
@@ -1107,6 +1122,7 @@ async fn main() -> Result<()> {
 async fn handle_connection(stream: AsyncIpcStream, state: Arc<DaemonState>) -> Result<()> {
     let (reader, mut writer) = tokio::io::split(stream);
     let mut lines = BufReader::new(reader).lines();
+    let mut negotiated = false;
 
     while let Some(line) = lines.next_line().await? {
         if line.trim().is_empty() {
@@ -1148,7 +1164,18 @@ async fn handle_connection(stream: AsyncIpcStream, state: Arc<DaemonState>) -> R
                 return Ok(());
             }
             Ok(req) => {
-                let resp = dispatch_request(req, &state).await;
+                let resp = if !negotiated
+                    && matches!(
+                        req,
+                        DaemonRequest::VerifiedKey(_) | DaemonRequest::EditReceipts { .. }
+                    ) {
+                    DaemonResponse::Error {
+                        message: "verified edits require Ping".into(),
+                    }
+                } else {
+                    negotiated |= matches!(req, DaemonRequest::Ping);
+                    dispatch_request(req, &state).await
+                };
                 let mut encoded = serde_json::to_string(&resp)?;
                 encoded.push('\n');
                 writer.write_all(encoded.as_bytes()).await?;
@@ -1177,7 +1204,19 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
                 version: env!("CARGO_PKG_VERSION").to_string(),
                 pinyin_engine: state.pinyin.name().to_string(),
                 llm_profile: rt.config.llm.active_profile.clone(),
+                verified_edits_v1: true,
+                daemon_epoch: Some(state.daemon_epoch),
             }
+        }
+        DaemonRequest::EditReceipts {
+            session_id,
+            receipts,
+        } => {
+            let mut sessions = state.sessions.lock().await;
+            if let Some(entry) = sessions.get_mut(&session_id) {
+                entry.receive_edits(&receipts);
+            }
+            DaemonResponse::OK
         }
         DaemonRequest::Status => {
             let tracked = state.active_window.read().await.clone();
@@ -1450,6 +1489,7 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
                 handle.abort();
             }
             entry.async_update = None;
+            entry.edits.invalidate_focus();
             entry.engine.set_window(win);
             entry.engine.set_password_field(is_password);
             DaemonResponse::Ok {
@@ -1496,18 +1536,47 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
             }
             DaemonResponse::NoUpdate
         }
-        DaemonRequest::KeyEvent {
-            session_id,
-            keyval,
-            modifiers,
-            surrounding_before,
-            app_class,
-            app_title,
-            is_password,
-        } => {
+        DaemonRequest::VerifiedKey(_) | DaemonRequest::KeyEvent { .. } => {
+            let (session_id, ev, app_class, app_title, is_password, surrounding_before, verified) =
+                match req {
+                    DaemonRequest::KeyEvent {
+                        session_id,
+                        keyval,
+                        modifiers,
+                        app_class,
+                        app_title,
+                        is_password,
+                        surrounding_before,
+                    } => (
+                        session_id,
+                        KeyEvent { keyval, modifiers },
+                        app_class,
+                        app_title,
+                        is_password,
+                        surrounding_before,
+                        None,
+                    ),
+                    DaemonRequest::VerifiedKey(input) => {
+                        if input.daemon_epoch != state.daemon_epoch {
+                            return DaemonResponse::Error {
+                                message: "expired daemon epoch".into(),
+                            };
+                        }
+                        (
+                            input.session_id.clone(),
+                            input.key.clone(),
+                            None,
+                            None,
+                            false,
+                            None,
+                            Some(input),
+                        )
+                    }
+                    _ => unreachable!(),
+                };
             // Pure modifier keydowns (Alt_L, Shift_L, Ctrl_L, Super_L) must not abort in-flight
             // async tasks or clear staged semantic suggestions/hints.
-            if keysym::is_modifier(keyval) {
+            if verified.is_none() && keysym::is_modifier(ev.keyval) {
                 return DaemonResponse::Action {
                     chromium_client: false,
                     action: EngineAction::PassThrough {
@@ -1541,11 +1610,35 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
                 (rt.config.clone(), rt.lexicon.clone(), rt.llm.clone())
             };
 
-            let (action, chromium_client) = {
+            {
                 let mut sessions = state.sessions.lock().await;
                 let entry = sessions
                     .entry(session_id.clone())
                     .or_insert_with(|| state.create_session_entry(&cfg, &lex));
+                if let Some(input) = &verified {
+                    if entry.engine.is_password_field() {
+                        return DaemonResponse::Error {
+                            message: "sensitive focus".into(),
+                        };
+                    }
+                    let replay = match entry.edits.replay(input) {
+                        Ok(reply) => reply,
+                        Err(reason) => {
+                            return DaemonResponse::Error {
+                                message: reason.into(),
+                            };
+                        }
+                    };
+                    entry.receive_edits(&input.receipts);
+                    if let Some(reply) = replay {
+                        return DaemonResponse::EditReply(reply);
+                    }
+                    if keysym::is_modifier(input.key.keyval) {
+                        return DaemonResponse::EditReply(
+                            entry.edits.process(&mut entry.engine, input),
+                        );
+                    }
+                }
                 entry.last_active = Instant::now();
 
                 let key_gap = entry.last_active.duration_since(entry.last_key);
@@ -1560,6 +1653,7 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
                         handle.abort();
                     }
                     entry.async_update = None;
+                    entry.edits.invalidate_focus();
                     entry.engine.set_password_field(true);
                     state.telemetry.record_password_bypass();
                     return DaemonResponse::Action {
@@ -1593,14 +1687,27 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
                 let was_semantic_fix = entry.engine.last_commit_was_semantic_fix();
                 let was_picker_active = entry.engine.is_stream_picker_active();
 
-                let ev = KeyEvent { keyval, modifiers };
                 let t0 = Instant::now();
-                let action = entry.engine.process_key(&ev, surrounding_before.as_deref());
+                let response = if let Some(input) = &verified {
+                    DaemonResponse::EditReply(entry.edits.process(&mut entry.engine, input))
+                } else {
+                    DaemonResponse::Action {
+                        action: entry.engine.process_key(&ev, surrounding_before.as_deref()),
+                        chromium_client: window::is_chromium_client(
+                            &entry.engine.ctx.window.app_class,
+                        ),
+                    }
+                };
+                let action = match &response {
+                    DaemonResponse::EditReply(edit) => &edit.action,
+                    DaemonResponse::Action { action, .. } => action,
+                    _ => unreachable!(),
+                };
                 let elapsed_us = t0.elapsed().as_micros() as u64;
 
                 // Record local zero-plaintext telemetry
                 let (is_passthrough, is_stream_replace, is_undo_flip, is_picker_commit) =
-                    match &action {
+                    match action {
                         EngineAction::PassThrough { .. } => (true, false, false, false),
                         EngineAction::UpdatePreedit { .. } => (false, false, false, false),
                         EngineAction::Commit {
@@ -1636,12 +1743,12 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
                 }
 
                 // Schedule debounced async L2 inference
-                let maybe_trigger = match &action {
+                let maybe_trigger = match action {
                     EngineAction::UpdatePreedit { llm_trigger, .. }
                     | EngineAction::PassThrough { llm_trigger, .. } => llm_trigger.clone(),
                     EngineAction::Commit { .. } => None,
                 };
-                let maybe_semantic = match &action {
+                let maybe_semantic = match action {
                     EngineAction::Commit {
                         semantic_trigger, ..
                     }
@@ -1838,11 +1945,8 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
                     }
                 }
 
-                let chromium_client = window::is_chromium_client(&entry.engine.ctx.window.app_class);
-                (action, chromium_client)
-            };
-
-            DaemonResponse::Action { action, chromium_client }
+                response
+            }
         }
     }
 }

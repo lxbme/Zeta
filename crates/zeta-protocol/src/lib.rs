@@ -3,8 +3,9 @@ pub mod ipc;
 use serde::{Deserialize, Serialize};
 use zeta_core::voice::VoiceConfig;
 use zeta_core::{
-    Candidate, CandidateLang, DownloadMirror, EngineAction, InputMode, KeyModifiers,
-    LlmProviderKind, ModelCatalogEntry, SemanticApplyMode, StatsSnapshot, ThemeConfig,
+    Candidate, CandidateLang, DownloadMirror, EditId, EngineAction, InputMode, KeyEvent,
+    KeyModifiers, LlmProviderKind, ModelCatalogEntry, Outcome, SemanticApplyMode, StatsSnapshot,
+    ThemeConfig,
 };
 
 /// After VoiceStart this connection carries only voice commands/events. EOF cancels.
@@ -27,6 +28,9 @@ pub enum VoiceEvent {
 
 /// Wire protocol version between `zeta-daemon` and all frontends / CLI / Phase 3 GUI.
 pub const PROTOCOL_VERSION: u32 = 1;
+
+/// Maximum number of recent decisions and undelivered receipts per session.
+pub const EDIT_WINDOW: usize = 64;
 
 fn default_memory_limit() -> usize {
     50
@@ -292,12 +296,58 @@ pub struct AssetStatusDto {
     pub active_task: Option<AssetTaskProgressDto>,
 }
 
+/// The frontend must withhold the key and all text in sensitive fields.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EditEvidence {
+    /// Only fresh same-focus application text before a collapsed selection.
+    /// None for predictions, external edits, stale or missing evidence.
+    pub confirmed_before: Option<String>,
+    #[serde(default)]
+    pub temporary_preedit: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EditReceipt {
+    pub id: EditId,
+    pub outcome: Outcome,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifiedKey {
+    pub daemon_epoch: u64,
+    pub session_id: String,
+    pub focus_epoch: u64,
+    pub seq: u64,
+    pub key: KeyEvent,
+    pub evidence: EditEvidence,
+    #[serde(default)]
+    pub receipts: Vec<EditReceipt>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EditReply {
+    pub id: EditId,
+    pub action: EngineAction,
+    /// A nonzero deletion requires this exact suffix at execution time.
+    pub expected_suffix: Option<String>,
+    pub preserved_boundary: bool,
+    pub chromium_client: bool,
+    /// A picker commit can also start the next popup composition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_preedit: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum DaemonRequest {
     VoiceStart { config: VoiceConfig },
     VoiceCommitted { session_id: String },
     Ping,
+    VerifiedKey(VerifiedKey),
+    EditReceipts {
+        session_id: String,
+        receipts: Vec<EditReceipt>,
+    },
     Status,
     FocusIn {
         session_id: String,
@@ -426,7 +476,12 @@ pub enum DaemonResponse {
         version: String,
         pinyin_engine: String,
         llm_profile: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        verified_edits_v1: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        daemon_epoch: Option<u64>,
     },
+    EditReply(EditReply),
     Status {
         protocol_version: u32,
         active_sessions: usize,
@@ -534,6 +589,23 @@ impl DaemonResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edit_v1_legacy() {
+        let pong = r#"{"op":"pong","protocol_version":1,"version":"old","pinyin_engine":"mock","llm_profile":"none"}"#;
+        let old_pong = serde_json::from_str::<DaemonResponse>(pong).unwrap();
+        let DaemonResponse::Pong {
+            verified_edits_v1,
+            daemon_epoch,
+            ..
+        } = &old_pong
+        else {
+            panic!("expected pong")
+        };
+        assert!(!verified_edits_v1);
+        assert_eq!(*daemon_epoch, None);
+        assert_eq!(serde_json::to_string(&old_pong).unwrap(), pong);
+    }
 
     #[test]
     fn older_daemons_default_to_normal_wayland_delivery() {

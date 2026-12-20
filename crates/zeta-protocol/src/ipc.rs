@@ -375,6 +375,8 @@ mod tests {
                         version: "test".into(),
                         pinyin_engine: "mock".into(),
                         llm_profile: "none".into(),
+                        verified_edits_v1: true,
+                        daemon_epoch: Some(1),
                     };
                     let mut out = serde_json::to_string(&resp).unwrap();
                     out.push('\n');

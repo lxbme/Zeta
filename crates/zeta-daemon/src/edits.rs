@@ -1,0 +1,412 @@
+use std::collections::VecDeque;
+
+use zeta_core::{EditId, EngineAction, Outcome, ZetaEngine};
+use zeta_protocol::{EDIT_WINDOW, EditReply, VerifiedKey};
+
+struct Decision {
+    reply: EditReply,
+    outcome: Option<Outcome>,
+}
+
+/// Owned by a single session. The session lock covers lookup, engine dispatch
+/// and recording so two connections retrying concurrently cannot both run.
+#[derive(Default)]
+pub(crate) struct EditLedger {
+    highest: u64,
+    focus: Option<u64>,
+    recent: VecDeque<Decision>,
+}
+
+impl EditLedger {
+    pub(crate) fn invalidate_focus(&mut self) {
+        // Legacy focus notifications have no epoch and may be repeated.
+        // Invalidate the last observed target only once.
+        if !self.recent.is_empty() {
+            self.recent.clear();
+            self.focus = self.focus.map(|epoch| epoch.saturating_add(1));
+        }
+    }
+
+    pub(crate) fn replay(&mut self, key: &VerifiedKey) -> Result<Option<EditReply>, &'static str> {
+        if self.focus.is_some_and(|current| key.focus_epoch < current) {
+            return Err("expired focus");
+        }
+        if key.seq <= self.highest {
+            return self
+                .recent
+                .iter()
+                .find(|decision| {
+                    let id = &decision.reply.id;
+                    id.focus_epoch == key.focus_epoch && id.op_seq == key.seq
+                })
+                .map(|decision| Some(decision.reply.clone()))
+                .ok_or("expired sequence");
+        }
+        if self.focus != Some(key.focus_epoch) {
+            self.recent.clear();
+            self.focus = Some(key.focus_epoch);
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn process(&mut self, engine: &mut ZetaEngine, input: &VerifiedKey) -> EditReply {
+        let before = input.evidence.confirmed_before.as_deref();
+        engine.set_temporary_preedit(input.evidence.temporary_preedit);
+        let raw = engine.stream_word().to_owned();
+        let previous_id = engine.composition().id();
+        let action = engine.process_verified_key(&input.key, input.focus_epoch, before);
+        let mut composition_id = engine.composition().id();
+        let mut expected_suffix = None;
+        let mut next_preedit = None;
+        if let EngineAction::Commit {
+            delete_before_chars,
+            ..
+        } = &action
+        {
+            // A post-commit picker can accept a choice and begin the next
+            // composition in one key. The receipt belongs to the choice.
+            if !engine.active_raw().is_empty() {
+                composition_id = previous_id;
+            }
+            if *delete_before_chars > 0 {
+                expected_suffix = if raw.chars().count() == *delete_before_chars {
+                    Some(raw)
+                } else {
+                    // A post-commit correction or undo targets a confirmed
+                    // application suffix which may contain multibyte text.
+                    before
+                        .and_then(|text| suffix(text, *delete_before_chars))
+                        .map(str::to_owned)
+                };
+            }
+            next_preedit = (!engine.preedit().is_empty()).then(|| engine.preedit().to_owned());
+        }
+        let reply = EditReply {
+            id: EditId {
+                daemon_epoch: input.daemon_epoch,
+                session_id: input.session_id.clone(),
+                focus_epoch: input.focus_epoch,
+                composition_id,
+                revision: engine.composition().revision(),
+                op_seq: input.seq,
+            },
+            action,
+            expected_suffix,
+            preserved_boundary: engine.preserved_boundary(),
+            chromium_client: crate::window::is_chromium_client(&engine.ctx.window.app_class),
+            next_preedit,
+        };
+        self.highest = input.seq;
+        if self.recent.len() == EDIT_WINDOW {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(Decision {
+            reply: reply.clone(),
+            outcome: None,
+        });
+        reply
+    }
+
+    /// True only when this is the first confirmation of a pending commit.
+    pub(crate) fn accept(&mut self, id: &EditId, result: Outcome) -> bool {
+        let Some(decision) = self.recent.iter_mut().find(|item| item.reply.id == *id) else {
+            return false;
+        };
+        if decision.outcome.is_some()
+            || !matches!(decision.reply.action, EngineAction::Commit { .. })
+        {
+            return false;
+        }
+        decision.outcome = Some(result);
+        result == Outcome::Applied
+    }
+}
+
+fn suffix(text: &str, chars: usize) -> Option<&str> {
+    let (offset, _) = text.char_indices().rev().nth(chars.checked_sub(1)?)?;
+    Some(&text[offset..])
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::*;
+    use zeta_core::{EditId, InputMode, Outcome};
+    use zeta_protocol::{EditEvidence, EditReceipt, EditReply, VerifiedKey};
+
+    fn daemon() -> Arc<DaemonState> {
+        let mut config = ZetaConfig::default();
+        config.general.input_mode = InputMode::StreamReplace;
+        config.general.stream_fallback_apps.clear();
+        config.llm.active_profile.clear();
+        Arc::new(DaemonState {
+            daemon_epoch: 9,
+            config_path: None,
+            runtime: RwLock::new(RuntimeBundle {
+                lexicon: Arc::new(EnglishLexicon::from_config(&config)),
+                llm: Arc::new(LlmClient::new(config.llm.clone())),
+                config,
+                reload_count: 0,
+                last_reload_error: None,
+            }),
+            pinyin: Arc::new(MockPinyinEngine::default()),
+            memory: Arc::new(MemoryStore::open_in_memory().unwrap()),
+            telemetry: Arc::new(TelemetryStore::open(None)),
+            sidecar: Arc::new(ManagedLlamaSidecar::new()),
+            assets: Arc::new(ManagedAssetInstaller::new()),
+            window_tracker: Arc::new(window::NoopWindowTracker),
+            active_window: Arc::new(RwLock::new(WindowInfo {
+                app_class: "chromium".into(),
+                app_title: String::new(),
+            })),
+            tab_picker_grid: false.into(),
+            sessions: Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn key(seq: u64, ch: char, before: Option<&str>) -> VerifiedKey {
+        VerifiedKey {
+            daemon_epoch: 9,
+            session_id: "ime".into(),
+            focus_epoch: 3,
+            seq,
+            key: KeyEvent::from_char(ch),
+            evidence: EditEvidence {
+                confirmed_before: before.map(str::to_owned),
+                temporary_preedit: false,
+            },
+            receipts: vec![],
+        }
+    }
+
+    async fn send(state: &Arc<DaemonState>, request: VerifiedKey) -> EditReply {
+        match dispatch_request(DaemonRequest::VerifiedKey(request), state).await {
+            DaemonResponse::EditReply(edit) => edit,
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn edit_v1_replay() {
+        let state = daemon();
+        for (i, ch) in "nihao".chars().enumerate() {
+            send(&state, key(i as u64 + 1, ch, None)).await;
+        }
+        let commit = key(6, ' ', Some("🙂nihao"));
+        let before = state.telemetry.snapshot(0, 0.0).total_keystrokes;
+        let first = send(&state, commit.clone()).await;
+        let retry = send(&state, commit).await;
+        assert_eq!(first, retry);
+        assert!(first.chromium_client);
+        assert!(!first.preserved_boundary);
+        assert_eq!(first.expected_suffix.as_deref(), Some("nihao"));
+        assert!(
+            matches!(&first.action, EngineAction::Commit { text, delete_before_chars: 5, .. } if text == "你好")
+        );
+        let key_calls = state.telemetry.snapshot(0, 0.0).total_keystrokes - before;
+        let mut sessions = state.sessions.lock().await;
+        let session = sessions.get_mut("ime").unwrap();
+        assert_eq!(first.id.composition_id, session.engine.composition().id());
+        assert_eq!(first.id.revision, session.engine.composition().revision());
+        let applied_receipts = [first, retry]
+            .iter()
+            .filter(|reply| session.edits.accept(&reply.id, Outcome::Applied))
+            .count();
+        assert_eq!((key_calls, applied_receipts), (1, 1));
+    }
+
+    async fn rejected(state: &Arc<DaemonState>, request: VerifiedKey) {
+        assert!(matches!(
+            dispatch_request(DaemonRequest::VerifiedKey(request), state).await,
+            DaemonResponse::Error { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn edit_v1_picker_append_identifies_the_replaced_composition() {
+        let state = daemon();
+        for (i, ch) in "nihao".chars().enumerate() {
+            send(&state, key(i as u64 + 1, ch, None)).await;
+        }
+        let first = send(&state, key(6, ' ', Some("nihao"))).await;
+        let mut tab = key(7, ' ', Some("🙂你好"));
+        tab.key = KeyEvent::special(keysym::TAB, Default::default());
+        let picker = send(&state, tab).await;
+        assert!(matches!(picker.action, EngineAction::UpdatePreedit { .. }));
+        let corrected = send(&state, key(8, 'n', Some("🙂你好"))).await;
+        assert!(matches!(
+            corrected.action,
+            EngineAction::Commit {
+                delete_before_chars: 2,
+                ..
+            }
+        ));
+        assert_eq!(corrected.expected_suffix.as_deref(), Some("你好"));
+        assert_eq!(corrected.id.composition_id, first.id.composition_id);
+        let next = send(&state, key(9, 'i', None)).await;
+        assert_ne!(next.id.composition_id, corrected.id.composition_id);
+    }
+
+    #[tokio::test]
+    async fn edit_v1_sensitive_focus_clears_replays_and_receipts_until_new_focus() {
+        let state = daemon();
+        let mut letter = key(1, 'n', None);
+        letter.evidence.temporary_preedit = true;
+        send(&state, letter).await;
+        let commit = send(&state, key(2, ' ', None)).await;
+        for is_password in [true, true, false] {
+            let focus = DaemonRequest::FocusIn {
+                session_id: "ime".into(),
+                app_class: "test".into(),
+                app_title: String::new(),
+                is_password,
+            };
+            dispatch_request(focus, &state).await;
+            rejected(&state, key(2, ' ', None)).await;
+            let mut sessions = state.sessions.lock().await;
+            let entry = sessions.get_mut("ime").unwrap();
+            assert!(!entry.edits.accept(&commit.id, Outcome::Applied));
+            assert!(entry.engine.active_raw().is_empty());
+        }
+        let mut letter = key(3, 'a', None);
+        letter.focus_epoch = 5;
+        send(&state, letter).await;
+        assert_eq!(state.telemetry.snapshot(0, 0.0).total_keystrokes, 3);
+    }
+
+    #[tokio::test]
+    async fn edit_v1_modifier_does_not_reopen_old_unverified_action_path() {
+        let state = daemon();
+        let mut modifier = key(1, ' ', None);
+        modifier.key = KeyEvent::special(0xffe1, Default::default());
+        let first = send(&state, modifier.clone()).await;
+        assert!(matches!(first.action, EngineAction::PassThrough { .. }));
+        assert_eq!(first, send(&state, modifier).await);
+        assert_eq!(state.telemetry.snapshot(0, 0.0).total_keystrokes, 0);
+    }
+
+    #[tokio::test]
+    async fn edit_v1_64_decisions_per_session_with_high_water_mark() {
+        let state = daemon();
+        for seq in 1..=65 {
+            send(&state, key(seq, ' ', None)).await;
+        }
+        rejected(&state, key(1, ' ', None)).await;
+        let cached = send(&state, key(2, ' ', None)).await;
+        assert_eq!(cached.id.op_seq, 2);
+        assert_eq!(state.telemetry.snapshot(0, 0.0).total_keystrokes, 65);
+        let mut other = key(1, 'a', None);
+        other.session_id = "other".into();
+        let fresh = send(&state, other).await;
+        assert_eq!(fresh.id.session_id, "other");
+        assert_eq!(state.telemetry.snapshot(0, 0.0).total_keystrokes, 66);
+    }
+
+    #[tokio::test]
+    async fn edit_v1_fallback_and_focus_invalidation() {
+        let state = daemon();
+        send(&state, key(1, 'n', None)).await;
+        let preserved = send(&state, key(2, ' ', None)).await;
+        assert!(preserved.preserved_boundary);
+        assert!(matches!(preserved.action, EngineAction::PassThrough { .. }));
+        let mut popup = key(3, 'n', None);
+        popup.evidence.temporary_preedit = true;
+        let displayed = send(&state, popup).await;
+        assert!(
+            matches!(&displayed.action, EngineAction::UpdatePreedit { preedit, .. } if preedit == "n")
+        );
+        let mut next = key(4, 'a', None);
+        next.focus_epoch = 4;
+        let fresh = send(&state, next).await;
+        assert_eq!(fresh.id.focus_epoch, 4);
+        assert!(matches!(fresh.action, EngineAction::PassThrough { .. }));
+        rejected(&state, key(2, ' ', None)).await;
+        rejected(&state, key(5, ' ', None)).await;
+        let mut stale = key(5, ' ', None);
+        stale.daemon_epoch = 8;
+        stale.focus_epoch = 4;
+        rejected(&state, stale).await;
+        assert_eq!(state.telemetry.snapshot(0, 0.0).total_keystrokes, 4);
+    }
+
+    #[tokio::test]
+    async fn edit_v1_receipts_match_every_id_field_and_first_result_is_final() {
+        let state = daemon();
+        for (offset, outcome) in [Outcome::Rejected, Outcome::Unknown, Outcome::Applied]
+            .into_iter()
+            .enumerate()
+        {
+            let seq = 2 * offset as u64 + 1;
+            let mut letter = key(seq, 'n', None);
+            letter.evidence.temporary_preedit = true;
+            let preedit = send(&state, letter).await;
+            let edit = send(&state, key(seq + 1, ' ', None)).await;
+            assert!(matches!(edit.action, EngineAction::Commit { .. }));
+            let mut sessions = state.sessions.lock().await;
+            let ledger = &mut sessions.get_mut("ime").unwrap().edits;
+            assert!(!ledger.accept(&preedit.id, Outcome::Applied));
+            let id = edit.id;
+            for other in [
+                EditId {
+                    session_id: "other".into(),
+                    ..id.clone()
+                },
+                EditId {
+                    daemon_epoch: 8,
+                    ..id.clone()
+                },
+                EditId {
+                    focus_epoch: 2,
+                    ..id.clone()
+                },
+                EditId {
+                    composition_id: id.composition_id + 1,
+                    ..id.clone()
+                },
+                EditId {
+                    revision: id.revision + 1,
+                    ..id.clone()
+                },
+                EditId {
+                    op_seq: 999,
+                    ..id.clone()
+                },
+            ] {
+                assert!(!ledger.accept(&other, Outcome::Applied));
+            }
+            assert_eq!(ledger.accept(&id, outcome), outcome == Outcome::Applied);
+            assert!(!ledger.accept(&id, Outcome::Applied));
+        }
+    }
+
+    #[tokio::test]
+    async fn edit_v1_receipts_arrive_on_key_or_idle_without_dispatching_another_key() {
+        let state = daemon();
+        let mut letter = key(1, 'n', None);
+        letter.evidence.temporary_preedit = true;
+        send(&state, letter.clone()).await;
+        let first = send(&state, key(2, ' ', None)).await;
+        letter.seq = 3;
+        letter.receipts.push(EditReceipt {
+            id: first.id.clone(),
+            outcome: Outcome::Applied,
+        });
+        send(&state, letter).await;
+        let second = send(&state, key(4, ' ', None)).await;
+        let drain = DaemonRequest::EditReceipts {
+            session_id: "ime".into(),
+            receipts: vec![EditReceipt {
+                id: second.id.clone(),
+                outcome: Outcome::Applied,
+            }],
+        };
+        assert!(matches!(
+            dispatch_request(drain, &state).await,
+            DaemonResponse::Ok { .. }
+        ));
+        let mut sessions = state.sessions.lock().await;
+        let ledger = &mut sessions.get_mut("ime").unwrap().edits;
+        assert!(!ledger.accept(&first.id, Outcome::Applied));
+        assert!(!ledger.accept(&second.id, Outcome::Applied));
+        assert_eq!(state.telemetry.snapshot(0, 0.0).total_keystrokes, 4);
+    }
+}
