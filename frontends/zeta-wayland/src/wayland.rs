@@ -55,6 +55,7 @@ struct PendingImState {
     surrounding_anchor: usize,
     has_surrounding: bool,
     ordinary_text: bool,
+    has_content_type: bool,
     learning_suspended: bool,
     in_batch: bool,
     fresh_surrounding: bool,
@@ -661,19 +662,20 @@ impl WaylandImeState {
         // A done *after* the transaction must never trigger another deletion.
         let sent = self.serial;
         let check_serial = self.strict_serial && delete_bytes.is_some() && self.im_queue.is_some();
+        if original_serial == sent
+            && let Some(token) = learning_token
+        {
+            self.learning_receipt = if self.chromium_client && delete_before_chars > 0 {
+                learning::Receipt::chromium(
+                    token, &self.pending, expected.as_deref(), delete_before_chars, text,
+                )
+            } else {
+                learning::Receipt::prepare(
+                    token, &self.pending, expected.as_deref(), delete_before_chars, delete_bytes, text,
+                )
+            };
+        }
         if let Some(queue) = &self.im_queue {
-            if original_serial == sent
-                && let Some(token) = learning_token
-            {
-                self.learning_receipt = learning::Receipt::prepare(
-                    token,
-                    &self.pending,
-                    expected.as_deref(),
-                    delete_before_chars,
-                    delete_bytes,
-                    text,
-                );
-            }
             // A pre-submit fence also lets us reject an old echo queued
             // before this transaction, without adding a blocking roundtrip.
             if check_serial || self.learning_receipt.is_some() {
@@ -747,7 +749,15 @@ impl WaylandImeState {
             return;
         }
 
-        self.learning_receipt = None;
+        if self.learning_receipt.is_some() {
+            let focus = self.focus_epoch;
+            self.settle_chromium_edit();
+            self.learning_receipt = None;
+            if focus != self.focus_epoch || !self.active || self.is_address || self.is_password {
+                self.forward_app_press(time, evdev_key);
+                return;
+            }
+        }
         self.collection = None;
         let modifiers = self.current_modifiers();
 
@@ -861,6 +871,20 @@ impl WaylandImeState {
                 let focus = self.focus_epoch;
                 if !preedit.is_empty() || self.has_active_preedit {
                     self.commit_preedit(&preedit, cursor);
+                } else if self.chromium_client
+                    && composition.is_some()
+                    && !self.is_password
+                    && !self.pending.in_batch
+                    && !matches!(
+                        self.popup.last_content,
+                        Some(PopupContent::Candidates { composition: Some(_), .. })
+                    )
+                    && let Some(im) = &self.im
+                {
+                    // Chromium can still be showing the pre-Space pinyin in
+                    // surrounding_text. Request the latest editor snapshot
+                    // while the user is choosing, before staging a correction.
+                    im.commit(self.serial);
                 }
                 if preedit.is_empty() && candidates.is_empty() {
                     self.hide_popup();
@@ -1162,6 +1186,7 @@ impl Dispatch<ZwpInputMethodV2, ()> for WaylandImeState {
                 // Some clients reactivate the same widget. Keep typing
                 // intact, but never credit a picker across that ambiguity.
                 state.pending.learning_suspended |= state.active;
+                state.pending.has_content_type = false;
                 state.pending.ordinary_text = false;
                 state.pending.fresh_surrounding = false;
                 state.focus_epoch = state.focus_epoch.wrapping_add(1);
@@ -1173,6 +1198,7 @@ impl Dispatch<ZwpInputMethodV2, ()> for WaylandImeState {
             zwp_input_method_v2::Event::Deactivate => {
                 state.cancel_collection();
                 state.learning_receipt = None;
+                state.pending.has_content_type = false;
                 state.pending.ordinary_text = false;
                 state.voice_changed_context(true);
                 state.voice_keys.clear();
@@ -1221,9 +1247,13 @@ impl Dispatch<ZwpInputMethodV2, ()> for WaylandImeState {
                         ContentPurpose::Normal | ContentPurpose::Alpha | ContentPurpose::Name
                     )
                 ) && matches!(hint, WEnum::Value(_));
-                if state.active && state.pending.ordinary_text != ordinary_text {
+                // The first content type can arrive with Chromium's first text echo.
+                if state.active && state.pending.has_content_type
+                    && state.pending.ordinary_text != ordinary_text
+                {
                     state.pending.learning_suspended = true;
                 }
+                state.pending.has_content_type = true;
                 state.pending.ordinary_text = ordinary_text;
                 state.pending.is_address = matches!(
                     purpose,
@@ -1246,19 +1276,31 @@ impl Dispatch<ZwpInputMethodV2, ()> for WaylandImeState {
             }
             zwp_input_method_v2::Event::Done => {
                 state.pending.in_batch = false;
-                // Consume on the first batch only. A later matching string
-                // cannot rescue a missing, ambiguous or mismatched echo.
+                let serial = state.serial;
+                state.serial = serial.wrapping_add(1);
                 if let Some(receipt) = state.learning_receipt.take()
-                    && state.serial_before_commit == Some(state.serial)
-                    && let Some(token) = receipt.confirm(&state.pending)
+                    && state.serial_before_commit == Some(serial)
                 {
-                    let _ = state.client.request(&DaemonRequest::ConfirmLearning {
-                        session_id: state.session_id.clone(),
-                        token,
-                    });
+                    match receipt.observe(&state.pending) {
+                        learning::Outcome::Confirm(token) => {
+                            let _ = state.client.request(&DaemonRequest::ConfirmLearning {
+                                session_id: state.session_id.clone(),
+                                token,
+                            });
+                        }
+                        learning::Outcome::Advance(receipt) => {
+                            // A state-only commit lets Chromium release its next queued
+                            // snapshot. Never repeat the deletion or the insertion.
+                            if let Some(im) = &state.im {
+                                state.learning_receipt = Some(receipt);
+                                state.serial_before_commit = Some(state.serial);
+                                im.commit(state.serial);
+                            }
+                        }
+                        learning::Outcome::Reject => {}
+                    }
                 }
                 state.pending.fresh_surrounding = false;
-                state.serial = state.serial.wrapping_add(1);
                 let was_active = state.active;
                 state.active = state.pending.active;
                 if state.is_address != state.pending.is_address && was_active {

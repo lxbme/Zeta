@@ -275,6 +275,15 @@ fn alt_shortcuts_fail_open_without_a_daemon() {
 
 #[test]
 fn collecting_an_edited_range_never_changes_the_editor() {
+    check_picker_collection(false);
+}
+
+#[test]
+fn chromium_picker_requests_fresh_context_without_resending_the_edit() {
+    check_picker_collection(true);
+}
+
+fn check_picker_collection(chromium_client: bool) {
     use zeta_protocol::{
         CollectionOffer, PersonalKey, PersonalLanguage, PersonalReply, PersonalResult,
     };
@@ -340,7 +349,7 @@ fn collecting_an_edited_range_never_changes_the_editor() {
                 action,
                 collection: Some(collection),
                 learning_token: None,
-                chromium_client: false,
+                chromium_client,
             }),
             DaemonRequest::KeyEvent {
                 keyval: keysym::TAB,
@@ -400,6 +409,11 @@ fn collecting_an_edited_range_never_changes_the_editor() {
         text.clone()
     };
     tap(&mut kb, 15);
+    assert!(kb.events().is_empty());
+    if chromium_client {
+        assert_eq!(kb.editor_requests, ["commit"]);
+        kb.editor_requests.clear();
+    }
     assert!(heading(&kb).contains("Ctrl+Shift+S"));
     shortcut(&mut kb);
     assert!(heading(&kb).contains("林钰墨  lin yu mo"));

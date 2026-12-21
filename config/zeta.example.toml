@@ -9,11 +9,12 @@
 # Default Rime schema (installed via rime-pinyin-simp or rime-ice)
 rime_schema = "pinyin_simp"
 rime_shared_data_dir = "/usr/share/rime-data"
-# Experimental, requires rime_ice and a daemon restart. Learn complete words
-# picked character by character with Tab after a matching Wayland text echo.
-# Rebuild a private Rime profile from personal-v1.db beside memory_db_path.
+# Remember words picked character by character with Tab after Wayland confirms
+# the edit. Ordinary typing does not add words to the personal dictionary.
+# With deployed Rime Ice assets and librime 1.18+, use personal words in
+# sentences through a private Rime profile. Restart after changing this option.
 # Manual collection and exact spelling lookup also work with this option off.
-rime_manual_learning = false
+rime_manual_learning = true
 # Interaction mode:
 #   "stream_replace" — English-default continuous typing, replaces Chinese/mixed in-place at Space/punct
 #   "preedit_popup"  — Traditional IME candidate popup
