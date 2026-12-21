@@ -83,7 +83,8 @@ pub struct GeneralConfig {
     pub rime_schema: String,
     pub rime_shared_data_dir: PathBuf,
     pub rime_user_data_dir: Option<PathBuf>,
-    /// Experimental, explicit Tab choices only. Requires a daemon restart.
+    /// Remember confirmed Tab picks and use personal words in Rime Ice sentences.
+    /// Restart the daemon after changing this option.
     pub rime_manual_learning: bool,
     /// Interaction mode: `"preedit_popup"` or `"stream_replace"`.
     pub input_mode: InputMode,
@@ -104,7 +105,7 @@ impl Default for GeneralConfig {
             rime_schema,
             rime_shared_data_dir,
             rime_user_data_dir: None,
-            rime_manual_learning: false,
+            rime_manual_learning: true,
             input_mode: InputMode::PreeditPopup,
             stream_fallback_apps: Vec::new(),
             stream_cycle_window_ms: 4_000,
@@ -674,6 +675,15 @@ pub fn find_companion_binary(name: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manual_learning_defaults_on_and_respects_explicit_opt_out() {
+        assert!(ZetaConfig::default().general.rime_manual_learning);
+        let existing: ZetaConfig = toml::from_str("[general]\nrime_schema = 'rime_ice'").unwrap();
+        assert!(existing.general.rime_manual_learning);
+        let disabled: ZetaConfig = toml::from_str("[general]\nrime_manual_learning = false").unwrap();
+        assert!(!disabled.general.rime_manual_learning);
+    }
 
     #[test]
     fn parse_default_undo_shortcut() {
