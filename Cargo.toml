@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/zeta-personal",
     "crates/zeta-core",
     "crates/zeta-protocol",
     "crates/zeta-rime",

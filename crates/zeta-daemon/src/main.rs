@@ -1,3 +1,5 @@
+mod manual;
+mod personal;
 mod voice;
 mod assets;
 #[cfg(unix)]
@@ -75,6 +77,9 @@ fn typing_debounce(ms: u64, gap: Duration, cloud: bool, typo: bool) -> Duration 
 
 struct SessionEntry {
     engine: ZetaEngine,
+    manual: manual::ManualReceipts,
+    collection: Option<personal::Offer>,
+    personal_view: Option<Arc<zeta_personal::LearningView>>,
     pending_llm: Option<AbortHandle>,
     pending_semantic: Option<AbortHandle>,
     async_update: Option<DaemonResponse>,
@@ -108,6 +113,7 @@ struct DaemonState {
     runtime: RwLock<RuntimeBundle>,
     pinyin: Arc<dyn PinyinEngine>,
     memory: Arc<MemoryStore>,
+    personal: Option<personal::Personal>,
     telemetry: Arc<TelemetryStore>,
     sidecar: Arc<ManagedLlamaSidecar>,
     assets: Arc<ManagedAssetInstaller>,
@@ -131,6 +137,9 @@ impl DaemonState {
         );
         SessionEntry {
             engine,
+            manual: Default::default(),
+            collection: None,
+            personal_view: None,
             pending_llm: None,
             pending_semantic: None,
             async_update: None,
@@ -632,6 +641,8 @@ impl DaemonState {
                 h.abort();
             }
             entry.async_update = None;
+            entry.collection = None;
+            entry.manual.cancel_pending();
             entry.engine.apply_hot_reload(cfg.clone(), lex.clone());
             if let Some(tx) = &entry.push_tx {
                 let _ = tx.send(DaemonResponse::VoiceSettings { config: cfg.voice.clone() });
@@ -731,6 +742,22 @@ impl DaemonState {
                 Some("Run `zeta-cli init` to install rime-ice & wanxiang grammar.".into())
             },
         });
+
+        if cfg.general.rime_manual_learning || self.pinyin.supports_word_learning() {
+            let enabled = self.pinyin.supports_word_learning();
+            checks.push(DoctorCheck {
+                id: "rime_manual_learning".into(),
+                title: "Tab word learning".into(),
+                status: if enabled && cfg.general.rime_manual_learning {
+                    CheckSeverity::Ok
+                } else {
+                    CheckSeverity::Warn
+                },
+                detail: format!("private dictionary active={enabled}"),
+                hint: (!enabled || !cfg.general.rime_manual_learning).then(||
+                    "Check the deployed rime_ice schema and librime 1.18+ and restart zeta-daemon.".into()),
+            });
+        }
 
         // 3. Wanxiang N-gram grammar file (when using rime_ice)
         let gram_path = cfg.general.rime_shared_data_dir.join("wanxiang-lts-zh-hans.gram");
@@ -843,6 +870,22 @@ impl DaemonState {
                 }),
             }
         }
+
+        let status = self.personal.as_ref().map(|p| p.service.status());
+        checks.push(DoctorCheck {
+            id: "personal".into(),
+            title: "Personal dictionary".into(),
+            status: if status.as_ref().is_some_and(|s| !s.read_only && s.save_error.is_none()) {
+                CheckSeverity::Ok
+            } else {
+                CheckSeverity::Warn
+            },
+            detail: status.map_or_else(|| "unavailable".into(), |s| format!(
+                "visible={}, saved={}, pending={}, paused={}, read_only={}, save_error={}",
+                s.visible.seq, s.saved.seq, s.pending_writes, s.paused, s.read_only, s.save_error.is_some()
+            )),
+            hint: None,
+        });
 
         // 7. Memory DB
         let mem_count = self.memory.list_entries(1000).map(|v| v.len()).unwrap_or(0);
@@ -957,6 +1000,24 @@ async fn main() -> Result<()> {
     let config = ZetaConfig::load_or_default(config_path.as_deref())?;
     let socket_path = args.socket.unwrap_or_else(|| config.resolved_socket_path());
 
+    let db_path = config.resolved_memory_db_path();
+    let store_config = zeta_personal::StoreConfig::beside_legacy(&db_path);
+    // An unsafe alias must never open the personal file as legacy corrections.
+    let memory = Arc::new(if store_config.is_err() {
+        tracing::warn!("unsafe dictionary path, using in-memory corrections");
+        MemoryStore::open_in_memory()?
+    } else {
+        MemoryStore::open(&db_path)?
+    });
+    let service = match store_config.map_err(anyhow::Error::from)
+        .and_then(|cfg| personal::open(cfg, &memory))
+    {
+        Ok(service) => Some(service),
+        Err(_) => {
+            tracing::warn!("personal dictionary unavailable, continuing without learning");
+            None
+        }
+    };
     let pinyin: Arc<dyn PinyinEngine> = if args.mock_pinyin {
         tracing::info!("using mock pinyin engine");
         Arc::new(MockPinyinEngine::default())
@@ -983,7 +1044,17 @@ async fn main() -> Result<()> {
                 );
                 (detected_dir, detected_schema)
             };
-            match RimePinyinEngine::new(&shared_dir, &user_dir, &schema_name) {
+            let regular = || RimePinyinEngine::new(&shared_dir, &user_dir, &schema_name);
+            let engine = if config.general.rime_manual_learning && service.is_some() {
+                RimePinyinEngine::new_with_learning(&shared_dir, &user_dir, &schema_name)
+                    .or_else(|_| {
+                        tracing::warn!("private Rime learning unavailable, using ordinary Rime");
+                        regular()
+                    })
+            } else {
+                regular()
+            };
+            match engine {
                 Ok(engine) => Arc::new(engine),
                 Err(e) => {
                     tracing::warn!(error = %e, "failed to initialize librime, falling back to mock pinyin");
@@ -998,8 +1069,6 @@ async fn main() -> Result<()> {
         }
     };
 
-    let db_path = config.resolved_memory_db_path();
-    let memory = Arc::new(MemoryStore::open(&db_path)?);
     let stats_path = config.resolved_stats_path();
     let telemetry = Arc::new(TelemetryStore::open(Some(stats_path)));
     let sidecar = Arc::new(ManagedLlamaSidecar::new());
@@ -1032,6 +1101,7 @@ async fn main() -> Result<()> {
             reload_count: 0,
             last_reload_error: None,
         }),
+        personal: service.map(|s| personal::Personal::new(s, pinyin.clone())),
         pinyin,
         memory,
         telemetry,
@@ -1074,6 +1144,20 @@ async fn main() -> Result<()> {
         "zeta-daemon listening"
     );
 
+    // Service managers normally send SIGTERM. Let the private Rime profile
+    // drop on that path as well as on an interactive Ctrl-C.
+    #[cfg(unix)]
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let shutdown = async {
+        #[cfg(unix)]
+        tokio::select! {
+            _ = terminate.recv() => {},
+            _ = tokio::signal::ctrl_c() => {},
+        }
+        #[cfg(not(unix))]
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    tokio::pin!(shutdown);
     loop {
         tokio::select! {
             accept_res = listener.accept() => {
@@ -1091,13 +1175,18 @@ async fn main() -> Result<()> {
                     }
                 }
             }
-            _ = tokio::signal::ctrl_c() => {
+            _ = &mut shutdown => {
                 tracing::info!("shutting down zeta-daemon");
                 break;
             }
         }
     }
 
+    if let Some(personal) = &state.personal
+        && personal.service.shutdown().is_err()
+    {
+        tracing::error!("personal dictionary has unsaved changes at shutdown");
+    }
     state.sidecar.stop().await;
     state.telemetry.flush();
     listener.cleanup();
@@ -1262,6 +1351,23 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
                 message: format!("listing memory failed: {e}"),
             },
         },
+        DaemonRequest::CollectCandidate { session_id, token, key } => {
+            DaemonResponse::Personal(personal::collect_candidate(state, &session_id, &token, key).await)
+        }
+        DaemonRequest::Personal { command } => {
+            DaemonResponse::Personal(personal::request(state, command).await)
+        }
+        DaemonRequest::ConfirmLearning { session_id, token } => {
+            let mut sessions = state.sessions.lock().await;
+            if let Some(entry) = sessions.get_mut(&session_id)
+                && let Some(personal) = &state.personal
+                && entry.manual.confirm(&token, personal).is_err()
+            {
+                tracing::warn!("could not apply confirmed manual word");
+                return DaemonResponse::Error { message: "manual learning failed".into() };
+            }
+            DaemonResponse::OK
+        }
         DaemonRequest::ForgetMemory { raw } => match state.memory.forget(&raw) {
             Ok(deleted) => DaemonResponse::MemoryModified { deleted },
             Err(e) => DaemonResponse::Error {
@@ -1450,6 +1556,8 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
                 handle.abort();
             }
             entry.async_update = None;
+            entry.collection = None;
+            entry.manual = Default::default();
             entry.engine.set_window(win);
             entry.engine.set_password_field(is_password);
             DaemonResponse::Ok {
@@ -1467,6 +1575,8 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
                     handle.abort();
                 }
                 entry.async_update = None;
+                entry.collection = None;
+                entry.manual = Default::default();
                 if matches!(req, DaemonRequest::VoiceCommitted { .. }) {
                     entry.engine.voice_committed();
                 } else {
@@ -1504,11 +1614,14 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
             app_class,
             app_title,
             is_password,
+            learning_receipts,
         } => {
             // Pure modifier keydowns (Alt_L, Shift_L, Ctrl_L, Super_L) must not abort in-flight
             // async tasks or clear staged semantic suggestions/hints.
             if keysym::is_modifier(keyval) {
                 return DaemonResponse::Action {
+                    collection: None,
+                    learning_token: None,
                     chromium_client: false,
                     action: EngineAction::PassThrough {
                         mode_badge: String::new(),
@@ -1541,13 +1654,15 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
                 (rt.config.clone(), rt.lexicon.clone(), rt.llm.clone())
             };
 
-            let (action, chromium_client) = {
+            let (action, chromium_client, learning_token, collection) = {
                 let mut sessions = state.sessions.lock().await;
                 let entry = sessions
                     .entry(session_id.clone())
                     .or_insert_with(|| state.create_session_entry(&cfg, &lex));
                 entry.last_active = Instant::now();
 
+                entry.collection = None;
+                entry.manual.cancel_pending();
                 let key_gap = entry.last_active.duration_since(entry.last_key);
                 entry.last_key = entry.last_active;
 
@@ -1560,9 +1675,13 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
                         handle.abort();
                     }
                     entry.async_update = None;
+                    entry.collection = None;
+                    entry.manual = Default::default();
                     entry.engine.set_password_field(true);
                     state.telemetry.record_password_bypass();
                     return DaemonResponse::Action {
+                        collection: None,
+                        learning_token: None,
                         chromium_client: false,
                         action: EngineAction::PassThrough {
                             mode_badge: "隐私直通".to_string(),
@@ -1595,7 +1714,32 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
 
                 let ev = KeyEvent { keyval, modifiers };
                 let t0 = Instant::now();
+                let receipts = learning_receipts && cfg.general.rime_manual_learning;
+                if let Some(personal) = &state.personal {
+                    // Both modes use the same immutable view for this composition.
+                    if entry.engine.active_raw().is_empty() && !entry.engine.is_stream_picker_active() {
+                        let view = personal.service.view();
+                        entry.engine.set_personal_snapshot(view.snapshot());
+                        entry.personal_view = Some(view);
+                    }
+                    if receipts {
+                        entry.engine.use_managed_manual_learning();
+                    }
+                }
                 let action = entry.engine.process_key(&ev, surrounding_before.as_deref());
+                let learning_token = entry.engine.take_manual_edit()
+                    .filter(|_| receipts && entry.engine.ctx.app_category != zeta_core::AppCategory::Terminal
+                        && !entry.engine.ctx.sub_mode.is_pass_through())
+                    .and_then(|edit| {
+                        let service = &state.personal.as_ref()?.service;
+                        if service.status().paused { return None; }
+                        entry.manual.stage(edit, &action, surrounding_before.as_deref(), entry.personal_view.clone()?)
+                    });
+                let collection = if learning_receipts && matches!(action, EngineAction::UpdatePreedit { .. }) {
+                    personal::Offer::issue(entry)
+                } else {
+                    None
+                };
                 let elapsed_us = t0.elapsed().as_micros() as u64;
 
                 // Record local zero-plaintext telemetry
@@ -1839,10 +1983,10 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
                 }
 
                 let chromium_client = window::is_chromium_client(&entry.engine.ctx.window.app_class);
-                (action, chromium_client)
+                (action, chromium_client, learning_token, collection)
             };
 
-            DaemonResponse::Action { action, chromium_client }
+            DaemonResponse::Action { action, chromium_client, learning_token, collection }
         }
     }
 }

@@ -17,6 +17,7 @@ int zeta_rime_init(
     const char* shared_data_dir,
     const char* user_data_dir,
     const char* schema_id,
+    const char* staging_dir,
     uintptr_t* out_session
 ) {
     if (!out_session) return -1;
@@ -32,14 +33,34 @@ int zeta_rime_init(
     traits.app_name = "rime.zeta";
     traits.min_log_level = 2; /* ERROR only to keep CLI/daemon stdout clean */
 
+    if (staging_dir) {
+#if defined(ZETA_HAVE_RIME_CANDIDATE_PREVIEW)
+        if (!RIME_API_AVAILABLE(api, get_candidate_preview) ||
+            !RIME_API_AVAILABLE(api, free_candidate_preview) ||
+            !RIME_API_AVAILABLE(api, highlight_candidate) ||
+            !RIME_API_AVAILABLE(api, set_input)) return -4;
+        traits.staging_dir = staging_dir;
+#else
+        return -4;
+#endif
+    }
+
     api->setup(&traits);
     api->initialize(&traits);
+    // Use the deployed tables read-only. No maintenance or schema patching
+    // may target the user's build directory from the private profile.
+    if (staging_dir) {
+        *out_session = zeta_rime_projection("initial");
+        if (*out_session) return 0;
+        api->finalize();
+        return -5;
+    }
     if (api->start_maintenance(False)) {
         api->join_maintenance_thread();
     }
 
     RimeSessionId session = api->create_session();
-    if (!session) return -3;
+    if (!session) { api->finalize(); return -3; }
 
     if (schema_id && schema_id[0] != '\0') {
         api->select_schema(session, schema_id);
@@ -55,6 +76,7 @@ int zeta_rime_query(
     uintptr_t session,
     const char* raw_pinyin,
     int max_results,
+    int allow_simulation,
     ZetaRimeCandidate* out_buf
 ) {
     if (!session || !raw_pinyin || !out_buf || max_results <= 0) {
@@ -69,7 +91,8 @@ int zeta_rime_query(
     if (RIME_API_AVAILABLE(api, set_input)) {
         ok = api->set_input((RimeSessionId)session, raw_pinyin);
     }
-    if (!ok) {
+    // Simulated key sequences can commit, so projections only use set_input.
+    if (!ok && allow_simulation) {
         ok = api->simulate_key_sequence((RimeSessionId)session, raw_pinyin);
     }
     if (!ok) {
@@ -194,4 +217,102 @@ void zeta_rime_shutdown(uintptr_t session) {
         api->destroy_session((RimeSessionId)session);
     }
     api->finalize();
+}
+
+void zeta_rime_destroy(uintptr_t session) {
+    if (session) rime_get_api()->destroy_session(session);
+}
+
+// The schema cache is shared within librime. Keep this in-memory config
+// alive through session creation so the translator opens the new dictionary.
+// Existing sessions retain their own translator until a successful swap.
+uintptr_t zeta_rime_projection(const char* name) {
+    RimeApi* api = rime_get_api();
+    RimeConfig cfg = {0};
+    if (!api->schema_open("rime_ice", &cfg)) return 0;
+    RimeSessionId s = 0;
+    const char* dictionary = api->config_get_cstring(&cfg, "translator/dictionary");
+    Bool enabled = True;
+    api->config_get_bool(&cfg, "translator/enable_user_dict", &enabled);
+    if (enabled && dictionary && !strcmp(dictionary, "rime_ice") &&
+        api->config_set_string(&cfg, "translator/user_dict", name)) {
+        s = api->create_session();
+        char active[64] = {0};
+        if (s && (!api->select_schema(s, "rime_ice") ||
+                  !api->get_current_schema(s, active, sizeof(active)) ||
+                  strcmp(active, "rime_ice"))) {
+            api->destroy_session(s);
+            s = 0;
+        }
+        if (s) {
+            api->set_option(s, "ascii_mode", False);
+            api->set_option(s, "emoji", False);
+        }
+    }
+    api->config_close(&cfg);
+    return s;
+}
+
+#if defined(ZETA_HAVE_RIME_CANDIDATE_PREVIEW)
+static int pick_character(RimeApi* api, RimeSessionId s, const char* prefix,
+                          size_t bytes, const char* ch, const char* tail) {
+    RimeCandidateListIterator it = {0};
+    if (!api->candidate_list_begin(s, &it)) return 0;
+    size_t i = 0;
+    int found = 0;
+    while (i < 1024 && api->candidate_list_next(&it)) {
+        if (it.candidate.text && !strcmp(it.candidate.text, ch)) {
+            found = 1;
+            break;
+        }
+        ++i;
+    }
+    api->candidate_list_end(&it);
+    if (!found || (i > 0 && !api->highlight_candidate(s, i))) return 0;
+
+    // A displayed character can consume a different spelling. Verify both
+    // boundaries before selection, which may itself commit the final pick.
+    RIME_STRUCT(RimeCandidatePreview, p);
+    if (!api->get_candidate_preview(s, &p)) return 0;
+    const char* before = p.text_before_selection ? p.text_before_selection : "";
+    const char* after = p.text_after_selection ? p.text_after_selection : "";
+    int matches = strlen(before) == bytes && !memcmp(before, prefix, bytes) &&
+                  p.selected_text && !strcmp(p.selected_text, ch) && !strcmp(after, tail);
+    api->free_candidate_preview(&p);
+    return matches && api->select_candidate(s, i);
+}
+#endif
+
+int zeta_rime_learn(const char* name, const char* reading, const char* text,
+                    const char* const* characters, size_t count) {
+#if defined(ZETA_HAVE_RIME_CANDIDATE_PREVIEW)
+    RimeApi* api = rime_get_api();
+    // Do not carry the training commit's sentence context into previews,
+    // other applications, or the next word being replayed.
+    RimeSessionId s = zeta_rime_projection(name);
+    if (!s) return 0;
+    int success = 0;
+    if (!api->set_input(s, reading)) goto done;
+    const char* rest = reading;
+    size_t bytes = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const char* sep = strchr(rest, '\'');
+        if ((sep != NULL) != (i + 1 < count)) goto done;
+        rest = sep ? sep + 1 : "";
+        if (!pick_character(api, s, text, bytes, characters[i], rest)) goto done;
+        bytes += strlen(characters[i]);
+    }
+    RIME_STRUCT(RimeCommit, commit);
+    if (!api->get_commit(s, &commit)) {
+        if (!api->commit_composition(s) || !api->get_commit(s, &commit)) goto done;
+    }
+    success = commit.text && !strcmp(commit.text, text);
+    api->free_commit(&commit);
+done:
+    api->clear_composition(s);
+    api->destroy_session(s);
+    return success;
+#else
+    return 0;
+#endif
 }

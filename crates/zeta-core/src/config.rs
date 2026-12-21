@@ -83,6 +83,8 @@ pub struct GeneralConfig {
     pub rime_schema: String,
     pub rime_shared_data_dir: PathBuf,
     pub rime_user_data_dir: Option<PathBuf>,
+    /// Experimental, explicit Tab choices only. Requires a daemon restart.
+    pub rime_manual_learning: bool,
     /// Interaction mode: `"preedit_popup"` or `"stream_replace"`.
     pub input_mode: InputMode,
     /// Apps that should fall back from `stream_replace` to `preedit_popup` if needed.
@@ -102,6 +104,7 @@ impl Default for GeneralConfig {
             rime_schema,
             rime_shared_data_dir,
             rime_user_data_dir: None,
+            rime_manual_learning: false,
             input_mode: InputMode::PreeditPopup,
             stream_fallback_apps: Vec::new(),
             stream_cycle_window_ms: 4_000,

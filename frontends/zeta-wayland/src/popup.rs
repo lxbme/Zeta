@@ -104,6 +104,14 @@ pub enum PopupContent {
 }
 
 impl PopupContent {
+    /// Use the same measured heading in both row and grid layouts. Changing
+    /// this line never changes the candidates or the application preedit.
+    pub fn set_heading(&mut self, heading: Option<String>) {
+        if let Self::Candidates { composition, .. } = self {
+            *composition = heading;
+        }
+    }
+
     /// Parses engine/daemon hint strings into structured, label-free visual segments
     /// (SF-style vector icon + crisp vector arrow + uniform keycap chips).
     pub fn from_hint(raw: &str, is_semantic_suggestion: bool) -> Self {
@@ -513,7 +521,8 @@ impl PopupRenderer {
         viewporter: Option<&WpViewporter>,
         fractional_scale_mgr: Option<&WpFractionalScaleManagerV1>,
         qh: &QueueHandle<D>,
-    ) where
+    ) -> bool
+    where
         D: wayland_client::Dispatch<WlSurface, ()>
             + wayland_client::Dispatch<ZwpInputPopupSurfaceV2, ()>
             + wayland_client::Dispatch<WpViewport, ()>
@@ -525,7 +534,7 @@ impl PopupRenderer {
         match content {
             PopupContent::Hidden => {
                 self.hide();
-                return;
+                return false;
             }
             PopupContent::Segments { accent, .. } => {
                 let timeout_ms = match accent {
@@ -553,7 +562,7 @@ impl PopupRenderer {
         let Ok((width_logical, height_logical, width_px, height_px, rgba_bytes)) =
             render_capsule_argb(&self.theme, content, effective_scale_120)
         else {
-            return;
+            return false;
         };
 
         // If the popup shrinks in either dimension, cleanly unmap & recreate the surface so
@@ -583,7 +592,7 @@ impl PopupRenderer {
         let stride = width_px * 4;
 
         let Ok(fd) = create_shm_fd(&rgba_bytes) else {
-            return;
+            return false;
         };
         let pool = shm.create_pool(fd.as_fd(), rgba_bytes.len() as i32, qh, ());
         let new_buf =
@@ -610,6 +619,7 @@ impl PopupRenderer {
         self.last_logical_size = (width_logical, height_logical);
         self.last_content = Some(content.clone());
         self.visible = true;
+        true
     }
 }
 
@@ -1906,6 +1916,14 @@ mod tests {
             }
             let (_, with_heading, _, _, _) = render_capsule_argb(&theme, &content, 120).unwrap();
             assert!(with_heading > height);
+            content.set_heading(Some(
+                "收录 你好  ni hao  ·  ←→ 起点 · ↑↓ 终点 · R 改读音 · ↵ 确认 · Esc 取消".into(),
+            ));
+            for scale in [120, 160] {
+                let (_, h, pw, ph, bytes) = render_capsule_argb(&theme, &content, scale).unwrap();
+                assert!(h > height);
+                assert_eq!(bytes.len(), (pw * ph * 4) as usize);
+            }
         }
         // 3×3 grid is much taller and narrower than a 9-item single-row horizontal bar.
         assert!(gh > rh * 2, "expected 3x3 grid height ({gh}) > 2x row height ({rh})");

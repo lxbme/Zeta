@@ -342,3 +342,208 @@ fn undoing_a_deep_selection_restores_the_exact_page_and_highlight() {
     assert!(matches!(press(&mut e, '2' as u32), EngineAction::Commit {
         text, delete_before_chars: 3, ..} if text == "林钰墨"));
 }
+
+fn undo(e: &mut ZetaEngine, before: &str) -> EngineAction {
+    let key = KeyEvent::special(
+        keysym::BACKSPACE,
+        KeyModifiers {
+            alt: true,
+            ..Default::default()
+        },
+    );
+    e.process_key(&key, Some(before))
+}
+
+fn pick_lin_mo(e: &mut ZetaEngine, lin: &str, last: u32) -> EngineAction {
+    let first = page(press(e, keysym::TAB), "");
+    let second = page(pick(e, &first, lin), "");
+    assert_eq!(second[0].text, "莫");
+    assert!(e.take_manual_edit().is_none());
+    press(e, last)
+}
+
+#[test]
+fn managed_edit_tracks_each_commit_by_id_and_excludes_punctuation() {
+    let (mut e, _) = engine(InputMode::StreamReplace);
+    e.use_managed_manual_learning();
+    type_raw(&mut e, "linmo");
+    assert!(matches!(pick_lin_mo(&mut e, "林", ',' as u32),
+        EngineAction::Commit { text, .. } if text == "林莫，"));
+    let first = e.take_manual_edit().unwrap();
+    assert_eq!(first.replaces, None);
+    assert_eq!(first.expected_suffix, "linmo");
+    let word = first.word.unwrap();
+    assert_eq!(word.syllables, ["lin", "mo"]);
+    assert_eq!(word.text, "林莫");
+    assert!(e.take_manual_edit().is_none());
+    assert!(e.recent_glossary(1).is_empty());
+
+    assert!(matches!(pick_lin_mo(&mut e, "临", '2' as u32),
+        EngineAction::Commit { text, delete_before_chars: 3, .. } if text == "临墨，"));
+    let second = e.take_manual_edit().unwrap();
+    assert!(second.id > first.id);
+    assert_eq!(second.replaces, Some(first.id));
+    assert_eq!(second.expected_suffix, "林莫，");
+    assert_eq!(second.word.unwrap().text, "临墨");
+
+    assert!(matches!(
+        undo(&mut e, "临墨，"),
+        EngineAction::Commit {
+            is_undo_flip: true,
+            ..
+        }
+    ));
+    let third = e.take_manual_edit().unwrap();
+    assert!(third.id > second.id);
+    assert_eq!(third.replaces, Some(second.id));
+    assert_eq!(third.expected_suffix, "临墨，");
+    assert_eq!(third.word, None);
+    assert!(e.recent_glossary(1).is_empty());
+}
+
+#[test]
+fn managed_popup_uses_the_picked_reading_and_never_writes_legacy_undo() {
+    let memory = Arc::new(MemoryStore::open_in_memory().unwrap());
+    let mut cfg = ZetaConfig::default();
+    cfg.general.input_mode = InputMode::PreeditPopup;
+    let mut e = ZetaEngine::new_with_lexicon(
+        cfg,
+        Arc::new(Dictionary::default()),
+        Arc::new(EnglishLexicon::new_builtin()),
+        memory.clone(),
+    );
+    e.use_managed_manual_learning();
+    type_raw(&mut e, "xi'an");
+    page(press(&mut e, keysym::ISO_LEFT_TAB), "xi'an");
+    page(press(&mut e, keysym::SPACE), "xi'an");
+    assert!(e.take_manual_edit().is_none());
+    assert!(matches!(press(&mut e, keysym::RETURN),
+        EngineAction::Commit { text, .. } if text == "希安"));
+    let edit = e.take_manual_edit().unwrap();
+    assert!(edit.expected_suffix.is_empty());
+    assert_eq!(edit.word.unwrap().syllables, ["xi", "an"]);
+    assert!(
+        e.prepare_semantic_suggestion(e.revision(), 1, "xi'an".into())
+            .is_none()
+    );
+    let EngineAction::Commit { text, .. } = undo(&mut e, "希安") else {
+        panic!("expected undo");
+    };
+    assert_eq!(e.take_manual_edit().unwrap().replaces, Some(edit.id));
+    assert!(matches!(undo(&mut e, &text), EngineAction::Commit { .. }));
+    assert!(e.take_manual_edit().is_none());
+    assert!(memory.list_entries(10).unwrap().is_empty());
+    assert!(e.recent_glossary(1).is_empty());
+}
+
+#[test]
+fn managed_learning_excludes_ordinary_and_incomplete_selections() {
+    for keys in [
+        &[][..],
+        &['1' as u32],
+        &['2' as u32, '2' as u32],
+        &['4' as u32, keysym::ESCAPE],
+    ] {
+        let (mut e, _) = engine(InputMode::StreamReplace);
+        e.use_managed_manual_learning();
+        type_raw(&mut e, "linyumo");
+        if !keys.is_empty() {
+            page(press(&mut e, keysym::TAB), "");
+        }
+        for key in keys {
+            press(&mut e, *key);
+            assert!(e.take_manual_edit().is_none());
+        }
+        if !e.active_raw().is_empty() {
+            press(&mut e, keysym::SPACE);
+            assert!(e.take_manual_edit().is_none());
+        }
+    }
+    let (mut e, _) = engine(InputMode::StreamReplace);
+    e.use_managed_manual_learning();
+    type_raw(&mut e, "linmo");
+    page(press(&mut e, keysym::TAB), "");
+    page(press(&mut e, '2' as u32), "");
+    e.set_password_field(true);
+    press(&mut e, '2' as u32);
+    assert!(e.take_manual_edit().is_none());
+}
+
+#[test]
+fn managed_proposals_expire_and_never_undo_an_unrelated_target() {
+    for change in 0..5 {
+        let (mut e, _) = engine(InputMode::StreamReplace);
+        e.use_managed_manual_learning();
+        type_raw(&mut e, "linmo");
+        pick_lin_mo(&mut e, "林", '2' as u32);
+        match change {
+            0 => e.reset(),
+            1 => e.set_password_field(true),
+            2 => type_raw(&mut e, "lin"),
+            3 => {
+                press(&mut e, keysym::BACKSPACE);
+            }
+            _ => {
+                undo(&mut e, "other text");
+            }
+        }
+        assert!(e.take_manual_edit().is_none());
+        undo(&mut e, "林墨");
+        assert!(e.take_manual_edit().is_none());
+    }
+}
+
+#[test]
+fn managed_reselect_preserves_undo_and_ordinary_candidates_only_withdraw() {
+    let (mut e, _) = engine(InputMode::StreamReplace);
+    e.use_managed_manual_learning();
+    type_raw(&mut e, "linmo");
+    pick_lin_mo(&mut e, "林", '2' as u32);
+    let first = e.take_manual_edit().unwrap();
+    pick_lin_mo(&mut e, "林", '2' as u32);
+    assert!(e.take_manual_edit().is_none());
+    let alts = page(press(&mut e, keysym::TAB), "");
+    assert!(matches!(
+        pick(&mut e, &alts, "linmo"),
+        EngineAction::Commit { .. }
+    ));
+    let edit = e.take_manual_edit().unwrap();
+    assert_eq!(edit.replaces, Some(first.id));
+    assert_eq!(edit.expected_suffix, "林墨");
+    assert!(edit.word.is_none());
+}
+
+#[test]
+fn managed_selection_keeps_spacing_before_following_english_word() {
+    let (mut e, _) = engine(InputMode::StreamReplace);
+    e.use_managed_manual_learning();
+    type_raw(&mut e, "linmo");
+    pick_lin_mo(&mut e, "林", '2' as u32);
+    for (ch, before) in [('b', "林墨"), ('u', "林墨b"), ('g', "林墨bu")] {
+        e.process_key(&KeyEvent::from_char(ch), Some(before));
+    }
+    let action = e.process_key(&KeyEvent::from_char(' '), Some("林墨bug"));
+    assert!(matches!(action, EngineAction::Commit {text, ..} if text == " bug "));
+    assert!(e.take_manual_edit().is_none());
+}
+
+#[test]
+fn collection_tracks_selected_prefix_and_respects_custom_shortcuts() {
+    let (mut e, _) = engine(InputMode::StreamReplace);
+    type_raw(&mut e, "linyumo");
+    assert!(e.collection_key().is_none());
+    let first = page(press(&mut e, keysym::TAB), "");
+    assert_eq!(e.collection_key().unwrap().text(), "淋雨么");
+    pick(&mut e, &first, "林");
+    let key = e.collection_key().unwrap();
+    assert_eq!(key.text(), "林雨墨");
+    assert_eq!(key.reading(), ["lin", "yu", "mo"]);
+    let mut config = ZetaConfig::default();
+    config.general.input_mode = InputMode::StreamReplace;
+    config.shortcuts.undo_flip = ZetaEngine::COLLECT_SHORTCUT.into();
+    e.apply_hot_reload(config, Arc::new(EnglishLexicon::new_builtin()));
+    e.reset();
+    type_raw(&mut e, "linyumo");
+    page(press(&mut e, keysym::TAB), "");
+    assert!(e.collection_key().is_none());
+}

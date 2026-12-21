@@ -52,6 +52,7 @@ pub fn fuse_candidates(
         lex_cfg,
         forced_lang,
         &mut Default::default(),
+        None,
     )
 }
 
@@ -65,6 +66,7 @@ pub(crate) fn fuse_with_search(
     lex_cfg: &LexiconConfig,
     forced_lang: Option<CandidateLang>,
     search: &mut crate::spelling::SpellingSearch,
+    personal: Option<&zeta_personal::Snapshot>,
 ) -> FusionResult {
     let mut candidates: Vec<Candidate> = Vec::new();
     let lower = raw_input.to_ascii_lowercase();
@@ -82,10 +84,7 @@ pub(crate) fn fuse_with_search(
     let in_english_sentence = ctx.is_english_sentence_context_before(raw_input)
         || (!in_chinese_prose
             && previous.is_some_and(|w| lexicon.contains_or_inflected(w) || command));
-    let mem_entry = memory.lookup(ctx.app_category, ctx.sub_mode, raw_input);
-    let strong_memory_override =
-        !is_bilingual_ambiguous && mem_entry.as_ref().is_some_and(|m| m.count >= 3);
-
+    let mut mem_entry = memory.lookup(ctx.app_category, ctx.sub_mode, raw_input);
     // 2. Context priors
     let (zh_prior, en_prior) = match (ctx.app_category, ctx.sub_mode) {
         (AppCategory::CodeEditor, SubMode::CommentBilingual) => (0.04, 0.02),
@@ -266,6 +265,24 @@ pub(crate) fn fuse_with_search(
         candidates.extend(mixed_cands);
     }
 
+    let mut personal_match = false;
+    if let Some(snapshot) = personal
+        && ctx.app_category != AppCategory::Terminal
+        && !ctx.sub_mode.is_pass_through()
+    {
+        let words = crate::personal::exact(
+            snapshot, raw_input, prefer_literal || in_english_sentence || command || has_case_boundary,
+        );
+        // An old correction for the same word must not count twice.
+        if mem_entry.as_ref().is_some_and(|m| words.iter().any(|c| c.text == m.preferred_text)) {
+            mem_entry = None;
+        }
+        personal_match = !words.is_empty();
+        candidates.extend(words);
+    }
+    let strong_memory_override =
+        !is_bilingual_ambiguous && mem_entry.as_ref().is_some_and(|m| m.count >= 3);
+
     if (12..=96).contains(&raw_input.len())
         && raw_input.bytes().all(|b| b.is_ascii_lowercase())
         && !is_known_english
@@ -384,7 +401,8 @@ pub(crate) fn fuse_with_search(
         }
     }
 
-    let needs_llm = should_trigger_llm(
+    // The dictionary is local. Do not send its matches for candidate reranking.
+    let needs_llm = !personal_match && should_trigger_llm(
         raw_input,
         &candidates,
         lexicon,

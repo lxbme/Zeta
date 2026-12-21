@@ -13,6 +13,25 @@ pub struct PinyinCandidate {
 
 /// Platform-agnostic pinyin decoding backend (implemented by `zeta-rime` via `librime`).
 pub trait PinyinEngine: Send + Sync {
+    /// Only backends with a private, rebuildable learning dictionary opt in.
+    fn supports_word_learning(&self) -> bool {
+        false
+    }
+
+    /// Replay a confirmed manual choice. Returns true only for a new entry.
+    fn learn_word(&self, _syllables: &[&str], _text: &str) -> anyhow::Result<bool> {
+        anyhow::bail!("manual word learning unavailable")
+    }
+
+    /// Remove a previously learned word. False means it was already absent.
+    fn forget_word(&self, _syllables: &[&str], _text: &str) -> anyhow::Result<bool> {
+        anyhow::bail!("manual word learning unavailable")
+    }
+
+    fn clear_learned_words(&self) -> anyhow::Result<()> {
+        anyhow::bail!("manual word learning unavailable")
+    }
+
     fn query(&self, raw_pinyin: &str, limit: usize) -> Vec<PinyinCandidate>;
     /// Full phrases and leading words for manual composition. Each Han character
     /// consumes one syllable. Decoders with native prefix results can use one lookup.

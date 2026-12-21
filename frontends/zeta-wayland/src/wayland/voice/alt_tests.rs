@@ -20,6 +20,7 @@ struct Keyboard {
     qh: QueueHandle<WaylandImeState>,
     server: UnixStream,
     alt: u32,
+    editor_requests: Vec<&'static str>,
 }
 
 impl Keyboard {
@@ -57,6 +58,7 @@ impl Keyboard {
             qh,
             server,
             alt,
+            editor_requests: Vec::new(),
         }
     }
 
@@ -88,6 +90,15 @@ impl Keyboard {
         while !data.is_empty() {
             let word = |offset| u32::from_ne_bytes(data[offset..offset + 4].try_into().unwrap());
             let header = word(4);
+            if word(0) == self.ime.im.as_ref().unwrap().id().protocol_id() {
+                let req = &ZwpInputMethodV2::interface().requests[(header & 0xffff) as usize];
+                if matches!(
+                    req.name,
+                    "commit" | "commit_string" | "delete_surrounding_text" | "set_preedit_string"
+                ) {
+                    self.editor_requests.push(req.name);
+                }
+            }
             if word(0) == self.ime.vk.as_ref().unwrap().id().protocol_id() {
                 let req = &ZwpVirtualKeyboardV1::interface().requests[(header & 0xffff) as usize];
                 events.push(match req.name {
@@ -260,4 +271,159 @@ fn alt_shortcuts_fail_open_without_a_daemon() {
             Mods(0)
         ]
     );
+}
+
+#[test]
+fn collecting_an_edited_range_never_changes_the_editor() {
+    use zeta_protocol::{
+        CollectionOffer, PersonalKey, PersonalLanguage, PersonalReply, PersonalResult,
+    };
+    let mut kb = Keyboard::new();
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("daemon.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    kb.ime.client = DaemonClient::new(path);
+    let registry = kb.ime.conn.display().get_registry(&kb.qh, ());
+    kb.ime.compositor = Some(registry.bind(4, 5, &kb.qh, ()));
+    kb.ime.shm = Some(registry.bind(5, 1, &kb.qh, ()));
+    kb.ime.popup.theme.show_shortcut_hints = true;
+    kb.ime.pending.active = true;
+    kb.ime.pending.ordinary_text = true;
+    kb.ime.pending.has_surrounding = true;
+    kb.ime.surrounding_before = Some(String::new());
+
+    let server = std::thread::spawn(move || {
+        let mut stream = BufReader::new(listener.accept().unwrap().0);
+        stream
+            .get_mut()
+            .set_read_timeout(Some(Duration::from_secs(4)))
+            .unwrap();
+        let mut request = |response: DaemonResponse| {
+            let mut line = String::new();
+            stream.read_line(&mut line).unwrap();
+            writeln!(
+                stream.get_mut(),
+                "{}",
+                serde_json::to_string(&response).unwrap()
+            )
+            .unwrap();
+            serde_json::from_str::<DaemonRequest>(&line).unwrap()
+        };
+        let action = EngineAction::UpdatePreedit {
+            revision: 1,
+            composition: Some("林钰  mo".into()),
+            preedit: String::new(),
+            cursor: 0,
+            candidates: vec![zeta_core::Candidate {
+                text: "墨".into(),
+                raw_input: "mo".into(),
+                lang: zeta_core::CandidateLang::Chinese,
+                score: 1.,
+                source: zeta_core::CandidateSource::Rime,
+                comment: None,
+            }],
+            selected_index: 0,
+            mode_badge: String::new(),
+            llm_trigger: None,
+            hint: None,
+        };
+        let collection = CollectionOffer {
+            token: "verified".into(),
+            key: PersonalKey {
+                lang: PersonalLanguage::Chinese,
+                text: "林钰墨".into(),
+                reading: vec!["lin".into(), "yu".into(), "mo".into()],
+            },
+        };
+        assert!(matches!(
+            request(DaemonResponse::Action {
+                action,
+                collection: Some(collection),
+                learning_token: None,
+                chromium_client: false,
+            }),
+            DaemonRequest::KeyEvent {
+                keyval: keysym::TAB,
+                learning_receipts: true,
+                ..
+            }
+        ));
+        for (reading, result) in [
+            ("yx", PersonalResult::Invalid),
+            ("yu", PersonalResult::Saved),
+        ] {
+            let reply = PersonalReply {
+                result,
+                status: None,
+                entries: vec![],
+                next: None,
+            };
+            let DaemonRequest::CollectCandidate {
+                session_id,
+                token,
+                key,
+            } = request(DaemonResponse::Personal(reply))
+            else {
+                panic!("editor key leaked out of the picker")
+            };
+            assert_eq!(session_id, "test");
+            assert_eq!(token, "verified");
+            assert_eq!(key.text, "钰");
+            assert_eq!(key.reading, [reading]);
+        }
+    });
+    let tap = |kb: &mut Keyboard, code| {
+        kb.key(code, Pressed);
+        kb.key(code, Released);
+    };
+    let shortcut = |kb: &mut Keyboard| {
+        let xkb = kb.ime.xkb_state.as_mut().unwrap();
+        let map = xkb.get_keymap();
+        let mask = (1 << map.mod_get_index(xkb::MOD_NAME_CTRL))
+            | (1 << map.mod_get_index(xkb::MOD_NAME_SHIFT));
+        xkb.update_mask(mask, 0, 0, 0, 0, 0);
+        tap(kb, 31);
+        kb.ime
+            .xkb_state
+            .as_mut()
+            .unwrap()
+            .update_mask(0, 0, 0, 0, 0, 0);
+    };
+    let heading = |kb: &Keyboard| {
+        let Some(PopupContent::Candidates {
+            composition: Some(text),
+            ..
+        }) = &kb.ime.popup.last_content
+        else {
+            panic!("no picker heading")
+        };
+        text.clone()
+    };
+    tap(&mut kb, 15);
+    assert!(heading(&kb).contains("Ctrl+Shift+S"));
+    shortcut(&mut kb);
+    assert!(heading(&kb).contains("林钰墨  lin yu mo"));
+    tap(&mut kb, ESC);
+    assert!(heading(&kb).contains("Ctrl+Shift+S"));
+    shortcut(&mut kb);
+    for code in [106, 103, 19, ENTER] {
+        // Right, Up, R, empty reading
+        tap(&mut kb, code);
+    }
+    assert!(heading(&kb).contains("每字一个音节"));
+    for code in [21, 45, ENTER] {
+        // yx
+        tap(&mut kb, code);
+    }
+    assert!(heading(&kb).contains("读音无效"));
+    for code in [14, 22, ENTER] {
+        // Backspace, u
+        tap(&mut kb, code);
+    }
+    server.join().unwrap();
+    assert!(heading(&kb).contains("已收录并保存"));
+    assert!(kb.ime.collection.is_none());
+    assert!(kb.ime.active_repeat.is_none());
+    assert!(kb.events().is_empty());
+    assert!(kb.editor_requests.is_empty());
 }

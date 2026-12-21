@@ -292,6 +292,102 @@ pub struct AssetStatusDto {
     pub active_task: Option<AssetTaskProgressDto>,
 }
 
+/// Stable semantic keys. Each reading item is a complete Mandarin syllable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PersonalLanguage {
+    Chinese,
+    English,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CollectionOffer {
+    pub token: String,
+    pub key: PersonalKey,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PersonalKey {
+    pub lang: PersonalLanguage,
+    pub reading: Vec<String>,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PersonalCommand {
+    List {
+        #[serde(default = "default_memory_limit")]
+        limit: usize,
+        #[serde(default)]
+        cursor: Option<String>,
+    },
+    Collect {
+        key: PersonalKey,
+    },
+    Forget {
+        key: PersonalKey,
+    },
+    Clear,
+    Pause {
+        paused: bool,
+    },
+    Status {
+        /// Retry admitted writes only. Never resubmit a deletion or clear.
+        #[serde(default)]
+        retry_save: bool,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PersonalEntry {
+    pub key: PersonalKey,
+    pub explicit: u32,
+    pub ordinary: u32,
+    pub retained: bool,
+    pub legacy: bool,
+    pub mined: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PersonalStatus {
+    /// Decimal strings preserve sequence numbers in JavaScript.
+    pub visible: String,
+    pub saved: String,
+    pub pending_writes: usize,
+    pub pending_mining: usize,
+    pub paused: bool,
+    pub read_only: bool,
+    pub save_error: bool,
+    pub tab_enabled: bool,
+    pub rime_active: bool,
+    pub rime_skipped: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PersonalResult {
+    Ok,
+    Saved,
+    Pending,
+    Unsaved,
+    AlreadyRetained,
+    Stale,
+    Invalid,
+    Rejected,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PersonalReply {
+    pub result: PersonalResult,
+    pub status: Option<PersonalStatus>,
+    pub entries: Vec<PersonalEntry>,
+    pub next: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum DaemonRequest {
@@ -329,6 +425,13 @@ pub enum DaemonRequest {
         app_title: Option<String>,
         #[serde(default)]
         is_password: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        learning_receipts: bool,
+    },
+    /// The frontend verified the exact edit in a fresh same-focus text echo.
+    ConfirmLearning {
+        session_id: String,
+        token: String,
     },
     PollAsync {
         session_id: String,
@@ -354,6 +457,12 @@ pub enum DaemonRequest {
         persist: bool,
     },
     Doctor,
+    Personal { command: PersonalCommand },
+    CollectCandidate {
+        session_id: String,
+        token: String,
+        key: PersonalKey,
+    },
     ListMemory {
         #[serde(default = "default_memory_limit")]
         limit: usize,
@@ -444,6 +553,10 @@ pub enum DaemonResponse {
     },
     Action {
         action: EngineAction,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        learning_token: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        collection: Option<CollectionOffer>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         chromium_client: bool,
     },
@@ -484,6 +597,7 @@ pub enum DaemonResponse {
     Doctor {
         report: DoctorReport,
     },
+    Personal(PersonalReply),
     MemoryList {
         entries: Vec<MemoryEntryDto>,
     },
@@ -548,7 +662,7 @@ mod tests {
         let action = r#"{"op":"action","action":{"type":"pass_through","mode_badge":""}}"#;
         assert!(matches!(
             serde_json::from_str::<DaemonResponse>(action).unwrap(),
-            DaemonResponse::Action { chromium_client: false, .. }
+            DaemonResponse::Action { chromium_client: false, learning_token: None, .. }
         ));
     }
 
@@ -561,11 +675,13 @@ mod tests {
                 session_id,
                 keyval,
                 is_password,
+                learning_receipts,
                 ..
             } => {
                 assert_eq!(session_id, "abc");
                 assert_eq!(keyval, 97);
                 assert!(!is_password);
+                assert!(!learning_receipts);
             }
             other => panic!("unexpected: {other:?}"),
         }

@@ -14,6 +14,7 @@ use zeta_core::{
     ZetaConfig, ZetaEngine, keysym,
 };
 use zeta_llm::LlmClient;
+use zeta_protocol::{PersonalCommand, PersonalKey, PersonalLanguage, PersonalResult};
 use zeta_protocol::ipc::async_roundtrip;
 use zeta_protocol::{
     CheckSeverity, DaemonRequest, DaemonResponse, DoctorCheck, DoctorReport, LocalBackendMode,
@@ -61,6 +62,15 @@ enum Commands {
         /// Force Stream-and-Replace input mode during benchmark
         #[arg(long)]
         stream: bool,
+    },
+    /// Manage the local personal dictionary through the running daemon.
+    Personal {
+        #[arg(long, global = true)]
+        socket: Option<PathBuf>,
+        #[arg(long, global = true)]
+        json: bool,
+        #[command(subcommand)]
+        action: PersonalCmd,
     },
     /// Inspect or clean local SQLite correction memory
     Memory {
@@ -354,6 +364,11 @@ async fn main() -> Result<()> {
         } => cmd_init(&config, cli.config, check, fetch_dict, !no_wanxiang, socket, json).await,
         Commands::Models { action } => cmd_models(&config, action).await,
         Commands::Theme { action } => cmd_theme(&config, action).await,
+        Commands::Personal {
+            socket,
+            json,
+            action,
+        } => cmd_personal(&config, socket, json, action).await,
         Commands::Memory { action } => cmd_memory(&config, action).await,
         Commands::Sandbox {
             app_class,
@@ -390,6 +405,149 @@ async fn send_daemon_request(
     async_roundtrip(&path, req)
         .await
         .with_context(|| format!("communicating with zeta-daemon at {}", path.display()))
+}
+
+#[derive(Subcommand, Debug)]
+enum PersonalCmd {
+    /// List a page. Use the returned cursor to continue.
+    List {
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        #[arg(long)]
+        cursor: Option<String>,
+    },
+    /// Retain a word without changing its usage counts.
+    Collect(DictionaryWord),
+    /// Remove only the specified language, reading and word, including its links.
+    Forget(DictionaryWord),
+    /// Clear all personal entries and links. Leaves legacy data and user_words.txt intact.
+    Clear,
+    /// Suspend learning from confirmed Tab picks for this daemon. Manual collection remains enabled.
+    Pause,
+    /// Resume learning from confirmed Tab picks.
+    Resume,
+    /// Inspect local storage. Retry failed writes without repeating a mutation.
+    Status {
+        #[arg(long)]
+        retry_save: bool,
+    },
+}
+
+#[derive(clap::Args, Debug)]
+struct DictionaryWord {
+    /// Surface text.
+    text: String,
+    /// Complete syllables separated by spaces or apostrophes, e.g. "ni hao".
+    reading: String,
+    #[arg(long, default_value = "chinese", value_parser = ["chinese", "english"])]
+    lang: String,
+}
+
+impl DictionaryWord {
+    fn key(self) -> PersonalKey {
+        PersonalKey {
+            lang: if self.lang == "english" {
+                PersonalLanguage::English
+            } else {
+                PersonalLanguage::Chinese
+            },
+            text: self.text,
+            reading: self
+                .reading
+                .split_whitespace()
+                .flat_map(|part| part.split('\''))
+                .map(str::to_owned)
+                .collect(),
+        }
+    }
+}
+
+async fn cmd_personal(
+    config: &ZetaConfig,
+    socket: Option<PathBuf>,
+    json: bool,
+    action: PersonalCmd,
+) -> Result<()> {
+    let command = match action {
+        PersonalCmd::List { limit, cursor } => PersonalCommand::List { limit, cursor },
+        PersonalCmd::Collect(word) => PersonalCommand::Collect {
+            key: word.key(),
+        },
+        PersonalCmd::Forget(word) => PersonalCommand::Forget { key: word.key() },
+        PersonalCmd::Clear => PersonalCommand::Clear,
+        PersonalCmd::Pause => PersonalCommand::Pause { paused: true },
+        PersonalCmd::Resume => PersonalCommand::Pause { paused: false },
+        PersonalCmd::Status { retry_save } => PersonalCommand::Status { retry_save },
+    };
+    let DaemonResponse::Personal(reply) =
+        send_daemon_request(config, socket, &DaemonRequest::Personal { command })
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!("personal request failed, check daemon and status before retrying")
+            })?
+    else {
+        bail!("personal commands require a compatible daemon");
+    };
+    if json {
+        println!("{}", serde_json::to_string(&reply)?);
+    } else {
+        for e in &reply.entries {
+            println!(
+                "{}\t{}\t{:?}\texplicit={} ordinary={} retained={}",
+                e.key.text,
+                e.key.reading.join(" "),
+                e.key.lang,
+                e.explicit,
+                e.ordinary,
+                e.retained
+            );
+        }
+        if let Some(next) = &reply.next {
+            println!("Next cursor: {next}");
+        }
+        if let Some(s) = &reply.status {
+            println!(
+                "{:?} | paused={} visible={} saved={} pending={} read_only={} save_error={} tab_enabled={} rime_active={} rime_skipped={}",
+                reply.result,
+                s.paused,
+                s.visible,
+                s.saved,
+                s.pending_writes,
+                s.read_only,
+                s.save_error,
+                s.tab_enabled,
+                s.rime_active,
+                s.rime_skipped
+            );
+        }
+    }
+    match reply.result {
+        PersonalResult::Ok | PersonalResult::Saved | PersonalResult::AlreadyRetained => Ok(()),
+        PersonalResult::Pending => bail!("effective, save pending"),
+        PersonalResult::Unsaved => bail!("effective but unsaved, use personal status --retry-save"),
+        PersonalResult::Stale => bail!("stale snapshot, refresh the list"),
+        PersonalResult::Invalid => bail!("invalid word, reading or page size (1–200)"),
+        PersonalResult::Rejected => bail!("changes rejected, check personal status"),
+        PersonalResult::Unavailable => bail!("local personal storage unavailable"),
+    }
+}
+
+// Keep legacy correction management independent of the personal dictionary.
+// Only fall back to direct SQLite access when no daemon is listening.
+async fn delete_memory(config: &ZetaConfig, store: &MemoryStore, raw: Option<&str>) -> Result<usize> {
+    let request = match raw {
+        Some(raw) => DaemonRequest::ForgetMemory { raw: raw.into() },
+        None => DaemonRequest::ClearMemory,
+    };
+    match async_roundtrip(&config.resolved_socket_path(), &request).await {
+        Ok(DaemonResponse::MemoryModified { deleted }) => Ok(deleted),
+        Ok(DaemonResponse::Error { message }) => bail!("{message}"),
+        Ok(_) => bail!("unexpected response to memory deletion"),
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound) => {
+            match raw { Some(raw) => store.forget(raw), None => store.clear_all() }
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
 async fn cmd_memory(config: &ZetaConfig, action: MemoryCmd) -> Result<()> {
@@ -457,23 +615,11 @@ async fn cmd_memory(config: &ZetaConfig, action: MemoryCmd) -> Result<()> {
             }
         }
         MemoryCmd::Forget { raw } => {
-            let n = match send_daemon_request(
-                config,
-                None,
-                &DaemonRequest::ForgetMemory { raw: raw.clone() },
-            )
-            .await
-            {
-                Ok(DaemonResponse::MemoryModified { deleted }) => deleted,
-                _ => store.forget(&raw)?,
-            };
+            let n = delete_memory(config, &store, Some(&raw)).await?;
             println!("Deleted {n} memory entry(s) for {:?}.", raw);
         }
         MemoryCmd::Clear => {
-            let n = match send_daemon_request(config, None, &DaemonRequest::ClearMemory).await {
-                Ok(DaemonResponse::MemoryModified { deleted }) => deleted,
-                _ => store.clear_all()?,
-            };
+            let n = delete_memory(config, &store, None).await?;
             println!("Cleared {n} memory entry(s) from {}.", db_path.display());
         }
     }

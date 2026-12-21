@@ -1,6 +1,6 @@
 use super::{
     CANDIDATE_PAGE_SIZE, Candidate, CandidateLang, CandidateSource, EngineAction, KeyEvent,
-    ZetaEngine, is_sentence_boundary_punct, keysym, page_or_grid_target,
+    ManualWord, ZetaEngine, is_sentence_boundary_punct, keysym, page_or_grid_target,
 };
 use crate::lexicon::SYLLABLES;
 
@@ -21,6 +21,7 @@ struct Choice {
     text: String,
     consumed: usize,
     alternative: Option<usize>,
+    aligned: bool,
 }
 
 /// Find a complete reading with the fewest syllables. Prefer a longer final
@@ -55,6 +56,60 @@ fn split_syllables(raw: &str) -> Option<Vec<&'static str>> {
 }
 
 impl ZetaEngine {
+    /// A menu-only action. Existing user shortcuts and voice always win.
+    pub const COLLECT_SHORTCUT: &'static str = "Ctrl+Shift+S";
+
+    pub fn collect_shortcut() -> &'static crate::KeyCombo {
+        static SHORTCUT: std::sync::LazyLock<crate::KeyCombo> = std::sync::LazyLock::new(|| {
+            crate::KeyCombo::parse(ZetaEngine::COLLECT_SHORTCUT).unwrap()
+        });
+        &SHORTCUT
+    }
+
+    pub fn collection_key(&self) -> Option<zeta_personal::LexemeKey> {
+        if !self.is_stream_picker_active() && self.preedit().is_empty() {
+            return None;
+        }
+        let shortcut = Self::collect_shortcut();
+        if [
+            &self.undo_flip_combo,
+            &self.toggle_lang_combo,
+            &self.commit_raw_combo,
+            &self.toggle_ascii_punct_combo,
+            &self.accept_semantic_combo,
+        ]
+        .contains(&shortcut)
+            || (self.config.voice.enabled
+                && self
+                    .config
+                    .voice
+                    .hotkey
+                    .conflicts_with(Self::COLLECT_SHORTCUT))
+        {
+            return None;
+        }
+        if self.is_password_field
+            || self.ctx.sub_mode.is_pass_through()
+            || self.ctx.app_category == crate::AppCategory::Terminal
+        {
+            return None;
+        }
+        let picker = self.syllable_picker.as_ref()?;
+        let choice = picker.menu.choices.get(picker.menu.cursor)?;
+        // Only trust alternatives also found by an exact, aligned lookup.
+        if !choice.aligned {
+            return None;
+        }
+        let end = picker.prefix.chars().count() + choice.consumed;
+        let text = format!("{}{}", picker.prefix, choice.text);
+        zeta_personal::LexemeKey::new(
+            zeta_personal::Lang::Chinese,
+            picker.syllables.get(..end)?,
+            &text,
+        )
+        .ok()
+    }
+
     pub(super) fn try_open_syllable_picker(&mut self, event: &KeyEvent) -> Option<EngineAction> {
         if !matches!(event.keyval, keysym::TAB | keysym::ISO_LEFT_TAB)
             || event.modifiers.has_non_shift()
@@ -103,9 +158,24 @@ impl ZetaEngine {
 
     fn manual_menu(&self, syllables: &[&str], replacing: bool) -> Option<Menu> {
         let chars = self.pinyin.query_characters(syllables[0]);
-        if chars.is_empty() {
+        let personal = self
+            .personal
+            .as_ref()
+            .filter(|_| self.ctx.app_category != crate::AppCategory::Terminal)
+            .map(|snapshot| crate::personal::exact(snapshot, &syllables.join("'"), false))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|c| c.lang == CandidateLang::Chinese)
+            .map(|c| c.text)
+            .collect::<Vec<_>>();
+        if chars.is_empty() && personal.is_empty() {
             return None;
         }
+        let decoded = if syllables.len() > 1 {
+            self.pinyin.query_words(syllables)
+        } else {
+            Vec::new()
+        };
         let mut full = Vec::new();
         let mut words = Vec::new();
         let mut seen = std::collections::HashSet::new();
@@ -119,25 +189,28 @@ impl ZetaEngine {
                         text: c.text.clone(),
                         consumed: n,
                         alternative: Some(index),
+                        aligned: personal.contains(&c.text)
+                            || (c.text.chars().count() == n
+                                && (decoded.contains(&c.text)
+                                    || (n == 1 && c.text.starts_with(|ch| chars.contains(&ch))))),
                     });
                 }
             }
             next = Some((last.alt_cursor + 1) % last.alternatives.len().max(1));
         }
-        if n > 1 {
-            for text in self.pinyin.query_words(syllables) {
-                if seen.insert(text.clone()) {
-                    let consumed = text.chars().count();
-                    if !(2..=n).contains(&consumed) || !text.chars().all(crate::context::is_han) {
-                        continue;
-                    }
-                    let bucket = if consumed == n { &mut full } else { &mut words };
-                    bucket.push(Choice {
-                        text,
-                        consumed,
-                        alternative: None,
-                    });
+        for text in personal.into_iter().chain(decoded) {
+            if seen.insert(text.clone()) {
+                let consumed = text.chars().count();
+                if !(1..=n).contains(&consumed) || !text.chars().all(crate::context::is_han) {
+                    continue;
                 }
+                let bucket = if consumed == n { &mut full } else { &mut words };
+                bucket.push(Choice {
+                    text,
+                    consumed,
+                    alternative: None,
+                    aligned: true,
+                });
             }
         }
         let mut singles = chars
@@ -148,6 +221,7 @@ impl ZetaEngine {
                 text,
                 consumed: 1,
                 alternative: None,
+                aligned: true,
             });
         // Reserve room for characters on page one even with many sentence predictions.
         let mut choices = Vec::new();
@@ -279,12 +353,25 @@ impl ZetaEngine {
                         if self.last_commit.as_ref()?.alt_cursor == index {
                             return Some(self.cancel_syllable_picker());
                         }
-                        return self.apply_stream_alternative_index(index, false);
+                        return self.apply_stream_alternative_index(index, false, None);
                     }
                     let old_len = picker.prefix.len();
                     picker.prefix.push_str(&choice.text);
                     let rest = &picker.syllables[step + choice.consumed..];
                     if rest.is_empty() {
+                        // Each step consumes at least one syllable. Equality
+                        // proves every selection was a single character, even
+                        // after backing up and choosing a different path.
+                        let word = (self.manual.enabled
+                            && (2..=8).contains(&picker.syllables.len())
+                            && picker.history.len() + 1 == picker.syllables.len()
+                            && picker.prefix.chars().all(crate::context::is_han)
+                            && !self.ctx.sub_mode.is_pass_through()
+                            && self.ctx.app_category != crate::AppCategory::Terminal)
+                            .then(|| ManualWord {
+                                text: picker.prefix.clone(),
+                                syllables: picker.syllables,
+                            });
                         if picker.replacing {
                             let last = self.last_commit.as_mut()?;
                             Self::prefer_assembled_word(
@@ -292,9 +379,9 @@ impl ZetaEngine {
                                 &picker.prefix,
                                 &mut last.alternatives,
                             );
-                            return self.apply_stream_alternative_index(0, true);
+                            return self.apply_stream_alternative_index(0, true, word);
                         }
-                        return Some(self.commit_assembled_word(picker.prefix, punct));
+                        return Some(self.commit_assembled_word(picker.prefix, punct, word));
                     }
                     let Some(next) = self.manual_menu(rest, false) else {
                         return Some(self.cancel_syllable_picker());
@@ -309,21 +396,38 @@ impl ZetaEngine {
         Some(self.show_syllable_picker(picker))
     }
 
-    fn commit_assembled_word(&mut self, text: String, punct: Option<char>) -> EngineAction {
+    fn commit_assembled_word(
+        &mut self,
+        text: String,
+        punct: Option<char>,
+        word: Option<ManualWord>,
+    ) -> EngineAction {
         let raw = self.active_raw().to_owned();
         if self.preedit.is_empty() && self.candidates.is_empty() {
             self.recompute_stream_word();
         }
-        self.remember_session_choice(&raw, &text, CandidateLang::Chinese, true);
+        if word.is_none() {
+            self.remember_session_choice(&raw, &text, CandidateLang::Chinese, true);
+        }
         Self::prefer_assembled_word(&raw, &text, &mut self.candidates);
         self.selected_index = 0;
-        if self.preedit.is_empty() {
+        let stream = self.preedit.is_empty();
+        let mut action = if stream {
             self.finalize_stream_word_on_boundary(punct, None)
         } else if let Some(ch) = punct {
             self.handle_composing_key(&KeyEvent::from_char(ch))
         } else {
             self.commit_selected_candidate(false, false)
+        };
+        if let EngineAction::Commit {
+            semantic_trigger, ..
+        } = &mut action
+            && word.is_some()
+        {
+            self.stage_manual_edit(word, if stream { raw } else { String::new() });
+            *semantic_trigger = None;
         }
+        action
     }
 
     pub(super) fn prefer_assembled_word(raw: &str, text: &str, candidates: &mut Vec<Candidate>) {

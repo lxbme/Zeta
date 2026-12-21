@@ -36,10 +36,19 @@ impl DaemonClient {
         let mut encoded = serde_json::to_string(req).ok()?;
         encoded.push('\n');
 
-        for _attempt in 0..2 {
-            let Some(reader) = self.ensure_connected() else {
-                return None;
-            };
+        // These tokens belong to this daemon session only. A dropped
+        // reply is ambiguous, so never reconnect and replay the operation.
+        let attempts = if matches!(
+            req,
+            DaemonRequest::ConfirmLearning { .. } | DaemonRequest::CollectCandidate { .. }
+        ) {
+            self.conn.as_ref()?;
+            1
+        } else {
+            2
+        };
+        for _attempt in 0..attempts {
+            let reader = self.ensure_connected()?;
             if reader.get_mut().write_all(encoded.as_bytes()).is_err()
                 || reader.get_mut().flush().is_err()
             {
@@ -171,4 +180,40 @@ pub(crate) fn make_nonblocking_pipe() -> anyhow::Result<(OwnedFd, OwnedFd)> {
     let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
     let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
     Ok((read_fd, write_fd))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::ErrorKind;
+    use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn lost_learning_reply_never_opens_another_connection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let socket = tmp.path().join("daemon.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut client = DaemonClient::new(socket);
+        let receipt = DaemonRequest::ConfirmLearning {
+            session_id: "test".into(),
+            token: "one".into(),
+        };
+        assert!(client.request(&receipt).is_none());
+        assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+
+        client.ensure_connected().unwrap();
+        let stream = listener.accept().unwrap().0;
+        let server = std::thread::spawn(move || {
+            let mut line = String::new();
+            BufReader::new(stream).read_line(&mut line).unwrap();
+            assert!(matches!(
+                serde_json::from_str(&line),
+                Ok(DaemonRequest::ConfirmLearning { .. })
+            ));
+        });
+        assert!(client.request(&receipt).is_none());
+        server.join().unwrap();
+        assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    }
 }

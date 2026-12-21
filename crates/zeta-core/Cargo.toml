@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+zeta-personal = { path = "../zeta-personal" }
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -11,3 +12,6 @@ toml.workspace = true
 rusqlite.workspace = true
 dirs.workspace = true
 url = "2"
+
+[dev-dependencies]
+tempfile = "3"

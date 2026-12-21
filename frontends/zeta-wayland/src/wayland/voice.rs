@@ -212,7 +212,7 @@ impl WaylandImeState {
         let mut rest = text;
         while !rest.is_empty() {
             let end = rest.floor_char_boundary(3800.min(rest.len()));
-            self.apply_delete_and_commit(0, &rest[..end]);
+            self.apply_delete_and_commit(0, &rest[..end], None);
             rest = &rest[end..];
         }
         let _ = self.client.request(&DaemonRequest::VoiceCommitted {
