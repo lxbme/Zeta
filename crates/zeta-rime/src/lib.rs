@@ -1,3 +1,5 @@
+mod learning;
+use learning::{Runtime, Session};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::path::Path;
@@ -35,8 +37,8 @@ fn is_emoji_or_symbol_only(s: &str) -> bool {
     !s.is_empty() && !s.chars().any(|c| is_han(c) || c.is_ascii_alphanumeric())
 }
 
-fn query_raw(session: usize, raw_pinyin: &str, max: usize) -> Vec<RawRimeItem> {
-    if session == 0 || raw_pinyin.is_empty() || max == 0 {
+fn query_raw(session: &Session, raw_pinyin: &str, max: usize) -> Vec<RawRimeItem> {
+    if session.id == 0 || raw_pinyin.is_empty() || max == 0 {
         return Vec::new();
     }
     let Ok(c_input) = CString::new(raw_pinyin) else {
@@ -52,7 +54,13 @@ fn query_raw(session: usize, raw_pinyin: &str, max: usize) -> Vec<RawRimeItem> {
         .collect();
 
     let count = unsafe {
-        zeta_rime_query(session, c_input.as_ptr(), clamped as c_int, buf.as_mut_ptr())
+        zeta_rime_query(
+            session.id,
+            c_input.as_ptr(),
+            clamped as c_int,
+            session.profile.is_none() as c_int,
+            buf.as_mut_ptr(),
+        )
     };
     if count <= 0 {
         return Vec::new();
@@ -101,6 +109,7 @@ unsafe extern "C" {
         shared_data_dir: *const c_char,
         user_data_dir: *const c_char,
         schema_id: *const c_char,
+        staging_dir: *const c_char,
         out_session: *mut usize,
     ) -> c_int;
 
@@ -108,6 +117,7 @@ unsafe extern "C" {
         session: usize,
         raw_pinyin: *const c_char,
         max_results: c_int,
+        allow_simulation: c_int,
         out_buf: *mut ZetaRimeCandidate,
     ) -> c_int;
 
@@ -118,26 +128,61 @@ unsafe extern "C" {
 
 /// Cross-platform `PinyinEngine` backed by `librime` via pure C ABI.
 pub struct RimePinyinEngine {
-    session: Mutex<usize>,
+    session: Mutex<Session>,
+    _runtime: Runtime,
     schema: String,
     bigrams: Option<PinyinBigrams>,
-    // This session only previews candidates. Cache the static character lists
+    // Cache the static character lists
     // by valid syllable, never a user's composition or selected phrase.
     character_cache: Mutex<HashMap<String, Vec<char>>>,
 }
 
-// librime session access is serialized through `self.session: Mutex<usize>`.
-unsafe impl Send for RimePinyinEngine {}
-unsafe impl Sync for RimePinyinEngine {}
-
 impl RimePinyinEngine {
     pub fn new(shared_data_dir: &Path, user_data_dir: &Path, schema_id: &str) -> Result<Self> {
+        Self::open(shared_data_dir, user_data_dir, schema_id, false)
+    }
+
+    /// Use only deployed assets and a private, initially empty UserDB.
+    /// The caller must replay persisted words after each startup.
+    pub fn new_with_learning(
+        shared_data_dir: &Path,
+        user_data_dir: &Path,
+        schema_id: &str,
+    ) -> Result<Self> {
+        Self::open(shared_data_dir, user_data_dir, schema_id, true)
+    }
+
+    fn open(
+        shared_data_dir: &Path,
+        user_data_dir: &Path,
+        schema_id: &str,
+        learning: bool,
+    ) -> Result<Self> {
+        let runtime = Runtime::acquire()?;
         if !shared_data_dir.exists() {
             bail!(
                 "librime shared data directory does not exist: {}",
                 shared_data_dir.display()
             );
         }
+        let staging = user_data_dir.join("build");
+        let profile = if learning {
+            anyhow::ensure!(
+                schema_id == "rime_ice"
+                    && [
+                        "rime_ice.schema.yaml",
+                        "rime_ice.prism.bin",
+                        "rime_ice.table.bin"
+                    ]
+                    .iter()
+                    .all(|file| staging.join(file).is_file()),
+                "word learning requires a deployed rime_ice schema"
+            );
+            Some(learning::private_profile()?)
+        } else {
+            None
+        };
+        let user_data_dir = profile.as_ref().map_or(user_data_dir, |p| p.path());
         std::fs::create_dir_all(user_data_dir).with_context(|| {
             format!(
                 "creating rime user data directory {}",
@@ -147,16 +192,20 @@ impl RimePinyinEngine {
 
         // Ensure default.custom.yaml activates the configured schema cleanly
         let custom_yaml = user_data_dir.join("default.custom.yaml");
-        if !custom_yaml.exists() {
-            let content = format!(
-                "patch:\n  schema_list:\n    - schema: {schema_id}\n  menu/page_size: 8\n"
-            );
+        if !learning && !custom_yaml.exists() {
+            let content =
+                format!("patch:\n  schema_list:\n    - schema: {schema_id}\n  menu/page_size: 8\n");
             std::fs::write(&custom_yaml, content)?;
         }
 
         let shared_c = CString::new(shared_data_dir.to_string_lossy().as_ref())?;
-        let user_c = CString::new(user_data_dir.to_string_lossy().as_ref())?;
+        let user_c = CString::new(
+            user_data_dir
+                .to_str()
+                .context("invalid Rime profile path")?,
+        )?;
         let schema_c = CString::new(schema_id)?;
+        let staging_c = CString::new(staging.to_string_lossy().as_ref())?;
         let mut session: usize = 0;
 
         let rc = unsafe {
@@ -164,6 +213,11 @@ impl RimePinyinEngine {
                 shared_c.as_ptr(),
                 user_c.as_ptr(),
                 schema_c.as_ptr(),
+                if learning {
+                    staging_c.as_ptr()
+                } else {
+                    std::ptr::null()
+                },
                 &mut session,
             )
         };
@@ -178,7 +232,13 @@ impl RimePinyinEngine {
             "initialized librime pinyin engine"
         );
 
+        let session = Session::new(session, profile);
+        if let Err(e) = session.validate() {
+            unsafe { zeta_rime_shutdown(session.id) };
+            return Err(e);
+        }
         Ok(Self {
+            _runtime: runtime,
             session: Mutex::new(session),
             schema: schema_id.to_string(),
             character_cache: Mutex::default(),
@@ -188,6 +248,18 @@ impl RimePinyinEngine {
         })
     }
 
+    fn learning_session(&self) -> Result<std::sync::MutexGuard<'_, Session>> {
+        let guard = self
+            .session
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Rime session poisoned"))?;
+        anyhow::ensure!(
+            guard.id != 0 && guard.profile.is_some(),
+            "private Rime learning unavailable"
+        );
+        Ok(guard)
+    }
+
     pub fn schema(&self) -> &str {
         &self.schema
     }
@@ -195,17 +267,28 @@ impl RimePinyinEngine {
 
 impl Drop for RimePinyinEngine {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.session.lock() {
-            let s = *guard;
-            *guard = 0;
-            if s != 0 {
-                unsafe { zeta_rime_shutdown(s) };
-            }
-        }
+        let session = self.session.get_mut().unwrap_or_else(|e| e.into_inner());
+        unsafe { zeta_rime_shutdown(session.id) };
     }
 }
 
 impl PinyinEngine for RimePinyinEngine {
+    fn supports_word_learning(&self) -> bool {
+        self.learning_session().is_ok()
+    }
+
+    fn learn_word(&self, syllables: &[&str], text: &str) -> Result<bool> {
+        self.learning_session()?.learn(syllables, text)
+    }
+
+    fn forget_word(&self, syllables: &[&str], text: &str) -> Result<bool> {
+        self.learning_session()?.forget(syllables, text)
+    }
+
+    fn clear_learned_words(&self) -> Result<()> {
+        self.learning_session()?.clear()
+    }
+
     fn bigrams(&self) -> Option<&PinyinBigrams> {
         self.bigrams.as_ref()
     }
@@ -216,7 +299,7 @@ impl PinyinEngine for RimePinyinEngine {
         };
         // Respect explicit boundaries (xi'an vs xian). Keep partial candidates
         // intact instead of synthesizing a completion as automatic decoding does.
-        query_raw(*session, &syllables.join("'"), 36)
+        query_raw(&session, &syllables.join("'"), 36)
             .into_iter()
             .filter(|item| {
                 let count = item.text.chars().count();
@@ -245,7 +328,7 @@ impl PinyinEngine for RimePinyinEngine {
             return Vec::new();
         };
         // Do not complete partial prefixes or mix in predicted phrases.
-        let items = query_raw(*session, syllable, CHARACTER_SCAN_LIMIT);
+        let items = query_raw(&session, syllable, CHARACTER_SCAN_LIMIT);
         drop(session);
         let chars = unique_characters(
             items
@@ -268,8 +351,8 @@ impl PinyinEngine for RimePinyinEngine {
         let Ok(guard) = self.session.lock() else {
             return Vec::new();
         };
-        let session = *guard;
-        if session == 0 {
+        let session = &*guard;
+        if session.id == 0 {
             return Vec::new();
         }
 
@@ -368,7 +451,9 @@ impl PinyinEngine for RimePinyinEngine {
                 if !has_cjk(&item.text) {
                     continue;
                 }
-                if primary_split.is_none() && !top_text.is_empty() && top_text.starts_with(&item.text)
+                if primary_split.is_none()
+                    && !top_text.is_empty()
+                    && top_text.starts_with(&item.text)
                 {
                     primary_split = Some((item.text.clone(), rem.clone()));
                 }
@@ -455,10 +540,14 @@ mod tests {
         if !shared.join("pinyin_simp.schema.yaml").exists() {
             return;
         }
-        let user = std::env::temp_dir().join("zeta-rime-unit-test");
-        let _ = std::fs::remove_dir_all(&user);
-        let engine = RimePinyinEngine::new(&shared, &user, "pinyin_simp").unwrap();
+        let user = tempfile::tempdir().unwrap();
+        assert!(RimePinyinEngine::new_with_learning(&shared, user.path(), "pinyin_simp").is_err());
+        let engine = RimePinyinEngine::new(&shared, user.path(), "pinyin_simp").unwrap();
 
+        assert!(!engine.supports_word_learning());
+        assert!(engine.learn_word(&["lin", "yu", "mo"], "林钰墨").is_err());
+        assert!(engine.forget_word(&["lin", "yu", "mo"], "林钰墨").is_err());
+        assert!(engine.clear_learned_words().is_err());
         let cands = engine.query("dayin", 5);
         assert!(
             cands.iter().any(|c| c.text == "打印"),
@@ -497,8 +586,5 @@ mod tests {
         assert!(engine.query_characters("nihao").is_empty());
         assert_eq!(engine.query_characters("yu"), characters);
         assert_eq!(engine.character_cache.lock().unwrap().len(), 1);
-
-        drop(engine);
-        let _ = std::fs::remove_dir_all(&user);
     }
 }

@@ -6,6 +6,7 @@ pub mod hybrid;
 pub mod lexicon;
 pub mod memory;
 pub mod models;
+mod personal;
 pub mod pinyin;
 mod spelling;
 pub mod telemetry;
@@ -21,7 +22,7 @@ pub use context::{
     ContextTracker, LineContextBuffer, SessionLexicon, classify_window, infer_sub_mode,
     line_in_inline_code_expr,
 };
-pub use engine::ZetaEngine;
+pub use engine::{ManualEdit, ManualWord, ZetaEngine};
 pub use hybrid::{FusionResult, fuse_candidates};
 pub use lexicon::EnglishLexicon;
 pub use memory::{MemoryEntry, MemoryRecord, MemoryStore};

@@ -8,9 +8,11 @@ default = ["rime"]
 rime = ["dep:zeta-rime"]
 
 [dependencies]
+zeta-personal = { path = "../zeta-personal" }
 anyhow.workspace = true
 clap.workspace = true
 flate2 = "1"
+getrandom = "0.4"
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

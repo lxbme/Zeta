@@ -2,6 +2,9 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod manual;
+pub use manual::{ManualEdit, ManualWord};
+use manual::{ManualLearning, ManualTarget};
 mod syllable_picker;
 use syllable_picker::SyllablePicker;
 
@@ -23,6 +26,8 @@ const MAX_SEMANTIC_WINDOW_TOKENS: usize = 10;
 
 #[derive(Debug, Clone)]
 pub struct LastCommit {
+    /// Identity of this exact selection, never inferred from matching text.
+    manual_target: ManualTarget,
     pub committed_text: String,
     pub raw_input: String,
     pub chosen_lang: CandidateLang,
@@ -103,6 +108,8 @@ pub struct ZetaEngine {
     last_commit_was_chinese: bool,
 
     last_commit: Option<LastCommit>,
+    manual: ManualLearning,
+    personal: Option<Arc<zeta_personal::Snapshot>>,
     dotted_prefix: Option<DottedPrefix>,
     /// True when the user opened the post-replace candidate picker via `Tab` in `StreamReplace`.
     stream_picker_active: bool,
@@ -179,6 +186,8 @@ impl ZetaEngine {
             revision: 0,
             last_commit_was_chinese: false,
             last_commit: None,
+            manual: ManualLearning::default(),
+            personal: None,
             dotted_prefix: None,
             stream_picker_active: false,
             stream_picker_cursor: 0,
@@ -222,6 +231,11 @@ impl ZetaEngine {
         }
     }
 
+    /// Hold a read-only personal index while composing. No database I/O on lookup.
+    pub fn set_personal_snapshot(&mut self, snapshot: Arc<zeta_personal::Snapshot>) {
+        self.personal = Some(snapshot);
+    }
+
     pub fn set_tab_picker_grid(&mut self, grid: bool) {
         self.tab_picker_grid = grid;
     }
@@ -229,6 +243,7 @@ impl ZetaEngine {
     pub fn set_password_field(&mut self, is_password: bool) {
         self.is_password_field = is_password;
         if is_password {
+            self.manual.pending = None;
             self.dotted_prefix = None;
             self.clear_active_composition();
             self.semantic_window.clear();
@@ -269,6 +284,9 @@ impl ZetaEngine {
     }
 
     pub fn set_window(&mut self, window: WindowInfo) {
+        if self.ctx.window != window {
+            self.invalidate_manual_edit();
+        }
         self.dotted_prefix = None;
         self.clear_active_composition();
         self.needs_stream_rehydrate = false;
@@ -305,6 +323,7 @@ impl ZetaEngine {
     }
 
     pub fn reset(&mut self) {
+        self.invalidate_manual_edit();
         self.dotted_prefix = None;
         self.clear_active_composition();
         self.needs_stream_rehydrate = true;
@@ -350,6 +369,7 @@ impl ZetaEngine {
         event: &KeyEvent,
         surrounding_before: Option<&str>,
     ) -> EngineAction {
+        self.manual.pending = None;
         // Hard L0 privacy bypass for OS/toolkit-flagged password input fields:
         // never buffer keystrokes, never trigger L1/L2/semantic LLM, never touch memory.
         if self.is_password_field {
@@ -371,6 +391,14 @@ impl ZetaEngine {
         }
 
         if let Some(before) = surrounding_before {
+            if self.stream_word.is_empty()
+                && self.last_commit.as_ref().is_some_and(|last| {
+                    last.manual_target != ManualTarget::Ordinary
+                        && !before.ends_with(&last.committed_text)
+                })
+            {
+                self.invalidate_manual_edit();
+            }
             // Clearing a text view programmatically can leave the old token
             // active until the first key echo in the empty field. Only trim a
             // confirmed suffix, never a lagging echo of the word's beginning.
@@ -470,6 +498,9 @@ impl ZetaEngine {
 
         // 1. Post-commit Undo & Flip shortcut (default: Alt+Backspace) — works in BOTH modes
         if self.preedit.is_empty() && self.undo_flip_combo.matches(event) {
+            if !self.stream_word.is_empty() {
+                self.invalidate_manual_edit();
+            }
             self.stream_word.clear();
             self.stream_picker_active = false;
             if let Some(action) = self.try_undo_and_flip() {
@@ -565,6 +596,7 @@ impl ZetaEngine {
                 || last.trailing_punct.is_some()
                 || last.chosen_lang != CandidateLang::Chinese
                 || last.alt_cursor != 0
+                || last.manual_target != ManualTarget::Ordinary
                 || self.is_assembled_word(&last.raw_input, &last.committed_text)
             {
                 return None;
@@ -905,6 +937,7 @@ impl ZetaEngine {
             &self.config.lexicon,
             forced_lang,
             &mut self.spelling,
+            self.personal.as_deref(),
         );
         self.apply_deleted_text_demotion(&raw, &mut fusion.candidates);
         let assembled = self.apply_session_correction_boost(&raw, &mut fusion.candidates);
@@ -995,6 +1028,7 @@ impl ZetaEngine {
             committed_on_screen.push(boundary_ch);
             let replacement = add_space.then(|| (raw.len(), committed_on_screen.clone()));
             self.last_commit = Some(LastCommit {
+                manual_target: ManualTarget::Ordinary,
                 committed_text: committed_on_screen,
                 raw_input: raw,
                 chosen_lang: CandidateLang::English,
@@ -1059,6 +1093,7 @@ impl ZetaEngine {
         self.stream_picker_active = false;
         self.last_commit_was_semantic_fix = false;
         self.last_commit = Some(LastCommit {
+            manual_target: ManualTarget::Ordinary,
             committed_text: committed.clone(),
             raw_input: raw,
             chosen_lang: top.lang,
@@ -1198,7 +1233,9 @@ impl ZetaEngine {
                 tok.trailing_punct = new_trailing;
             }
         }
-        self.record_session_correction(&raw_clone, &next_cand.text, next_cand.lang);
+        if !self.stage_manual_edit(None, prev_committed) {
+            self.record_session_correction(&raw_clone, &next_cand.text, next_cand.lang);
+        }
 
         // Start tracking the newly typed ASCII letter seamlessly in stream_word
         self.stream_word.clear();
@@ -1223,6 +1260,7 @@ impl ZetaEngine {
         &mut self,
         target_idx: usize,
         assembled: bool,
+        word: Option<ManualWord>,
     ) -> Option<EngineAction> {
         let last = self.last_commit.as_mut()?;
         if target_idx >= last.alternatives.len() {
@@ -1271,7 +1309,10 @@ impl ZetaEngine {
                 tok.trailing_punct = new_trailing;
             }
         }
-        self.remember_session_choice(&raw_clone, &next_cand.text, next_cand.lang, assembled);
+        let managed = self.stage_manual_edit(word, prev_committed);
+        if !managed {
+            self.remember_session_choice(&raw_clone, &next_cand.text, next_cand.lang, assembled);
+        }
         self.stream_picker_active = false;
         self.bump_revision();
 
@@ -1280,7 +1321,7 @@ impl ZetaEngine {
             delete_before_chars: prev_chars,
             mode_badge: self.mode_badge(),
             is_undo_flip: false,
-            hint: Some(format!("已选 {} (本轮已记住)", next_cand.text)),
+            hint: (!managed).then(|| format!("已选 {} (本轮已记住)", next_cand.text)),
             candidates: Vec::new(),
             selected_index: 0,
             semantic_trigger: None,
@@ -1322,7 +1363,7 @@ impl ZetaEngine {
         if matches!(event.keyval, keysym::SPACE | keysym::RETURN | keysym::KP_ENTER) {
             self.stream_picker_active = false;
             if cur_idx != committed_idx {
-                return self.apply_stream_alternative_index(cur_idx, false);
+                return self.apply_stream_alternative_index(cur_idx, false, None);
             }
             return Some(EngineAction::UpdatePreedit {
                 revision: self.bump_revision(),
@@ -1355,7 +1396,7 @@ impl ZetaEngine {
                 let offset = (ch as usize) - ('1' as usize);
                 let target = cur_page * CANDIDATE_PAGE_SIZE + offset;
                 if target < total {
-                    return self.apply_stream_alternative_index(target, false);
+                    return self.apply_stream_alternative_index(target, false, None);
                 }
             }
         }
@@ -1448,6 +1489,7 @@ impl ZetaEngine {
 
         if ch.is_ascii_alphabetic() {
             self.last_adapted_punct = None;
+            self.invalidate_manual_edit();
             self.preedit.push(ch);
             return self.recompute_preedit();
         }
@@ -1667,6 +1709,7 @@ impl ZetaEngine {
             &self.config.lexicon,
             forced_lang,
             &mut self.spelling,
+            self.personal.as_deref(),
         );
         self.apply_deleted_text_demotion(&raw, &mut fusion.candidates);
         let assembled = self.apply_session_correction_boost(&raw, &mut fusion.candidates);
@@ -1774,6 +1817,7 @@ impl ZetaEngine {
 
         self.last_commit_was_semantic_fix = false;
         self.last_commit = Some(LastCommit {
+            manual_target: ManualTarget::Ordinary,
             committed_text: text.clone(),
             raw_input,
             chosen_lang,
@@ -1802,6 +1846,14 @@ impl ZetaEngine {
         }
     }
 
+    // A selection from the personal dictionary must not leave a second
+    // preference in legacy corrections or survive Forget in the session cache.
+    fn personal_choice(&self, raw: &str, text: &str) -> bool {
+        self.personal.as_ref().is_some_and(|snapshot| {
+            crate::personal::exact(snapshot, raw, false).iter().any(|c| c.text == text)
+        })
+    }
+
     fn record_gentle_correction(
         &mut self,
         app_category: AppCategory,
@@ -1810,6 +1862,9 @@ impl ZetaEngine {
         preferred_text: &str,
         preferred_lang: CandidateLang,
     ) {
+        if self.personal_choice(raw_input, preferred_text) {
+            return;
+        }
         let _ = self.memory.record_correction(
             app_category,
             sub_mode,
@@ -1836,7 +1891,7 @@ impl ZetaEngine {
         preferred_lang: CandidateLang,
         assembled: bool,
     ) {
-        if raw_input.is_empty() || preferred_text.is_empty() {
+        if raw_input.is_empty() || preferred_text.is_empty() || self.personal_choice(raw_input, preferred_text) {
             return;
         }
         if preferred_lang == CandidateLang::Chinese {
@@ -2019,7 +2074,7 @@ impl ZetaEngine {
 
         let is_single_punct = raw_clone.len() == 1
             && raw_clone.chars().all(|c| c.is_ascii_punctuation());
-        if !is_single_punct {
+        if !is_single_punct && !self.stage_manual_edit(None, prev_text) {
             self.record_gentle_correction(
                 app_cat,
                 sub_m,
@@ -2068,6 +2123,7 @@ impl ZetaEngine {
     }
 
     fn track_manual_backspace_retype(&mut self) {
+        self.invalidate_manual_edit();
         let Some(ref last) = self.last_commit else {
             return;
         };
@@ -2147,6 +2203,14 @@ impl ZetaEngine {
         lang: CandidateLang,
     ) {
         if raw_input.len() < 2 || committed_text.is_empty() {
+            return;
+        }
+        // Keep exact personal candidates out of the semantic rewrite pool.
+        if self.personal.as_ref().is_some_and(|snapshot| {
+            !crate::personal::exact(snapshot, raw_input, false).is_empty()
+        }) {
+            self.semantic_window.clear();
+            self.pending_suggestion = None;
             return;
         }
         let orig_cjk_len = if committed_text.chars().all(is_cjk) {
@@ -2348,6 +2412,7 @@ impl ZetaEngine {
         // Allow Alt+Backspace to immediately revert this semantic fix if desired
         self.last_commit_was_semantic_fix = true;
         self.last_commit = Some(LastCommit {
+            manual_target: ManualTarget::Ordinary,
             committed_text: sugg.full_replacement.clone(),
             raw_input: sugg.raw_input.clone(),
             chosen_lang: new_lang,
@@ -2515,6 +2580,7 @@ impl ZetaEngine {
     }
 
     fn handle_idle_punctuation(&mut self, ch: char) -> EngineAction {
+        self.invalidate_manual_edit();
         // Escape hatch: deleting an auto-adapted full-width punctuation (`。`) and retyping `.`
         // within 3s forces half-width ASCII pass-through so the user is never stuck in a loop.
         if self.consume_retype_ascii_punct(ch) {
@@ -2542,6 +2608,7 @@ impl ZetaEngine {
             // Populate `last_commit` so `Alt+Backspace` (Undo & Flip) can flip standalone `。` -> `.`
             self.last_commit_was_semantic_fix = false;
             self.last_commit = Some(LastCommit {
+                manual_target: ManualTarget::Ordinary,
                 committed_text: s.clone(),
                 raw_input: raw_s.clone(),
                 chosen_lang: CandidateLang::Chinese,
@@ -4187,6 +4254,7 @@ mod tests {
                 })
                 .collect();
             engine.last_commit = Some(LastCommit {
+                manual_target: ManualTarget::Ordinary,
                 raw_input: "ci".into(),
                 committed_text: "词0".into(),
                 trailing_punct: None,

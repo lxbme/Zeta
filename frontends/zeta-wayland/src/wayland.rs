@@ -1,3 +1,5 @@
+mod collection;
+mod learning;
 mod voice;
 use std::collections::HashSet;
 use std::os::unix::io::{AsFd, AsRawFd, OwnedFd};
@@ -18,7 +20,9 @@ use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_man
 use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::{
     self, WpFractionalScaleV1,
 };
-use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::{ContentHint, ContentPurpose};
+use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::{
+    ChangeCause, ContentHint, ContentPurpose,
+};
 use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 use wayland_protocols_misc::zwp_input_method_v2::client::zwp_input_method_keyboard_grab_v2::{
@@ -50,6 +54,10 @@ struct PendingImState {
     surrounding_cursor: usize,
     surrounding_anchor: usize,
     has_surrounding: bool,
+    ordinary_text: bool,
+    learning_suspended: bool,
+    in_batch: bool,
+    fresh_surrounding: bool,
     is_password: bool,
     is_address: bool,
 }
@@ -108,6 +116,8 @@ pub struct WaylandImeState {
     strict_serial: bool,
     serial_before_commit: Option<u32>,
     pending: PendingImState,
+    learning_receipt: Option<learning::Receipt>,
+    collection: Option<collection::Collection>,
     active: bool,
     serial: u32,
     surrounding_before: Option<String>,
@@ -164,6 +174,8 @@ impl WaylandImeState {
                 && std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_none(),
             serial_before_commit: None,
             pending: PendingImState::default(),
+            learning_receipt: None,
+            collection: None,
             active: false,
             serial: 0,
             surrounding_before: None,
@@ -243,6 +255,7 @@ impl WaylandImeState {
             .chain(self.voice.start_at)
             .chain(self.voice.popup_deadline)
             .chain(self.voice.animation_at)
+            .chain(self.learning_receipt.as_ref().map(|r| r.expires))
             .min();
         if let Some(ref rep) = self.active_repeat {
             earliest = Some(earliest.map_or(rep.next_fire, |t| t.min(rep.next_fire)));
@@ -258,6 +271,13 @@ impl WaylandImeState {
 
     pub fn handle_timers(&mut self, qh: &QueueHandle<Self>) {
         let now = Instant::now();
+        if self
+            .learning_receipt
+            .as_ref()
+            .is_some_and(|r| now >= r.expires)
+        {
+            self.learning_receipt = None;
+        }
         self.voice_timer(now, qh);
         if self.voice.expires.is_some_and(|at| now >= at) {
             self.cancel_voice();
@@ -348,7 +368,7 @@ impl WaylandImeState {
                         }
                     }
                 }
-                self.apply_delete_and_commit(delete_before_chars, &text);
+                self.apply_delete_and_commit(delete_before_chars, &text, None);
                 if let Some(h) = hint.filter(|s| !s.is_empty()) {
                     let content = PopupContent::from_hint(&h, false);
                     self.show_popup(&content, qh);
@@ -379,6 +399,14 @@ impl WaylandImeState {
         self.focus_epoch == epoch && self.active && !self.is_password && !self.is_address
     }
 
+    fn reset_session(&mut self) {
+        self.learning_receipt = None;
+        let reset = self.client.request(&DaemonRequest::Reset {
+            session_id: self.session_id.clone(),
+        });
+        self.pending.learning_suspended = !matches!(reset, Some(DaemonResponse::Ok { .. }));
+    }
+
     fn commit_preedit(&mut self, preedit: &str, cursor: usize) {
         if !self.dispatch_im(true) {
             return;
@@ -392,6 +420,7 @@ impl WaylandImeState {
     }
 
     fn hide_popup(&mut self) {
+        self.collection = None;
         if self.popup.is_visible() {
             self.popup.hide();
             let _ = self.conn.flush();
@@ -399,8 +428,13 @@ impl WaylandImeState {
     }
 
     fn show_popup(&mut self, content: &PopupContent, qh: &QueueHandle<Self>) {
+        self.collection = None;
+        self.draw_popup(content, qh);
+    }
+
+    fn draw_popup(&mut self, content: &PopupContent, qh: &QueueHandle<Self>) -> bool {
         if let (Some(comp), Some(shm), Some(im)) = (&self.compositor, &self.shm, &self.im) {
-            self.popup.show(
+            let drawn = self.popup.show(
                 content,
                 comp,
                 shm,
@@ -410,6 +444,9 @@ impl WaylandImeState {
                 qh,
             );
             let _ = self.conn.flush();
+            drawn
+        } else {
+            false
         }
     }
 
@@ -426,7 +463,7 @@ impl WaylandImeState {
         self.popup.scale_120 = scale_120;
         if self.popup.is_visible() {
             if let Some(content) = self.popup.last_content.clone() {
-                self.show_popup(&content, qh);
+                self.draw_popup(&content, qh);
             }
         }
     }
@@ -499,7 +536,14 @@ impl WaylandImeState {
         self.pending.delete_bytes(before, chars)
     }
 
-    fn apply_delete_and_commit(&mut self, delete_before_chars: usize, text: &str) {
+    fn apply_delete_and_commit(
+        &mut self,
+        delete_before_chars: usize,
+        text: &str,
+        learning_token: Option<String>,
+    ) {
+        self.learning_receipt = None;
+        let original_serial = self.serial;
         // Keep the locally predicted prefix separate from partial client echoes.
         // A burst of virtual keystrokes can still be in transit while decoding.
         let expected = self.surrounding_before.clone();
@@ -616,12 +660,28 @@ impl WaylandImeState {
         // orders the serial sample with respect to done on the same queue.
         // A done *after* the transaction must never trigger another deletion.
         let sent = self.serial;
-        if self.strict_serial
-            && delete_bytes.is_some()
-            && let Some(queue) = &self.im_queue
-        {
-            self.serial_before_commit = None;
-            self.conn.display().sync(&queue.handle(), ());
+        let check_serial = self.strict_serial && delete_bytes.is_some() && self.im_queue.is_some();
+        if let Some(queue) = &self.im_queue {
+            if original_serial == sent
+                && let Some(token) = learning_token
+            {
+                self.learning_receipt = learning::Receipt::prepare(
+                    token,
+                    &self.pending,
+                    expected.as_deref(),
+                    delete_before_chars,
+                    delete_bytes,
+                    text,
+                );
+            }
+            // A pre-submit fence also lets us reject an old echo queued
+            // before this transaction, without adding a blocking roundtrip.
+            if check_serial || self.learning_receipt.is_some() {
+                self.serial_before_commit = None;
+                self.conn.display().sync(&queue.handle(), ());
+            }
+        }
+        if check_serial {
             submit(sent);
             if !self.dispatch_im(true) {
                 return;
@@ -687,6 +747,8 @@ impl WaylandImeState {
             return;
         }
 
+        self.learning_receipt = None;
+        self.collection = None;
         let modifiers = self.current_modifiers();
 
         // Hardware-level privacy fast-path: password fields never even read surrounding_before
@@ -702,11 +764,14 @@ impl WaylandImeState {
             app_class: None,
             app_title: None,
             is_password: self.is_password,
+            learning_receipts: true,
         };
 
         let Some(DaemonResponse::Action {
             action,
             chromium_client,
+            learning_token,
+            collection,
         }) = self.client.request(&req)
         else {
             // Daemon unreachable -> fail open cleanly!
@@ -793,6 +858,7 @@ impl WaylandImeState {
                 self.last_revision = revision;
                 self.last_mode_badge = short_badge(&mode_badge);
 
+                let focus = self.focus_epoch;
                 if !preedit.is_empty() || self.has_active_preedit {
                     self.commit_preedit(&preedit, cursor);
                 }
@@ -802,8 +868,12 @@ impl WaylandImeState {
                     let (page_label, show_page_keys) = extract_page_info(hint.as_deref());
                     let grid = preedit.is_empty()
                         && self.popup.theme.tab_picker_layout == TabPickerLayout::Grid;
-                    self.show_popup(
-                        &PopupContent::Candidates {
+                    if collection.is_some() && focus != self.focus_epoch {
+                        return;
+                    }
+                    self.show_candidates(
+                        collection,
+                        PopupContent::Candidates {
                             composition,
                             candidates,
                             selected_index,
@@ -832,7 +902,7 @@ impl WaylandImeState {
                     self.last_revision = st.revision;
                 }
                 self.last_mode_badge = short_badge(&mode_badge);
-                self.apply_delete_and_commit(delete_before_chars, &text);
+                self.apply_delete_and_commit(delete_before_chars, &text, learning_token);
 
                 if !candidates.is_empty() {
                     let (page_label, show_page_keys) = extract_page_info(hint.as_deref());
@@ -884,6 +954,9 @@ impl WaylandImeState {
                     return;
                 }
                 if evdev_key == EVDEV_KEY_LEFT_ALT && self.deferred_left_alt.is_some() {
+                    return;
+                }
+                if self.collection_press(evdev_key, qh) {
                     return;
                 }
                 self.process_key_press(evdev_key, time, false, qh);
@@ -1081,8 +1154,16 @@ impl Dispatch<ZwpInputMethodV2, ()> for WaylandImeState {
         _: &Connection,
         qh: &QueueHandle<Self>,
     ) {
+        state.pending.in_batch = true;
         match event {
             zwp_input_method_v2::Event::Activate => {
+                state.cancel_collection();
+                state.learning_receipt = None;
+                // Some clients reactivate the same widget. Keep typing
+                // intact, but never credit a picker across that ambiguity.
+                state.pending.learning_suspended |= state.active;
+                state.pending.ordinary_text = false;
+                state.pending.fresh_surrounding = false;
                 state.focus_epoch = state.focus_epoch.wrapping_add(1);
                 state.predicted_at = None;
                 state.before_edit = None;
@@ -1090,6 +1171,9 @@ impl Dispatch<ZwpInputMethodV2, ()> for WaylandImeState {
                 state.pending.active = true;
             }
             zwp_input_method_v2::Event::Deactivate => {
+                state.cancel_collection();
+                state.learning_receipt = None;
+                state.pending.ordinary_text = false;
                 state.voice_changed_context(true);
                 state.voice_keys.clear();
                 state.pending.active = false;
@@ -1099,6 +1183,10 @@ impl Dispatch<ZwpInputMethodV2, ()> for WaylandImeState {
                 state.pending.is_address = false;
             }
             zwp_input_method_v2::Event::SurroundingText { text, cursor, anchor } => {
+                if state.pending.fresh_surrounding {
+                    state.learning_receipt = None;
+                }
+                state.pending.fresh_surrounding = true;
                 // Forwarded typing cannot move behind an already acknowledged
                 // cursor. A shorter prefix here is a real clear or cursor move,
                 // even when the new field starts with the same letters.
@@ -1112,6 +1200,7 @@ impl Dispatch<ZwpInputMethodV2, ()> for WaylandImeState {
                     || state.pending.surrounding_cursor != cursor as usize
                     || state.pending.surrounding_anchor != anchor as usize
                 {
+                    state.cancel_collection();
                     state.voice_changed_context(false);
                 }
                 state.pending.surrounding_text = text;
@@ -1119,7 +1208,23 @@ impl Dispatch<ZwpInputMethodV2, ()> for WaylandImeState {
                 state.pending.surrounding_anchor = anchor as usize;
                 state.pending.has_surrounding = true;
             }
+            zwp_input_method_v2::Event::TextChangeCause { cause } => {
+                if !matches!(cause, WEnum::Value(ChangeCause::InputMethod)) {
+                    state.cancel_collection();
+                    state.learning_receipt = None;
+                }
+            }
             zwp_input_method_v2::Event::ContentType { purpose, hint } => {
+                let ordinary_text = matches!(
+                    purpose,
+                    WEnum::Value(
+                        ContentPurpose::Normal | ContentPurpose::Alpha | ContentPurpose::Name
+                    )
+                ) && matches!(hint, WEnum::Value(_));
+                if state.active && state.pending.ordinary_text != ordinary_text {
+                    state.pending.learning_suspended = true;
+                }
+                state.pending.ordinary_text = ordinary_text;
                 state.pending.is_address = matches!(
                     purpose,
                     WEnum::Value(ContentPurpose::Email | ContentPurpose::Url)
@@ -1128,20 +1233,38 @@ impl Dispatch<ZwpInputMethodV2, ()> for WaylandImeState {
                     purpose,
                     WEnum::Value(ContentPurpose::Password | ContentPurpose::Pin)
                 ) || u32::from(hint) & (ContentHint::HiddenText | ContentHint::SensitiveData).bits() != 0;
+                if state.active && state.is_password != state.pending.is_password {
+                    state.pending.learning_suspended = true;
+                }
+                if !state.pending.ordinary_text || state.pending.is_password {
+                    state.cancel_collection();
+                    state.learning_receipt = None;
+                }
                 if state.pending.is_password {
                     state.cancel_voice();
                 }
             }
             zwp_input_method_v2::Event::Done => {
+                state.pending.in_batch = false;
+                // Consume on the first batch only. A later matching string
+                // cannot rescue a missing, ambiguous or mismatched echo.
+                if let Some(receipt) = state.learning_receipt.take()
+                    && state.serial_before_commit == Some(state.serial)
+                    && let Some(token) = receipt.confirm(&state.pending)
+                {
+                    let _ = state.client.request(&DaemonRequest::ConfirmLearning {
+                        session_id: state.session_id.clone(),
+                        token,
+                    });
+                }
+                state.pending.fresh_surrounding = false;
                 state.serial = state.serial.wrapping_add(1);
                 let was_active = state.active;
                 state.active = state.pending.active;
                 if state.is_address != state.pending.is_address && was_active {
                     state.hide_popup();
                     state.has_active_preedit = false;
-                    let _ = state.client.request(&DaemonRequest::Reset {
-                        session_id: state.session_id.clone(),
-                    });
+                    state.reset_session();
                 }
                 state.is_address = state.pending.is_address;
                 state.is_password = state.pending.is_password;
@@ -1199,9 +1322,7 @@ impl Dispatch<ZwpInputMethodV2, ()> for WaylandImeState {
                     state.active_repeat = None;
                     state.grabbed_keys.clear();
                     state.hide_popup();
-                    let _ = state.client.request(&DaemonRequest::Reset {
-                        session_id: state.session_id.clone(),
-                    });
+                    state.reset_session();
                 } else if state.active && state.voice.popup_deadline.take().is_some() {
                     state.show_voice(qh);
                 }

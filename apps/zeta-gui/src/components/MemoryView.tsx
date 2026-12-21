@@ -4,12 +4,14 @@ import type { MemoryEntryDto } from "../types";
 import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
+import { PersonalDictionary } from "./PersonalDictionary";
 import { SettingsGroup } from "./ui/settings-list";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "./ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "./ui/tabs";
 
 interface Props {
   entries: MemoryEntryDto[];
+  legacyUnavailable: boolean;
   wordsPath: string;
   wordsContent: string;
   wordsDirty: boolean;
@@ -28,6 +30,7 @@ const LANG_LABEL: Record<MemoryEntryDto["preferred_lang"], string> = {
 
 export function MemoryView({
   entries,
+  legacyUnavailable,
   wordsPath,
   wordsContent,
   wordsDirty,
@@ -62,18 +65,23 @@ export function MemoryView({
 
   return (
     <div className="mx-auto max-w-[720px] px-7 py-6">
-      <Tabs defaultValue="memory" className="space-y-4">
+      <Tabs defaultValue="personal" className="space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <TabsList>
-            <TabsTrigger value="memory">纠错记忆 ({entries.length})</TabsTrigger>
+          <TabsList aria-label="词库类型" className="h-auto flex-wrap">
+            <TabsTrigger value="personal">个人词库</TabsTrigger>
+            <TabsTrigger value="memory">纠错记忆</TabsTrigger>
             <TabsTrigger value="lexicon">自定义热词 ({wordLines})</TabsTrigger>
           </TabsList>
-          <span className="text-[11.5px] text-[#7f7f89]">
-            仅在按 Tab / Alt+⌫ 主动纠错后温和记录
-          </span>
         </div>
 
+        <TabsContent value="personal">
+          <PersonalDictionary />
+        </TabsContent>
+
         <TabsContent value="memory">
+          <p className="mb-3 px-3 text-xs text-muted-foreground">
+            显示最近 80 条纠错记录。忘记同一原输入会清除它在所有场景下的偏好，个人词库和热词不受影响。
+          </p>
           <SettingsGroup className="overflow-hidden divide-y-0">
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.07] px-3.5 py-2.5">
               <div className="relative w-full sm:w-64">
@@ -88,7 +96,7 @@ export function MemoryView({
 
               {confirmClear ? (
                 <div className="flex items-center gap-2">
-                  <span className="text-[12px] text-red-400">确认清空全部 {entries.length} 条？</span>
+                  <span className="text-[12px] text-red-400">清空所有纠错记录，包括未显示的记录？</span>
                   <Button
                     size="xs"
                     variant="destructive"
@@ -132,7 +140,8 @@ export function MemoryView({
                 {filtered.length === 0 ? (
                   <TableRow className="hover:bg-transparent">
                     <TableCell colSpan={6} className="py-12 text-center text-[12px] text-[#7f7f89]">
-                      {entries.length === 0 ? "暂无持久化纠错记忆" : "无匹配记录"}
+                      {legacyUnavailable ? "暂时无法读取纠错记忆，请检查本地服务。" :
+                        entries.length === 0 ? "暂无持久化纠错记忆" : "无匹配记录"}
                     </TableCell>
                   </TableRow>
                 ) : (

@@ -13,8 +13,8 @@ use zeta_core::{InputMode, SemanticApplyMode};
 use zeta_core::{DownloadMirror, ThemeConfig};
 use zeta_protocol::{
     AssetStatusDto, ConfigSummary, DaemonRequest, DaemonResponse, DoctorReport, LlmProfileUpsert,
-    LocalBackendMode, MemoryEntryDto, ModelsOverviewDto, ProfileProbeResult, RuntimeBackend,
-    RuntimeConfigPatch,
+    LocalBackendMode, MemoryEntryDto, ModelsOverviewDto, PersonalCommand, PersonalReply,
+    ProfileProbeResult, RuntimeBackend, RuntimeConfigPatch,
 };
 
 #[tauri::command]
@@ -160,6 +160,20 @@ fn update_theme(theme: ThemeConfig, persist: bool) -> Result<ThemeConfig, String
 fn apply_theme_preset(preset: String) -> Result<ThemeConfig, String> {
     let theme = ThemeConfig::preset(&preset);
     update_theme(theme, true)
+}
+
+#[tauri::command]
+async fn personal(command: PersonalCommand) -> Result<PersonalReply, String> {
+    // Management can wait for a durable receipt. Keep the webview responsive
+    // and never echo a key, response payload or IPC error into diagnostics.
+    tauri::async_runtime::spawn_blocking(move || {
+        match ipc::call_daemon(&DaemonRequest::Personal { command }) {
+            Ok(DaemonResponse::Personal(reply)) => Ok(reply),
+            _ => Err("无法连接个人词库，请检查服务版本和连接".to_owned()),
+        }
+    })
+    .await
+    .map_err(|_| "个人词库请求失败".to_owned())?
 }
 
 #[tauri::command]
@@ -341,6 +355,7 @@ fn main() {
             get_theme,
             update_theme,
             apply_theme_preset,
+            personal,
             list_memory,
             forget_memory,
             clear_memory,
