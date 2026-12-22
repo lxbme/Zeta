@@ -23,12 +23,16 @@ export function VoiceHotkey({ value, onChange }: { value: string; onChange: (key
     : "可录入功能键或组合键。按住说话时，松开任一组合键即结束。";
 
   return (
-    <SettingsRow
-      title="快捷键"
-      description={listening && (
-        <span role="status">{error || "按下新快捷键，按 Esc 取消。"}</span>
-      )}
-    >
+    <SettingsRow title={
+      <span className="flex items-center gap-2">
+        快捷键
+        {listening && (
+          <span role="status" className="text-xs font-normal text-muted-foreground">
+            {error || "按下新快捷键，按 Esc 取消。"}
+          </span>
+        )}
+      </span>
+    }>
       <div className="flex items-center gap-1">
         <button
           type="button"

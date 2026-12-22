@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useState, type FormEvent, type ReactNode } from "react";
 import { Cloud, Eye, EyeOff, Loader2, Pencil, Plus, Server, Trash2, Wifi } from "lucide-react";
 import type {
   LlmProfileDto,
@@ -8,6 +8,7 @@ import type {
 } from "../types";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
+import { useSettingsDialog } from "./ui/settings-dialog";
 import { SettingsGroup, SettingsSection } from "./ui/settings-list";
 
 interface Props {
@@ -133,14 +134,9 @@ function Dialog({
   children: ReactNode;
   destructive?: boolean;
 }) {
-  const ref = useRef<HTMLDialogElement>(null);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
-  useEffect(() => {
-    const dialog = ref.current!;
-    dialog.showModal();
-    return () => dialog.close();
-  }, []);
+  const { ref, onCancel, close } = useSettingsDialog(onClose, pending);
 
   async function submit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
@@ -149,7 +145,7 @@ function Dialog({
     setError("");
     try {
       await onSubmit(new FormData(e.currentTarget));
-      onClose();
+      await close();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
       setPending(false);
@@ -157,15 +153,7 @@ function Dialog({
   }
 
   return (
-    <dialog
-      ref={ref}
-      aria-labelledby="endpoint-title"
-      onCancel={(e) => {
-        e.preventDefault();
-        if (!pending) onClose();
-      }}
-      className="m-auto max-h-[90dvh] w-[480px] max-w-[94vw] overflow-auto rounded-2xl border border-border bg-card p-5 text-foreground shadow-2xl backdrop:bg-black/35"
-    >
+    <dialog ref={ref} aria-labelledby="endpoint-title" onCancel={onCancel} className="settings-dialog w-[480px]">
       <h2 id="endpoint-title" className="mb-4 text-base font-semibold">
         {title}
       </h2>
@@ -177,7 +165,7 @@ function Dialog({
           </p>
         )}
         <div className="mt-5 flex justify-end gap-2">
-          <Button type="button" variant="ghost" size="sm" disabled={pending} onClick={onClose}>
+          <Button type="button" variant="ghost" size="sm" disabled={pending} onClick={close}>
             取消
           </Button>
           <Button

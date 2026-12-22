@@ -44,15 +44,14 @@ function Seconds({ label, value, max, onChange }: SecondsProps) {
   }
 
   return (
-    <div className="flex flex-wrap content-start items-center justify-between gap-x-3 gap-y-1 py-3 text-[13px] font-medium @min-[510px]:px-5 @min-[510px]:py-0 @min-[510px]:first:pl-0 @min-[510px]:last:pr-0">
+    <div className="flex flex-wrap content-start items-center justify-between gap-x-3 gap-y-1 pt-3 pb-5 text-[13px] font-medium @min-[510px]:px-5 @min-[510px]:py-0 @min-[510px]:first:pl-0 @min-[510px]:last:pr-0">
       <label htmlFor={id} className="text-foreground/80">{label}</label>
-      <div className="flex items-center rounded-lg border border-border bg-secondary p-0.5 -outline-offset-2 has-[input:focus-visible]:outline-2 has-[input:focus-visible]:outline-ring has-[:invalid]:outline-destructive">
+      <div className="relative flex items-center rounded-lg border border-border bg-secondary p-0.5 -outline-offset-2 has-[input:focus-visible]:outline-2 has-[input:focus-visible]:outline-ring has-[:invalid]:outline-destructive">
         {stepButton(-1)}
         <label className="inline-flex w-[60px] cursor-text items-center justify-center gap-1 tabular-nums">
           <input id={id} type="number" min={min} max={max} required inputMode="numeric" value={text}
             aria-label={label + "（秒）"} aria-invalid={!valid} aria-describedby={valid ? undefined : id + "-range"}
-            className="h-[26px] min-w-0 bg-transparent text-right outline-none [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
-            style={{ width: `calc(${Math.max(1, Math.min(4, text.length))}ch + 2px)` }}
+            className="h-[26px] w-[4ch] min-w-0 scroll-mb-6 bg-transparent text-right outline-none [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
             onChange={e => setDraft(e.currentTarget.value)}
             onKeyDown={e => {
               if (e.key === "Escape") e.currentTarget.value = String(value);
@@ -66,8 +65,8 @@ function Seconds({ label, value, max, onChange }: SecondsProps) {
           <span className="text-xs font-normal text-muted-foreground">秒</span>
         </label>
         {stepButton(1)}
+        {!valid && <span id={id + "-range"} className="absolute top-full right-0 mt-0.5 text-xs whitespace-nowrap text-destructive">请输入 {min}–{max} 秒的整数</span>}
       </div>
-      {!valid && <span id={id + "-range"} className="basis-full text-right text-xs text-destructive">请输入 {min}–{max} 秒的整数</span>}
     </div>
   );
 }
@@ -102,7 +101,7 @@ export function VoiceLimits({ config, onChange }: {
       </button>
       <div ref={panel} id={panelId} inert={!open} className="grid grid-rows-[1fr] scroll-mb-3 motion-safe:transition-[grid-template-rows] motion-safe:duration-200 inert:grid-rows-[0fr]">
         <div className="min-h-0 overflow-hidden">
-          <div className="grid divide-y divide-border/60 px-4 pb-1 @min-[510px]:grid-cols-2 @min-[510px]:divide-x @min-[510px]:divide-y-0 @min-[510px]:pt-2 @min-[510px]:pb-4">
+          <div className="grid divide-y divide-border/60 px-4 pb-1 @min-[510px]:grid-cols-2 @min-[510px]:divide-x @min-[510px]:divide-y-0 @min-[510px]:pt-2 @min-[510px]:pb-5">
             {limits.map(({ field, label, max }) => (
               <Seconds key={field} label={label} max={max} value={config[field]}
                 onChange={change => onChange(current => ({ [field]: change(current[field]) }))} />
