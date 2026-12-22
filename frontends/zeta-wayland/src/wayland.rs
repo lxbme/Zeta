@@ -1227,7 +1227,9 @@ impl Dispatch<ZwpInputMethodV2, ()> for WaylandImeState {
                     || state.pending.surrounding_anchor != anchor as usize
                 {
                     state.cancel_collection();
-                    state.voice_changed_context(false);
+                    if !state.voice_initial_clear(&text, cursor, anchor) {
+                        state.voice_changed_context(false);
+                    }
                 }
                 state.pending.surrounding_text = text;
                 state.pending.surrounding_cursor = cursor as usize;
@@ -1270,7 +1272,7 @@ impl Dispatch<ZwpInputMethodV2, ()> for WaylandImeState {
                     state.cancel_collection();
                     state.learning_receipt = None;
                 }
-                if state.pending.is_password {
+                if state.pending.is_password || state.pending.is_address {
                     state.cancel_voice();
                 }
             }

@@ -11,6 +11,9 @@ use crate::types::{KeyEvent, KeyModifiers, keysym};
 #[serde(default)]
 pub struct ZetaConfig {
     pub voice: crate::voice::VoiceConfig,
+    // Never include credentials in VoiceSettings, VoiceStart or ConfigSummary.
+    #[serde(skip_serializing_if = "crate::voice::VoiceKeys::is_empty")]
+    pub voice_keys: crate::voice::VoiceKeys,
     pub general: GeneralConfig,
     pub shortcuts: ShortcutConfig,
     pub context: ContextConfig,
@@ -22,6 +25,7 @@ impl Default for ZetaConfig {
     fn default() -> Self {
         Self {
             voice: Default::default(),
+            voice_keys: Default::default(),
             general: GeneralConfig::default(),
             shortcuts: ShortcutConfig::default(),
             context: ContextConfig::default(),
@@ -570,9 +574,15 @@ impl ZetaConfig {
                 .with_context(|| format!("creating config dir {}", parent.display()))?;
         }
         let body = toml::to_string_pretty(self).context("serializing ZetaConfig to TOML")?;
-        let tmp = path.with_extension("toml.tmp");
-        std::fs::write(&tmp, body).with_context(|| format!("writing temp config {}", tmp.display()))?;
-        std::fs::rename(&tmp, path)
+        // The configuration may include API keys. Create it private from the first byte.
+        use std::io::Write;
+        let dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+        tmp.write_all(body.as_bytes())?;
+        tmp.persist(path)
             .with_context(|| format!("atomically saving config {}", path.display()))?;
         Ok(())
     }

@@ -200,22 +200,34 @@ export interface MemoryEntryDto {
   updated_at: number;
 }
 
+export type VoiceProvider = "bailian" | "doubao" | "openrouter" | "custom";
+export type VoiceKeySource = "environment" | "saved" | "shared" | "missing";
+export type VoiceCredentials = Partial<Record<VoiceProvider, VoiceKeySource>>;
+export interface VoiceKeyEdit { provider: VoiceProvider; key: string }
+
 export interface VoiceConfig {
   enabled: boolean;
   hotkey: string;
   mode: "hold" | "toggle";
-  active_profile: "openrouter" | "local";
+  active_profile: VoiceProvider;
+  bailian: {
+    workspace: string;
+    region: "cn-beijing" | "ap-southeast-1";
+    model: "qwen-audio-3.1-asr-flash-streaming" | "qwen-audio-3.1-asr-flash-message";
+  };
+  doubao_delay: "medium" | "high";
   auto_commit: boolean;
   max_duration_secs: number;
   timeout_secs: number;
   openrouter_model: string;
   api_key_env: string;
-  local_base_url: string;
-  local_model: string;
+  custom_base_url: string;
+  custom_model: string;
 }
 
 export interface ConfigSummary {
   voice: VoiceConfig;
+  voice_credentials: VoiceCredentials;
   config_path?: string;
   input_mode: InputMode;
   rime_schema: string;
@@ -233,6 +245,7 @@ export interface ConfigSummary {
 
 export interface RuntimeConfigPatch {
   voice?: VoiceConfig;
+  voice_key?: VoiceKeyEdit;
   input_mode?: InputMode;
   llm_active_profile?: string;
   semantic_enabled?: boolean;

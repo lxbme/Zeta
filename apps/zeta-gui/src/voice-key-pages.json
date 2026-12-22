@@ -1,0 +1,6 @@
+{
+  "cn-beijing": "https://bailian.console.aliyun.com/cn-beijing/model/settings/api-key",
+  "ap-southeast-1": "https://bailian.console.aliyun.com/ap-southeast-1/model/settings/api-key",
+  "doubao": "https://console.volcengine.com/speech/new/setting/apikeys?ResourceID=volc.seedicl.default&projectName=default",
+  "openrouter": "https://openrouter.ai/settings/keys"
+}

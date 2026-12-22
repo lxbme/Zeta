@@ -2,7 +2,7 @@ use super::*;
 use crate::popup::voice::{BARS, VoiceCapsule};
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
-use zeta_core::voice::{Mode, Provider, VoiceConfig};
+use zeta_core::voice::{Mode, VoiceConfig};
 use zeta_protocol::{VoiceCommand, VoiceEvent};
 
 // Clients with an unchanged cursor rectangle may not commit another text-input state.
@@ -30,6 +30,7 @@ pub(super) struct Voice {
     buffer: Vec<u8>,
     moved: bool,
     levels: [u8; BARS],
+    preview: String,
     pub(super) popup_deadline: Option<Instant>,
     pub(super) animation_at: Option<Instant>,
     frame: u8,
@@ -51,6 +52,7 @@ impl Voice {
         self.buffer.clear();
         self.moved = false;
         self.levels = [0; BARS];
+        self.preview.clear();
         self.frame = 0;
         self.popup_deadline = None;
         self.animation_at = None;
@@ -115,11 +117,12 @@ impl Voice {
     }
 
     fn content(&self) -> Option<PopupContent> {
-        let local = self.config.active_profile == Provider::Local;
+        let local = self.config.is_local();
         Some(PopupContent::Voice(match &self.phase {
             Phase::Idle => return None,
             Phase::Recording => VoiceCapsule::Recording {
                 levels: self.levels,
+                preview: self.preview.clone(),
                 seconds: self.millis / 1000,
                 remaining: self
                     .config
@@ -129,6 +132,7 @@ impl Voice {
             },
             Phase::Waiting => VoiceCapsule::Waiting {
                 frame: self.frame,
+                preview: self.preview.clone(),
                 local,
             },
             Phase::Retry(message) => VoiceCapsule::Retry(message.clone()),
@@ -139,12 +143,29 @@ impl Voice {
 }
 
 impl WaylandImeState {
+    // Writer can defer reporting a cleared field until our first caret sync.
+    // Only accept a collapsed, empty field during that initial transaction.
+    pub(super) fn voice_initial_clear(&self, text: &str, cursor: u32, anchor: u32) -> bool {
+        matches!(self.voice.phase, Phase::Recording)
+            && self
+                .voice
+                .popup_deadline
+                .is_some_and(|deadline| Instant::now() < deadline)
+            && self.pending.has_surrounding
+            && self.pending.surrounding_cursor == self.pending.surrounding_anchor
+            && !self.pending.surrounding_text.is_empty()
+            && text.is_empty()
+            && cursor == 0
+            && anchor == 0
+    }
+
     pub fn voice_fd(&self) -> i32 {
         self.voice.stream.as_ref().map_or(-1, AsRawFd::as_raw_fd)
     }
 
     pub(super) fn voice_changed_context(&mut self, lost_focus: bool) {
         self.voice.moved = true;
+        self.voice.preview.clear();
         if lost_focus {
             self.voice.popup_deadline = None;
             self.voice.disarm();
@@ -166,7 +187,7 @@ impl WaylandImeState {
     // the editor to update the caret rectangle before mapping the popup.
     pub(super) fn prepare_voice_popup(&mut self) {
         if !self.active
-            || self.is_password
+            || (self.is_password || self.is_address)
             || self.has_active_preedit
             || matches!(self.voice.phase, Phase::Idle)
         {
@@ -194,7 +215,7 @@ impl WaylandImeState {
     pub(super) fn show_voice(&mut self, qh: &QueueHandle<Self>) {
         if self.voice.popup_deadline.is_none()
             && self.active
-            && !self.is_password
+            && !(self.is_password || self.is_address)
             && !self.has_active_preedit
             && let Some(content) = self.voice.content()
         {
@@ -236,6 +257,13 @@ impl WaylandImeState {
                     self.voice.levels.rotate_left(1);
                     self.voice.levels[BARS - 1] = level;
                 }
+                VoiceEvent::Preview { text } => {
+                    if !self.voice.moved
+                        && matches!(self.voice.phase, Phase::Recording | Phase::Waiting)
+                    {
+                        self.voice.preview = text;
+                    }
+                }
                 VoiceEvent::Transcribing => self.voice.phase = Phase::Waiting,
                 VoiceEvent::Retryable { message } => self.voice.phase = Phase::Retry(message),
                 VoiceEvent::Failed { message } => self.voice.reset(Phase::Error(message)),
@@ -243,7 +271,7 @@ impl WaylandImeState {
                     if self.voice.can_commit(
                         same_window,
                         self.active,
-                        self.is_password,
+                        self.is_password || self.is_address,
                         self.has_active_preedit,
                     ) {
                         self.commit_voice(&text);
@@ -297,14 +325,14 @@ impl WaylandImeState {
         }
         if self.voice.start_at.is_some_and(|deadline| now >= deadline) {
             self.voice.start_at = None;
-            if self.active && !self.is_password && !self.has_active_preedit {
+            if self.active && !(self.is_password || self.is_address) && !self.has_active_preedit {
                 self.trigger_voice(qh);
             }
         }
     }
 
     pub(super) fn voice_press(&mut self, key: u32, time: u32, qh: &QueueHandle<Self>) -> bool {
-        if !self.voice.config.enabled || !self.active || self.is_password {
+        if !self.voice.config.enabled || !self.active || (self.is_password || self.is_address) {
             return false;
         }
         if key == ESC && !matches!(self.voice.phase, Phase::Idle) {
@@ -331,7 +359,10 @@ impl WaylandImeState {
         let mods = self.current_modifiers();
         if key == ENTER && mods.alt && !self.has_active_preedit {
             match &self.voice.phase {
-                Phase::Retry(_) => self.voice.send(VoiceCommand::Retry),
+                Phase::Retry(_) => {
+                    self.voice.preview.clear();
+                    self.voice.send(VoiceCommand::Retry);
+                }
                 Phase::Confirm(text) => self.commit_voice(&text.clone()),
                 _ => {
                     self.voice.moved = true;
@@ -406,7 +437,7 @@ mod tests {
         let im = manager.get_input_method(&seat, &qh, ());
         let tmp = tempfile::tempdir().unwrap();
         let socket = tmp.path().join("voice.sock");
-        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
         let mut ime = WaylandImeState::new(conn.clone(), "test".into(), socket, None);
         ime.im = Some(im.clone());
         ime.compositor = Some(registry.bind(3, 5, &qh, ()));
@@ -415,6 +446,9 @@ mod tests {
         ime.pending.active = true;
         ime.serial = 42;
         ime.pending.has_surrounding = true;
+        ime.pending.surrounding_text = "old".into();
+        ime.pending.surrounding_cursor = 3;
+        ime.pending.surrounding_anchor = 3;
         conn.flush().unwrap();
 
         // Inspect only input-method requests on the isolated Wayland socket.
@@ -457,6 +491,21 @@ mod tests {
         );
         assert!(!ime.popup.is_visible());
         assert!(!ime.has_active_preedit);
+        // Writer sometimes reports the preceding Ctrl+A, Backspace only
+        // in response to the empty preedit requesting the caret rectangle.
+        <WaylandImeState as Dispatch<ZwpInputMethodV2, ()>>::event(
+            &mut ime,
+            &im,
+            zwp_input_method_v2::Event::SurroundingText {
+                text: String::new(),
+                cursor: 0,
+                anchor: 0,
+            },
+            &(),
+            &conn,
+            &qh,
+        );
+        assert!(!ime.voice.moved);
         <WaylandImeState as Dispatch<ZwpInputMethodV2, ()>>::event(
             &mut ime,
             &im,
@@ -470,6 +519,29 @@ mod tests {
         assert!(ime.voice.popup_deadline.is_none());
         ime.show_voice(&qh);
         assert!(requests().is_empty());
+
+        let (mut service, _) = listener.accept().unwrap();
+        service
+            .write_all(b"{\"event\":\"preview\",\"text\":\"draft\"}\n")
+            .unwrap();
+        ime.receive_voice(&qh);
+        assert_eq!(ime.voice.preview, "draft");
+        assert!(!ime.has_active_preedit);
+        assert!(requests().is_empty());
+        ime.voice_changed_context(false);
+        assert!(ime.voice.preview.is_empty());
+        assert!(ime.voice.moved);
+        service
+            .write_all(b"{\"event\":\"preview\",\"text\":\"late\"}\n")
+            .unwrap();
+        ime.receive_voice(&qh);
+        assert!(ime.voice.preview.is_empty());
+        // A resize may remap the surface but must never edit the field.
+        assert!(
+            requests()
+                .iter()
+                .all(|name| *name == "get_input_popup_surface")
+        );
 
         ime.hide_popup();
         ime.pending.surrounding_anchor = 1;
@@ -522,6 +594,9 @@ mod tests {
         ime.is_password = true;
         assert!(!ime.voice_press(66, 0, &qh));
         ime.is_password = false;
+        ime.is_address = true;
+        assert!(!ime.voice_press(66, 0, &qh));
+        ime.is_address = false;
         for mode in [Mode::Hold, Mode::Toggle] {
             ime.voice.config.mode = mode;
             let key = |ime: &mut WaylandImeState, value, state| {

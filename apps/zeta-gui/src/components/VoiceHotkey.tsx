@@ -24,7 +24,7 @@ export function VoiceHotkey({ value, onChange }: { value: string; onChange: (key
 
   return (
     <SettingsRow
-      title="录音快捷键"
+      title="快捷键"
       description={listening && (
         <span role="status">{error || "按下新快捷键，按 Esc 取消。"}</span>
       )}

@@ -109,6 +109,7 @@ struct RuntimeBundle {
 }
 
 struct DaemonState {
+    voice_pool: zeta_asr::ConnectionPool,
     config_path: Option<PathBuf>,
     runtime: RwLock<RuntimeBundle>,
     pinyin: Arc<dyn PinyinEngine>,
@@ -153,6 +154,7 @@ impl DaemonState {
         let rt = self.runtime.read().await;
         ConfigSummary {
             voice: rt.config.voice.clone(),
+            voice_credentials: voice::credentials(&rt.config),
             config_path: self
                 .config_path
                 .as_ref()
@@ -576,8 +578,8 @@ impl DaemonState {
         persist: bool,
     ) -> Result<ConfigSummary> {
         let mut next_cfg = self.runtime.read().await.config.clone();
-        if let Some(voice) = patch.voice {
-            next_cfg.voice = voice;
+        if patch.voice.is_some() || patch.voice_key.is_some() {
+            voice::apply_settings(&mut next_cfg, patch.voice, patch.voice_key)?;
         }
         if let Some(mode) = patch.input_mode {
             next_cfg.general.input_mode = mode;
@@ -632,6 +634,7 @@ impl DaemonState {
     }
 
     async fn propagate_hot_reload(&self, cfg: &ZetaConfig, lex: &Arc<EnglishLexicon>) {
+        self.voice_pool.clear().await;
         let mut sessions = self.sessions.lock().await;
         for entry in sessions.values_mut() {
             if let Some(h) = entry.pending_llm.take() {
@@ -1093,6 +1096,7 @@ async fn main() -> Result<()> {
 
     let initial_theme = ThemeConfig::load_or_default(None).unwrap_or_default();
     let state = Arc::new(DaemonState {
+        voice_pool: Default::default(),
         config_path,
         runtime: RwLock::new(RuntimeBundle {
             config: config.clone(),
@@ -1472,6 +1476,9 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
                 },
             }
         }
+        DaemonRequest::ProbeVoice { config, key } => DaemonResponse::ProfileProbe {
+            result: voice::probe(state, config, key).await,
+        },
         DaemonRequest::ProbeLlmProfile { name } => DaemonResponse::ProfileProbe {
             result: state.probe_llm_profile(&name).await,
         },

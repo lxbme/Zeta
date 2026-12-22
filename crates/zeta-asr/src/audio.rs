@@ -18,21 +18,34 @@ pub struct Recorder {
 
 impl Recorder {
     pub fn start() -> Result<Self, &'static str> {
-        let mut child = Command::new("pw-record")
-            .args([
-                "--raw",
-                "--format=s16",
-                "--rate=16000",
-                "--channels=1",
-                "--latency=20ms",
-                "-",
-            ])
-            .kill_on_drop(true)
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .stdout(Stdio::piped())
-            .spawn()
-            .map_err(|_| "无法启动 pw-record，请安装 PipeWire 音频工具")?;
+        let spawn = |command: &mut Command| {
+            command
+                .args([
+                    "--raw",
+                    "--format=s16",
+                    "--rate=16000",
+                    "--channels=1",
+                    "--latency=20ms",
+                    "-",
+                ])
+                .kill_on_drop(true)
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .stdout(Stdio::piped())
+                .spawn()
+        };
+        // A stdio block on pw-record's stdout can hold 128 ms of 16 kHz PCM.
+        // Don't depend on coreutils being installed (e.g. minimal desktops).
+        #[cfg(target_os = "linux")]
+        let child = match spawn(Command::new("stdbuf").args(["-o0", "pw-record"])) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                spawn(&mut Command::new("pw-record"))
+            }
+            other => other,
+        };
+        #[cfg(not(target_os = "linux"))]
+        let child = spawn(&mut Command::new("pw-record"));
+        let mut child = child.map_err(|_| "无法启动 pw-record，请安装 PipeWire 音频工具")?;
         let stream = child.stdout.take().ok_or(DEVICE_ERROR)?;
         Ok(Self {
             child,
@@ -43,19 +56,84 @@ impl Recorder {
 
     pub async fn next_frame(&mut self) -> Result<(u32, u8), &'static str> {
         let mut frame = [0; FRAME];
-        timeout(Duration::from_secs(3), self.stream.read_exact(&mut frame))
+        // Stop can win the select at any await. Persist each successful read
+        // immediately instead of discarding a partially filled read_exact buffer.
+        let end = (self.pcm.len() / FRAME + 1) * FRAME;
+        while self.pcm.len() < end {
+            let needed = end - self.pcm.len();
+            let n = timeout(
+                Duration::from_secs(3),
+                self.stream.read(&mut frame[..needed]),
+            )
             .await
             .map_err(|_| DEVICE_ERROR)?
             .map_err(|_| DEVICE_ERROR)?;
-        self.pcm.extend_from_slice(&frame);
-        let level = (rms(&frame).sqrt() / 8.0).min(7.0) as u8;
+            if n == 0 {
+                return Err(DEVICE_ERROR);
+            }
+            self.pcm.extend_from_slice(&frame[..n]);
+        }
+        let level = (rms(&self.pcm[end - FRAME..]).sqrt() / 8.0).min(7.0) as u8;
         Ok(((self.pcm.len() / FRAME * 20) as u32, level))
     }
 
-    pub async fn finish(mut self) -> Result<Vec<u8>, &'static str> {
-        let _ = self.child.kill().await;
-        encode(&self.pcm)
+    pub fn pcm(&self) -> &[u8] {
+        &self.pcm
     }
+
+    pub async fn finish_pcm(mut self, max_secs: u32) -> Result<Vec<u8>, &'static str> {
+        // pw-record flushes its last block on SIGTERM. Drain concurrently so a
+        // full pipe cannot block shutdown. Dropping a cancelled recording still
+        // uses kill_on_drop and never uploads this tail.
+        #[cfg(unix)]
+        if let Some(id) = self.child.id() {
+            // SAFETY: this is our own unreaped child, with a positive process ID.
+            unsafe { libc::kill(id as libc::pid_t, libc::SIGTERM) };
+        }
+        #[cfg(not(unix))]
+        let _ = self.child.start_kill();
+        let max = max_secs as usize * BYTES_PER_SECOND;
+        let remaining = max.saturating_sub(self.pcm.len());
+        let drained = timeout(
+            Duration::from_millis(15),
+            self.stream
+                .take(remaining as u64)
+                .read_to_end(&mut self.pcm),
+        )
+        .await;
+        let _ = self.child.kill().await;
+        if matches!(drained, Ok(Err(_))) {
+            return Err(DEVICE_ERROR);
+        }
+        self.pcm.truncate(self.pcm.len().min(max) & !1);
+        validate(&self.pcm)?;
+        Ok(self.pcm)
+    }
+
+    pub async fn finish(self) -> Result<Vec<u8>, &'static str> {
+        encode(&self.finish_pcm(300).await?)
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn graceful_stop_keeps_the_recorders_buffered_tail() {
+    let mut child = Command::new("sh")
+        .args(["-c", "trap 'printf tail; exit' TERM; printf x; read wait"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut stream = child.stdout.take().unwrap();
+    assert_eq!(stream.read_u8().await.unwrap(), b'x');
+    let recorder = Recorder {
+        child,
+        stream,
+        pcm: vec![10; FRAME * 12],
+    };
+    let pcm = recorder.finish_pcm(1).await.unwrap();
+    assert_eq!(&pcm[FRAME * 12..], b"tail");
 }
 
 fn rms(frame: &[u8]) -> f32 {
@@ -71,7 +149,7 @@ fn rms(frame: &[u8]) -> f32 {
     (energy / (FRAME / 2) as f32).sqrt()
 }
 
-fn encode(pcm: &[u8]) -> Result<Vec<u8>, &'static str> {
+fn validate(pcm: &[u8]) -> Result<(), &'static str> {
     if pcm.len() < FRAME * 12 {
         return Err("录音太短，请重新说话");
     }
@@ -87,6 +165,11 @@ fn encode(pcm: &[u8]) -> Result<Vec<u8>, &'static str> {
     {
         return Err("未检测到声音，请检查麦克风");
     }
+    Ok(())
+}
+
+pub fn encode(pcm: &[u8]) -> Result<Vec<u8>, &'static str> {
+    validate(pcm)?;
     let len = pcm.len() as u32;
     let mut wav = Vec::with_capacity(44 + pcm.len());
     wav.extend(b"RIFF");

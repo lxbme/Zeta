@@ -1,177 +1,165 @@
-import { useRef, useState } from "react";
-import { ChevronRight, ShieldCheck } from "lucide-react";
-import type { RuntimeConfigPatch, VoiceConfig } from "../types";
+import { useState } from "react";
+import { Check, ChevronRight, Info, ShieldCheck } from "lucide-react";
+import type { RuntimeConfigPatch, VoiceConfig, VoiceCredentials, VoiceProvider } from "../types";
 import { VoiceHotkey } from "./VoiceHotkey";
+import { VoiceProviderIcon } from "./VoiceProviderIcon";
+import { VoiceProviderDialog, customDestination, providerNames, type Editor } from "./VoiceProviderDialog";
 import { Button } from "./ui/button";
-import { SettingsRow } from "./ui/settings-list";
+import { SettingsGroup, SettingsRow, SettingsSection } from "./ui/settings-list";
 import { Switch } from "./ui/switch";
 import { Tabs, TabsList, TabsTrigger } from "./ui/tabs";
 
 interface Props {
   config: VoiceConfig;
+  credentials: VoiceCredentials;
   onSave: (patch: RuntimeConfigPatch) => Promise<void>;
 }
 
-function Seconds({ label, value, max, onChange }: {
-  label: string;
-  value: number;
-  max: number;
-  onChange: (seconds: number) => void;
-}) {
+const providers = [
+  { id: "bailian", destination: "音频发往阿里云百炼" },
+  { id: "doubao", destination: "音频发往豆包语音" },
+  { id: "openrouter", destination: "音频发往 OpenRouter 及模型提供商" },
+  { id: "custom", destination: "" },
+] as const;
+
+function description(id: VoiceProvider, config: VoiceConfig) {
+  switch (id) {
+    case "bailian": return config.bailian.model.endsWith("message") ? "Qwen ASR 3.1 Flash · Message" : "Qwen ASR 3.1 Flash · 流式";
+    case "doubao": return "Seed-ASR 2.0 · 流式";
+    case "openrouter": return config.openrouter_model === "qwen/qwen-audio-3.1-asr-flash" ? "Qwen ASR 3.1 Flash · 整段" : config.openrouter_model;
+    case "custom": {
+      const model = config.custom_model === "Qwen/Qwen3-ASR-1.7B" ? "Qwen3 ASR 1.7B" : config.custom_model;
+      const target = customDestination(config.custom_base_url);
+      return model + " · " + (target?.local ? "本机" : target?.host ?? "地址无效");
+    }
+  }
+}
+
+function CommitHelp() {
+  const [trigger, show] = useState<"hover" | "focus" | "click" | null>(null);
+  const visible = trigger !== null;
   return (
-    <SettingsRow title={label}>
-      <label className="flex items-center gap-2 text-xs text-muted-foreground">
-        <input
-          aria-label={label}
-          type="number"
-          min={5}
-          max={max}
-          required
-          className="w-20 tabular-nums"
-          value={value || ""}
-          onChange={(e) => onChange(Number(e.target.value))}
-        />
-        秒
-      </label>
-    </SettingsRow>
+    <span className="relative inline-flex" onPointerEnter={e => { if (e.pointerType === "mouse" && !visible) show("hover"); }}
+      onPointerLeave={() => { if (trigger === "hover") show(null); }}>
+      <button type="button" aria-label="上屏方式说明" aria-describedby={visible ? "voice-commit-hint" : undefined}
+        aria-expanded={visible} className="grid size-7 place-items-center rounded-md text-muted-foreground hover:bg-muted focus-visible:outline-ring"
+        onFocus={e => { if (e.target.matches(":focus-visible")) show("focus"); }} onBlur={() => show(null)}
+        onClick={e => { e.currentTarget.focus(); show(trigger === "click" ? null : "click"); }}
+        onKeyDown={e => { if (e.key === "Escape") show(null); }}>
+        <Info className="size-3.5" />
+      </button>
+      {visible && <span id="voice-commit-hint" role="tooltip" className="absolute bottom-full -left-10 z-10 w-52 rounded-lg border border-border bg-popover px-3 py-2 text-xs font-normal leading-relaxed text-foreground shadow-md">
+        只插入最终结果。关闭后，按 Alt + Enter 确认。
+      </span>}
+    </span>
   );
 }
 
-export function VoiceView({ config, onSave }: Props) {
-  const [voice, setVoice] = useState(config);
+export function VoiceView({ config, credentials, onSave }: Props) {
+  const [editor, edit] = useState<Editor | null>(null);
   const [saving, setSaving] = useState(false);
-  const [advanced, setAdvanced] = useState(false);
-  const form = useRef<HTMLFormElement>(null);
-  const update = (patch: Partial<VoiceConfig>) => setVoice((prev) => ({ ...prev, ...patch }));
-  const local = voice.active_profile === "local";
-  const dirty = JSON.stringify(voice) !== JSON.stringify(config);
+  const [error, setError] = useState("");
+  if (!config.bailian || !credentials) return <p className="p-6 text-sm">请更新并重启 Zeta 守护进程。</p>;
+  const active = config.active_profile;
+  const target = customDestination(config.custom_base_url);
+  const destination = active === "custom"
+    ? (target?.local ? "仅在本机处理" : "音频发往 " + target?.host)
+    : providers.find(p => p.id === active)?.destination;
+  const ready = (id: VoiceProvider) => id === "custom" || (credentials[id] && credentials[id] !== "missing" &&
+    (id !== "bailian" || !!config.bailian.workspace));
+  async function update(patch: Partial<VoiceConfig>) {
+    setSaving(true);
+    setError("");
+    try {
+      await onSave({ voice: { ...config, ...patch } });
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setSaving(false);
+    }
+  }
 
   return (
-    <form
-      ref={form}
-      id="voice-settings"
-      className="mx-auto max-w-[720px] px-7 py-6"
-      onReset={(e) => {
-        e.preventDefault();
-        setVoice(config);
-      }}
-      onSubmit={async (event) => {
-        event.preventDefault();
-        if (!dirty || saving) return;
-        setSaving(true);
-        try {
-          await onSave({ voice });
-        } finally {
-          setSaving(false);
-        }
-      }}
-    >
+    <div className="mx-auto max-w-[720px] px-7 py-6">
       <fieldset disabled={saving} className="min-w-0 space-y-6">
-        <section>
-          <h2>录音与上屏</h2>
-          <SettingsRow title="启用语音输入">
-            <Switch aria-label="启用语音输入" checked={voice.enabled} onCheckedChange={(enabled) => update({ enabled })} />
-          </SettingsRow>
-          <VoiceHotkey value={voice.hotkey} onChange={(hotkey) => update({ hotkey })} />
-          <SettingsRow title="录音方式">
-            <Tabs value={voice.mode} onValueChange={(mode) => update({ mode: mode as VoiceConfig["mode"] })}>
-              <TabsList aria-label="录音方式">
-                <TabsTrigger value="hold">按住说话</TabsTrigger>
-                <TabsTrigger value="toggle">单击切换</TabsTrigger>
-              </TabsList>
-            </Tabs>
-          </SettingsRow>
-          <SettingsRow title="自动插入文字" description={!voice.auto_commit && "识别完成后按 Alt + Enter 插入文字。"}>
-            <Switch aria-label="自动插入文字" checked={voice.auto_commit} onCheckedChange={(auto_commit) => update({ auto_commit })} />
-          </SettingsRow>
-        </section>
+        <SettingsSection title="识别服务" action={
+          <span className="inline-flex items-center gap-1.5 break-all text-xs text-muted-foreground" role="status">
+            <ShieldCheck className="size-3.5 shrink-0" />{!config.enabled ? "语音输入已关闭" : ready(active) ? destination : "当前服务未配置"}
+          </span>
+        }>
+          <SettingsGroup>
+            {providers.map(({ id }) => (
+              <div key={id} className="flex flex-wrap items-center gap-3 px-4 py-3">
+                <VoiceProviderIcon provider={id} />
+                <div className="min-w-0 flex-1 basis-36 space-y-0.5">
+                  <div className="flex flex-wrap items-center gap-x-2">
+                    <strong className="text-sm font-semibold">{providerNames[id]}</strong>
+                    {!ready(id) && <span className="text-xs text-muted-foreground">未配置</span>}
+                  </div>
+                  <div className="text-xs break-all text-muted-foreground">{description(id, config)}</div>
+                </div>
+                <div className="ml-auto flex items-center gap-1.5">
+                  {id === active ?
+                    <span className="inline-flex w-[74px] items-center justify-center gap-1 text-xs font-medium">
+                      <Check className="size-3.5 text-emerald-600 dark:text-emerald-400" />{config.enabled && ready(id) ? "使用中" : "当前"}
+                    </span> :
+                    <Button size="sm" variant="outline" aria-label={`设为当前服务 ${providerNames[id]}`} onClick={() =>
+                      ready(id) ? void update({ active_profile: id }) : edit({ provider: id, action: "select" })}>设为当前</Button>}
+                  <Button variant="ghost" size="sm" className="gap-1 px-2 text-foreground" aria-label={`配置 ${providerNames[id]}`}
+                    onClick={() => edit({ provider: id, action: "edit" })}>配置<ChevronRight className="size-3.5 text-muted-foreground" /></Button>
+                </div>
+              </div>
+            ))}
+          </SettingsGroup>
+        </SettingsSection>
 
-        <section>
-          <h2>语音识别</h2>
-          <SettingsRow title="识别服务">
-            <Tabs value={voice.active_profile} onValueChange={(provider) => {
-              if (form.current?.reportValidity()) update({ active_profile: provider as VoiceConfig["active_profile"] });
-            }}>
-              <TabsList aria-label="识别服务">
-                <TabsTrigger value="openrouter">OpenRouter</TabsTrigger>
-                <TabsTrigger value="local">本机</TabsTrigger>
-              </TabsList>
-            </Tabs>
-          </SettingsRow>
-          <SettingsRow title="识别模型">
-            <input
-              aria-label="识别模型"
-              className="w-72"
-              required
-              spellCheck={false}
-              value={local ? voice.local_model : voice.openrouter_model}
-              onChange={(e) => update(local ? { local_model: e.target.value } : { openrouter_model: e.target.value })}
-            />
-          </SettingsRow>
-          {local && (
-            <SettingsRow title="服务地址">
-              <input
-                aria-label="服务地址"
-                className="w-72"
-                type="url"
-                required
-                spellCheck={false}
-                value={voice.local_base_url}
-                onChange={(e) => update({ local_base_url: e.target.value })}
-              />
+        <SettingsSection title="语音输入" action={
+          <Switch aria-label="启用语音输入" checked={config.enabled} onCheckedChange={enabled => {
+            if (enabled && !ready(active)) edit({ provider: active, action: "enable" });
+            else void update({ enabled });
+          }} />
+        }>
+          <SettingsGroup>
+            <VoiceHotkey value={config.hotkey} onChange={hotkey => void update({ hotkey })} />
+            <SettingsRow title="录音方式">
+              <Tabs value={config.mode} onValueChange={mode => void update({ mode: mode as VoiceConfig["mode"] })}>
+                <TabsList aria-label="录音方式">
+                  <TabsTrigger value="hold">按住说话</TabsTrigger>
+                  <TabsTrigger value="toggle">单击切换</TabsTrigger>
+                </TabsList>
+              </Tabs>
             </SettingsRow>
-          )}
-          <p className="mt-1 flex items-start gap-1.5 text-xs leading-relaxed text-muted-foreground" role="status">
-            <ShieldCheck className="mt-0.5 size-3.5 shrink-0" />
-            {local
-              ? "音频仅发往本机，服务不可用时不会上传云端。"
-              : "音频发往 OpenRouter 和模型提供商。Zeta 不把录音写入磁盘。"}
-          </p>
-        </section>
+            <SettingsRow title={<span className="flex items-center">自动上屏{config.auto_commit ?
+              <CommitHelp /> : <span className="ml-2 text-xs font-normal text-muted-foreground">Alt + Enter 确认</span>}</span>}>
+              <Switch aria-label="自动上屏" checked={config.auto_commit} onCheckedChange={auto_commit => void update({ auto_commit })} />
+            </SettingsRow>
+          </SettingsGroup>
+        </SettingsSection>
 
-        <div className="border-t border-border/75 pt-3">
-          <div className="flex items-center justify-between">
-            <Button
-              type="button"
-              size="sm"
-              variant="ghost"
-              className="-ml-2"
-              aria-expanded={advanced}
-              aria-controls="voice-advanced"
-              onClick={() => {
-                if (!advanced || form.current?.reportValidity()) setAdvanced(!advanced);
-              }}
-            >
-              <ChevronRight className={`size-3.5 ${advanced ? "rotate-90" : ""}`} />
-              高级设置
-            </Button>
-            <Button type="submit" size="sm" disabled={!dirty || saving}>{saving ? "正在保存…" : "保存设置"}</Button>
-          </div>
-          <div id="voice-advanced" hidden={!advanced} className="mt-2 rounded-lg bg-muted/60 px-4">
-            <Seconds label="单次录音上限" max={300} value={voice.max_duration_secs}
-              onChange={(max_duration_secs) => update({ max_duration_secs })} />
-            <Seconds label="识别超时" max={180} value={voice.timeout_secs}
-              onChange={(timeout_secs) => update({ timeout_secs })} />
-            {!local && (
-              <SettingsRow title="密钥环境变量" description="只填写变量名。默认变量未设置时，复用 AI 模型中 openrouter 配置的密钥。">
-                <input
-                  aria-label="密钥环境变量"
-                  className="w-56"
-                  required
-                  spellCheck={false}
-                  pattern="[a-zA-Z0-9_]+"
-                  value={voice.api_key_env}
-                  onChange={(e) => update({ api_key_env: e.target.value })}
-                />
-              </SettingsRow>
-            )}
-            <p className="py-3 text-xs leading-relaxed text-muted-foreground">
-              按 Esc 取消录音或识别。识别失败后，录音在内存中保留两分钟，按 Alt + Enter 重试。
-              识别时若切换输入框或继续打字，按 Alt + Enter 确认插入。
-            </p>
-          </div>
-        </div>
+        <details>
+          <summary className="w-fit cursor-pointer px-4 text-sm text-muted-foreground">高级设置</summary>
+          <SettingsGroup className="mt-3">
+            {(["max_duration_secs", "timeout_secs"] as const).map(field => {
+              const label = field === "max_duration_secs" ? "单次录音上限" : "识别超时";
+              return <SettingsRow key={field} title={label}>
+                <label className="flex items-center gap-2 text-xs text-muted-foreground">
+                  <input aria-label={label} type="number" min={5} max={field === "max_duration_secs" ? 300 : 180}
+                    key={config[field]} defaultValue={config[field]} className="w-20 tabular-nums" required
+                    onKeyDown={e => { if (e.key === "Enter") e.currentTarget.blur(); }}
+                    onBlur={e => {
+                      const el = e.currentTarget;
+                      if (!el.checkValidity()) { el.value = String(config[field]); return; }
+                      if (el.valueAsNumber !== config[field]) void update({ [field]: el.valueAsNumber });
+                    }} /> 秒
+                </label>
+              </SettingsRow>;
+            })}
+          </SettingsGroup>
+        </details>
+        {error && <p role="alert" className="px-4 text-sm text-destructive">{error}</p>}
       </fieldset>
-    </form>
+      {editor && <VoiceProviderDialog editor={editor} config={config} source={credentials[editor.provider]}
+        onClose={() => edit(null)} onSave={onSave} />}
+    </div>
   );
 }
