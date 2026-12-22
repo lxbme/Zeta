@@ -214,8 +214,10 @@ export interface VoiceConfig {
     workspace: string;
     region: "cn-beijing" | "ap-southeast-1";
     model: "qwen-audio-3.1-asr-flash-streaming" | "qwen-audio-3.1-asr-flash-message";
+    smoothing: boolean;
   };
   doubao_delay: "medium" | "high";
+  doubao_smoothing: boolean;
   auto_commit: boolean;
   max_duration_secs: number;
   timeout_secs: number;

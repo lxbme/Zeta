@@ -112,6 +112,7 @@ pub struct Bailian {
     pub workspace: String,
     pub region: Region,
     pub model: QwenModel,
+    pub smoothing: bool,
 }
 
 impl Bailian {
@@ -155,6 +156,7 @@ pub struct VoiceConfig {
     pub active_profile: Provider,
     pub bailian: Bailian,
     pub doubao_delay: Delay,
+    pub doubao_smoothing: bool,
     pub max_duration_secs: u32,
     pub auto_commit: bool,
     pub openrouter_model: String,
@@ -175,6 +177,7 @@ impl Default for VoiceConfig {
             active_profile: Provider::Openrouter,
             bailian: Bailian::default(),
             doubao_delay: Delay::default(),
+            doubao_smoothing: false,
             max_duration_secs: 120,
             auto_commit: true,
             openrouter_model: "qwen/qwen-audio-3.1-asr-flash".into(),
@@ -322,6 +325,25 @@ fn bailian_only_accepts_workspace_ids() {
         voice.bailian.endpoint().unwrap(),
         "wss://workspace-123.ap-southeast-1.maas.aliyuncs.com/api-ws/v1/inference"
     );
+}
+
+#[test]
+fn provider_smoothing_defaults_off_and_round_trips_independently() {
+    let old: VoiceConfig =
+        toml::from_str("doubao_delay = 'high'\n[bailian]\nworkspace = 'example'").unwrap();
+    let json = serde_json::to_value(&old).unwrap();
+    assert_eq!(json["bailian"]["smoothing"], false);
+    assert_eq!(json["doubao_smoothing"], false);
+
+    for (bailian, doubao) in [(true, false), (false, true), (true, true)] {
+        let mut edited = json.clone();
+        edited["bailian"]["smoothing"] = bailian.into();
+        edited["doubao_smoothing"] = doubao.into();
+        let config: VoiceConfig = serde_json::from_value(edited.clone()).unwrap();
+        let saved = toml::to_string(&config).unwrap();
+        let loaded: VoiceConfig = toml::from_str(&saved).unwrap();
+        assert_eq!(serde_json::to_value(loaded).unwrap(), edited);
+    }
 }
 
 #[test]
