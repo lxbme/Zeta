@@ -148,7 +148,8 @@ Zeta 将实时 Wayland 按键处理（**Input Plane 输入面**）与配置热�
 | **其他 wlroots 合成器** | ✅ 支持 | 自动回退至 `zwlr_foreign_toplevel_manager_v1` |
 | **KDE Plasma / GNOME Wayland** | 🟡 实验性 | 依赖合成器输入法协议支持度，专属窗口追踪器待后续适配 |
 | **X11 / 纯 XWayland 应用** | ❌ 不支持 | 架构设计为纯原生 Wayland（`zwp_input_method_v2`） |
-| **Windows (TSF) / macOS (IMKit)** | 🗓️ 规划中 | 核心引擎与 Named Pipe IPC 已在 Windows CI 通过验证，原生外壳开发中 |
+| **Windows（TSF）** | 🗓️ 规划中 | Rust 核心与命名管道通信已通过 Windows CI 验证，下一步开发原生输入法。 |
+| **macOS（InputMethodKit）** | 🗓️ 规划中 | 计划在开发 Windows 版的同时，加入 macOS ARM64 构建与测试。 |
 
 ---
 
@@ -333,9 +334,9 @@ zeta-cli bench -f benchmarks/cases_phase2.json --stream
 ## 路线图
 
 - ✅ **Phase 1–2**：跨平台 Rust 核心引擎、`librime` + 雾凇拼音 + 万象 N-gram、流式替换模式、L2/L3 混合管线、隐私护栏、56 组回归基准测试。
-- ✅ **Phase 3（Linux 产品化）**：纯 Rust `zeta-wayland` 原生前端、分数缩放主题化悬浮胶囊、Waybar 托盘、多合成器窗口追踪（Hyprland / Sway / Niri / wlroots）、托管 `llama-server`、Tauri v2 控制中心与开箱向导、拆包与自动发布。
-- 🗓️ **Phase 3.4（下一阶段）**：Windows 原生 TSF 外壳 + Direct2D 悬浮胶囊（核心与 Named Pipe IPC 已通过 Windows CI 验证）。
-- 🗓️ **后续规划**：macOS 原生 `InputMethodKit` 外壳。
+- ✅ **Phase 3.1–3.3（Linux 产品化）** 已完成纯 Rust `zeta-wayland` 原生前端、分数缩放主题化悬浮胶囊、Waybar 托盘、多合成器窗口追踪（Hyprland / Sway / Niri / wlroots）、托管 `llama-server`、Tauri v2 控制中心与开箱向导、拆包与自动发布。
+- 🗓️ **Phase 3.4（下一阶段）** 优先开发 Windows 原生 TSF 输入法和 Direct2D 候选窗，同步在 GitHub Actions 中加入 macOS ARM64 构建与自动化测试。
+- 🗓️ **Phase 4** 待 Windows 端输入稳定后，使用 Swift 和 `InputMethodKit` 开发 macOS 原生输入法，复用 Rust 核心和控制中心。
 
 完整里程碑记录见 [docs/roadmap.md](docs/roadmap.md)。
 
