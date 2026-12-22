@@ -129,7 +129,8 @@ export function VoiceView({ config: saved, credentials, onSave }: Props) {
                   </div>
                   <div className="text-xs break-all text-muted-foreground">{modelName(id, config)}</div>
                 </div>
-                <div className="ml-auto flex items-center gap-1.5">
+                {/* Keep the write lock, but don't flash every provider on each inline save. */}
+                <div className="ml-auto flex items-center gap-1.5 [&_button:disabled]:opacity-100">
                   {id === active ?
                     <span className="inline-flex w-[74px] items-center justify-center gap-1 text-xs font-medium">
                       <Check className="size-3.5 text-emerald-600 dark:text-emerald-400" />{saved.enabled && ready(id) ? "使用中" : "当前"}
@@ -145,7 +146,7 @@ export function VoiceView({ config: saved, credentials, onSave }: Props) {
         </SettingsSection>
 
         <SettingsSection title="语音输入" action={
-          <Switch aria-label="启用语音输入" disabled={!!pending} checked={config.enabled} onCheckedChange={enabled => {
+          <Switch aria-label="启用语音输入" className="disabled:opacity-100" disabled={!!pending} checked={config.enabled} onCheckedChange={enabled => {
             if (enabled && !ready(active)) edit({ provider: active, action: "enable" });
             else void update({ enabled });
           }} />
@@ -161,7 +162,7 @@ export function VoiceView({ config: saved, credentials, onSave }: Props) {
                 </TabsList>
               </Tabs>
             </SettingsRow>
-            <SettingsRow title={<span className="flex items-center">自动上屏{config.auto_commit ?
+            <SettingsRow title={<span className="flex min-h-7 items-center">自动上屏{config.auto_commit ?
               <CommitHelp /> : <span className="ml-2 text-xs font-normal text-muted-foreground">Alt + Enter 确认</span>}</span>}>
               <Switch aria-label="自动上屏" checked={config.auto_commit} onCheckedChange={auto_commit => void update({ auto_commit })} />
             </SettingsRow>

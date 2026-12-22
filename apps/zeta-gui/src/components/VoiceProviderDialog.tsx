@@ -1,10 +1,11 @@
-import { useEffect, useRef, useState } from "react";
+import { useState } from "react";
 import { ExternalLink, Loader2, ShieldCheck, X } from "lucide-react";
 import { api, isTauriRuntime } from "../api";
 import keyPages from "../voice-key-pages.json";
 import type { RuntimeConfigPatch, VoiceConfig, VoiceKeySource, VoiceProvider } from "../types";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
+import { useSettingsDialog } from "./ui/settings-dialog";
 import { Switch } from "./ui/switch";
 import { VoiceProviderIcon } from "./VoiceProviderIcon";
 
@@ -43,11 +44,11 @@ const sourceLabels = {
 };
 
 export function VoiceProviderDialog({ editor, config, source = "missing", onClose, onSave }: Props) {
-  const dialog = useRef<HTMLDialogElement>(null);
   const [draft, setDraft] = useState(config);
   const [secret, setSecret] = useState("");
   const [clear, setClear] = useState(false);
   const [pending, setPending] = useState<"probe" | "save" | null>(null);
+  const { ref: dialog, onCancel, close } = useSettingsDialog(onClose, pending !== null);
   const [result, setResult] = useState<{ ok: boolean; text: string } | null>(null);
   const { provider, action } = editor;
   const ali = draft.bailian;
@@ -61,12 +62,6 @@ export function VoiceProviderDialog({ editor, config, source = "missing", onClos
     provider === "bailian" ? "DASHSCOPE_API_KEY" : custom ? "选填" : "DOUBAO_ASR_API_KEY";
   const key = clear || secret.trim() ? { provider, key: clear ? "" : secret.trim() } : undefined;
   const envChanged = provider === "openrouter" && source !== "saved" && env !== config.api_key_env;
-
-  useEffect(() => {
-    const el = dialog.current!;
-    el.showModal();
-    return () => el.close();
-  }, []);
 
   async function submit(mode: "probe" | "save") {
     if (custom && !destination) {
@@ -88,7 +83,7 @@ export function VoiceProviderDialog({ editor, config, source = "missing", onClos
         const voice = { ...draft, active_profile: action === "edit" ? config.active_profile : provider,
           enabled: action === "enable" || config.enabled };
         await onSave({ voice, voice_key: key });
-        onClose();
+        await close();
       }
     } catch (e) {
       setResult({ ok: false, text: String(e) });
@@ -98,10 +93,7 @@ export function VoiceProviderDialog({ editor, config, source = "missing", onClos
   }
 
   return (
-    <dialog ref={dialog} aria-labelledby="voice-service-title" onCancel={e => {
-      e.preventDefault();
-      if (!pending) onClose();
-    }} className="m-auto w-[400px] max-w-[94vw] rounded-xl border border-border bg-popover p-5 text-foreground shadow-xl backdrop:bg-black/30">
+    <dialog ref={dialog} aria-labelledby="voice-service-title" onCancel={onCancel} className="settings-dialog w-[400px]">
       <form autoComplete="off" onChange={() => setResult(null)} onSubmit={e => {
         e.preventDefault();
         void submit("save");
@@ -111,7 +103,7 @@ export function VoiceProviderDialog({ editor, config, source = "missing", onClos
             <h2 id="voice-service-title" className="flex items-center gap-2.5 text-base font-semibold">
               <VoiceProviderIcon provider={provider} />{providerNames[provider]}
             </h2>
-            <Button type="button" variant="ghost" size="icon" aria-label="关闭" onClick={onClose}><X className="size-4" /></Button>
+            <Button type="button" variant="ghost" size="icon" aria-label="关闭" onClick={close}><X className="size-4" /></Button>
           </header>
           {provider === "bailian" && <>
             <label className="grid gap-1.5">模型
@@ -175,9 +167,10 @@ export function VoiceProviderDialog({ editor, config, source = "missing", onClos
             </label>
           </>}
           <div className="grid gap-1.5">
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
               <label htmlFor="voice-key">API Key</label>
-              {source === "saved" && !newEndpoint && <button type="button" className="text-xs text-muted-foreground hover:underline"
+              {secret.trim() && <span className="text-xs text-muted-foreground">密钥将写入本机配置文件。</span>}
+              {source === "saved" && !newEndpoint && <button type="button" className="ml-auto text-xs text-muted-foreground hover:underline"
                 onClick={() => {setClear(!clear); setSecret(""); setResult(null);}}>
                 {clear ? "撤销清除" : "清除密钥"}
               </button>}
@@ -194,7 +187,6 @@ export function VoiceProviderDialog({ editor, config, source = "missing", onClos
               }}>获取 API Key<ExternalLink aria-hidden className="size-3" /></a>}
             {newEndpoint && source === "saved" && <p className="text-xs text-destructive">保存新地址会删除原地址的密钥，无法恢复。</p>}
             {clear && <p className="text-xs text-destructive">保存后将删除本机密钥，无法恢复。{!custom && provider === config.active_profile && config.enabled && "若无其他可用密钥，将关闭语音输入。"}</p>}
-            {secret.trim() && <p className="text-xs text-muted-foreground">密钥将写入本机配置文件。</p>}
           </div>
           {(provider === "bailian" || provider === "doubao") && (
             <div className="flex items-center justify-between gap-3">
@@ -214,7 +206,7 @@ export function VoiceProviderDialog({ editor, config, source = "missing", onClos
             }}>
               {pending === "probe" && <Loader2 className="size-3.5 animate-spin" />}测试连接
             </Button>
-            <Button variant="ghost" size="sm" type="button" onClick={onClose}>取消</Button>
+            <Button variant="ghost" size="sm" type="button" onClick={close}>取消</Button>
             <Button size="sm" type="submit">{action === "edit" ? "保存" : action === "select" ? "保存并使用" : "保存并启用"}</Button>
           </footer>
         </fieldset>

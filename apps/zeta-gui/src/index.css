@@ -151,6 +151,83 @@ body {
   font-variant-numeric: tabular-nums;
 }
 
+.settings-dialog {
+  @apply m-auto max-h-[90dvh] max-w-[94vw] overflow-auto rounded-2xl border p-5 text-foreground outline-none;
+  --dialog-filter: blur(12px) saturate(1.14);
+  background: var(--popover);
+  border-color: color-mix(in srgb, var(--foreground) 10%, transparent);
+  box-shadow: 0 24px 64px -24px rgb(0 0 0 / 65%);
+}
+
+/* A pending request locks the fieldset. Keep independently disabled fields dim. */
+.settings-dialog fieldset:disabled :disabled:not([disabled]) {
+  opacity: 1;
+  cursor: progress;
+}
+
+:root[data-theme="dark"] .settings-dialog {
+  --dialog-filter: blur(16px) saturate(1.08);
+  border-color: rgb(255 255 255 / 8%);
+  box-shadow: inset 0 1px rgb(255 255 255 / 4%), 0 24px 72px -20px rgb(0 0 0 / 90%);
+}
+
+@supports ((-webkit-backdrop-filter: blur(1px)) or (backdrop-filter: blur(1px))) {
+  .settings-dialog {
+    background: color-mix(in srgb, var(--background) 80%, transparent);
+    -webkit-backdrop-filter: var(--dialog-filter);
+    backdrop-filter: var(--dialog-filter);
+  }
+}
+
+/* WebKitGTK can report backdrop-filter support without painting the blur.
+   Native modal dialogs stay sharp in the top layer above the filtered app. */
+#root:has(.settings-dialog[open]:not([inert])) {
+  filter: blur(4px);
+}
+
+.settings-dialog::backdrop {
+  background: color-mix(in srgb, var(--background) 60%, transparent);
+}
+
+:root[data-theme="dark"] .settings-dialog::backdrop {
+  background: color-mix(in srgb, var(--background) 64%, transparent);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  #root {
+    transition: filter 200ms ease-out;
+  }
+
+  .settings-dialog {
+    transition: opacity 150ms ease-out, transform 150ms ease-out;
+  }
+
+  .settings-dialog::backdrop {
+    transition: opacity 200ms ease-out;
+  }
+
+  .settings-dialog[inert] {
+    opacity: 0;
+    transform: scale(0.985);
+  }
+
+  .settings-dialog[inert]::backdrop {
+    opacity: 0;
+    transition-duration: 150ms;
+  }
+
+  @starting-style {
+    .settings-dialog[open] {
+      opacity: 0;
+      transform: scale(0.985);
+    }
+
+    .settings-dialog[open]::backdrop {
+      opacity: 0;
+    }
+  }
+}
+
 .kbd-cap {
   display: inline-flex;
   align-items: center;
