@@ -121,12 +121,14 @@ api_key_env = "OPENROUTER_API_KEY"
 is_local = false
 timeout_ms = 2500
 
-# Optional Wayland dictation. Requires pw-record on the daemon's PATH.
+# Optional Wayland dictation. Device selection also needs pw-dump alongside pw-record.
 # Esc cancels. Alt+Enter retries or confirms insertion after a focus change.
 [voice]
 enabled = false
 # Physical key or chord, e.g. LeftCtrl, RightAlt, F8, Ctrl+Space, Ctrl+Shift+V.
 hotkey = "Ctrl+Alt+Space"
+# Omit to follow the system default. The selected PipeWire node must be connected.
+# input_device = { id = "alsa_input.usb-example.mono-fallback", label = "USB microphone" }
 mode = "hold" # hold | toggle
 active_profile = "openrouter" # bailian | doubao | openrouter | custom
 doubao_delay = "medium" # medium | high, DOUBAO_ASR_API_KEY in the daemon environment

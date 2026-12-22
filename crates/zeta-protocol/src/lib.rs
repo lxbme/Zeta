@@ -1,7 +1,7 @@
 pub mod ipc;
 
 use serde::{Deserialize, Serialize};
-use zeta_core::voice::{Provider, VoiceConfig};
+use zeta_core::voice::{InputDevices, Provider, VoiceConfig};
 use zeta_core::{
     Candidate, CandidateLang, DownloadMirror, EngineAction, InputMode, KeyModifiers,
     LlmProviderKind, ModelCatalogEntry, SemanticApplyMode, StatsSnapshot, ThemeConfig,
@@ -420,6 +420,7 @@ pub struct PersonalReply {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum DaemonRequest {
+    ListVoiceInputs,
     VoiceStart { config: VoiceConfig },
     ProbeVoice { config: VoiceConfig, key: Option<VoiceKeyEdit> },
     VoiceCommitted { session_id: String },
@@ -559,6 +560,9 @@ fn default_true() -> bool {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum DaemonResponse {
+    VoiceInputs {
+        inputs: InputDevices,
+    },
     VoiceSettings { config: VoiceConfig },
     Pong {
         protocol_version: u32,

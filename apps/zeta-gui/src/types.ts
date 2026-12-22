@@ -204,10 +204,13 @@ export type VoiceProvider = "bailian" | "doubao" | "openrouter" | "custom";
 export type VoiceKeySource = "environment" | "saved" | "shared" | "missing";
 export type VoiceCredentials = Partial<Record<VoiceProvider, VoiceKeySource>>;
 export interface VoiceKeyEdit { provider: VoiceProvider; key: string }
+export interface InputDevice { id: string; label: string }
+export interface InputDevices { devices: InputDevice[]; default_id: string | null }
 
 export interface VoiceConfig {
   enabled: boolean;
   hotkey: string;
+  input_device?: InputDevice | null;
   mode: "hold" | "toggle";
   active_profile: VoiceProvider;
   bailian: {
