@@ -89,20 +89,20 @@ export function VoiceLimits({ config, onChange }: {
   }, [open]);
 
   return (
-    <div className="@container overflow-hidden rounded-b-xl has-aria-expanded:bg-card">
+    <div className="@container overflow-hidden rounded-b-xl">
       <button type="button" aria-expanded={open} aria-controls={panelId} onClick={() => setOpen(!open)}
-        className="group flex min-h-12 w-full items-center gap-3 px-4 text-sm font-medium hover:bg-foreground/5 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring">
+        className="group flex min-h-12 w-full items-center gap-3 px-4 text-sm font-medium aria-[expanded=false]:hover:bg-foreground/5 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring">
         高级设置
         <span className="ml-auto flex items-center gap-2 text-xs font-normal text-muted-foreground tabular-nums group-aria-expanded:invisible">
           录音上限 {config.max_duration_secs} 秒
           <span aria-hidden>·</span>
           识别超时 {config.timeout_secs} 秒
         </span>
-        <ChevronDown aria-hidden className="mx-1 size-4 text-muted-foreground motion-safe:transition-transform group-aria-expanded:rotate-180" />
+        <ChevronDown aria-hidden className="mx-1 size-4 text-muted-foreground motion-safe:transition group-hover:text-foreground group-aria-expanded:rotate-180" />
       </button>
       <div ref={panel} id={panelId} inert={!open} className="grid grid-rows-[1fr] scroll-mb-3 motion-safe:transition-[grid-template-rows] motion-safe:duration-200 inert:grid-rows-[0fr]">
         <div className="min-h-0 overflow-hidden">
-          <div className="grid divide-y divide-border/60 px-4 pb-1 @min-[510px]:grid-cols-2 @min-[510px]:divide-x @min-[510px]:divide-y-0 @min-[510px]:pb-4">
+          <div className="grid divide-y divide-border/60 px-4 pb-1 @min-[510px]:grid-cols-2 @min-[510px]:divide-x @min-[510px]:divide-y-0 @min-[510px]:pt-2 @min-[510px]:pb-4">
             {limits.map(({ field, label, max }) => (
               <Seconds key={field} label={label} max={max} value={config[field]}
                 onChange={change => onChange(current => ({ [field]: change(current[field]) }))} />
