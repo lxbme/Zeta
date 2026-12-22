@@ -186,18 +186,16 @@ curl -fsSL https://zetatype.com/install.sh | bash -s -- --uninstall
 
 ### 方式二：手动下载 Linux 预编译发布包
 
-从 [GitHub Releases](https://github.com/lxbme/Zeta/releases) 下载最新 `v0.2.1` 压缩包：
+从 [GitHub Releases](https://github.com/lxbme/Zeta/releases) 下载最新 `v0.2.2` 压缩包：
 
 ```bash
 # 1. 安装核心输入法（默认安装到 ~/.local；传入 --prefix /usr/local 可全局安装）
-tar -xzf zeta-v0.2.1-linux-x86_64.tar.gz
-cd zeta-v0.2.1-linux-x86_64
-./install.sh
+tar -xzf zeta-v0.2.2-linux-x86_64.tar.gz
+./zeta-v0.2.2-linux-x86_64/install.sh
 
 # 2. 可选：安装桌面控制中心 GUI
-tar -xzf zeta-gui-v0.2.1-linux-x86_64.tar.gz
-cd zeta-gui-v0.2.1-linux-x86_64
-./install.sh
+tar -xzf zeta-gui-v0.2.2-linux-x86_64.tar.gz
+./zeta-gui-v0.2.2-linux-x86_64/install.sh
 ```
 
 > **运行依赖**：`librime`、`libxkbcommon`、`wayland`、`cairo`、`pango`（若安装 `zeta-gui`，还需 `webkit2gtk-4.1` 与 `gtk3`）。如需卸载，在解压目录执行 `./uninstall.sh`（会保留 `~/.config/zeta` 与用户数据）。

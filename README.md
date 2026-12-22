@@ -186,18 +186,16 @@ curl -fsSL https://zetatype.com/install.sh | bash -s -- --uninstall
 
 ### Option 2: Manual Linux Release Tarball
 
-Download the latest `v0.2.1` tarballs from [GitHub Releases](https://github.com/lxbme/Zeta/releases):
+Download the latest `v0.2.2` tarballs from [GitHub Releases](https://github.com/lxbme/Zeta/releases):
 
 ```bash
 # 1. Core IME (installs to ~/.local by default; pass --prefix /usr/local for system-wide)
-tar -xzf zeta-v0.2.1-linux-x86_64.tar.gz
-cd zeta-v0.2.1-linux-x86_64
-./install.sh
+tar -xzf zeta-v0.2.2-linux-x86_64.tar.gz
+./zeta-v0.2.2-linux-x86_64/install.sh
 
 # 2. Optional: Desktop Control Center GUI
-tar -xzf zeta-gui-v0.2.1-linux-x86_64.tar.gz
-cd zeta-gui-v0.2.1-linux-x86_64
-./install.sh
+tar -xzf zeta-gui-v0.2.2-linux-x86_64.tar.gz
+./zeta-gui-v0.2.2-linux-x86_64/install.sh
 ```
 
 > **Runtime dependencies**: `librime`, `libxkbcommon`, `wayland`, `cairo`, `pango` (plus `webkit2gtk-4.1` and `gtk3` if installing `zeta-gui`). To uninstall later, run `./uninstall.sh` from the extracted tarball (your `~/.config/zeta` and user data are preserved).
