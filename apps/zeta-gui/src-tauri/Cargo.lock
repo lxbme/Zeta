@@ -4517,7 +4517,7 @@ dependencies = [
 
 [[package]]
 name = "zeta-core"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "dirs 6.0.0",
@@ -4532,7 +4532,7 @@ dependencies = [
 
 [[package]]
 name = "zeta-gui"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "open",
@@ -4546,7 +4546,7 @@ dependencies = [
 
 [[package]]
 name = "zeta-personal"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "getrandom 0.4.4",
  "rpds",
@@ -4558,7 +4558,7 @@ dependencies = [
 
 [[package]]
 name = "zeta-protocol"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "serde",
  "serde_json",
