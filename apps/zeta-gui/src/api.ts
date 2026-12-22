@@ -62,8 +62,8 @@ export interface PersonalReply {
 
 const mockVoiceCredentials: VoiceCredentials = { openrouter: "shared" };
 let mockVoice: ConfigSummary["voice"] = {
-  bailian: { workspace: "", region: "cn-beijing", model: "qwen-audio-3.1-asr-flash-streaming" },
-  doubao_delay: "medium",
+  bailian: { workspace: "", region: "cn-beijing", model: "qwen-audio-3.1-asr-flash-streaming", smoothing: false },
+  doubao_delay: "medium", doubao_smoothing: false,
   enabled: false, hotkey: "Ctrl+Alt+Space", mode: "hold", active_profile: "openrouter",
   auto_commit: true, max_duration_secs: 120, timeout_secs: 60,
   openrouter_model: "qwen/qwen-audio-3.1-asr-flash", api_key_env: "OPENROUTER_API_KEY",

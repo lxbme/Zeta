@@ -5,6 +5,7 @@ import keyPages from "../voice-key-pages.json";
 import type { RuntimeConfigPatch, VoiceConfig, VoiceKeySource, VoiceProvider } from "../types";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
+import { Switch } from "./ui/switch";
 import { VoiceProviderIcon } from "./VoiceProviderIcon";
 
 export const providerNames = {
@@ -195,6 +196,17 @@ export function VoiceProviderDialog({ editor, config, source = "missing", onClos
             {clear && <p className="text-xs text-destructive">保存后将删除本机密钥，无法恢复。{!custom && provider === config.active_profile && config.enabled && "若无其他可用密钥，将关闭语音输入。"}</p>}
             {secret.trim() && <p className="text-xs text-muted-foreground">密钥将写入本机配置文件。</p>}
           </div>
+          {(provider === "bailian" || provider === "doubao") && (
+            <div className="flex items-center justify-between gap-3">
+              <div className="grid gap-1">
+                <label htmlFor="voice-smoothing">语义顺滑</label>
+                <p id="voice-smoothing-hint" className="text-xs text-muted-foreground">由识别服务过滤语气词，减少无意重复。</p>
+              </div>
+              <Switch id="voice-smoothing" aria-describedby="voice-smoothing-hint"
+                checked={provider === "bailian" ? ali.smoothing : draft.doubao_smoothing}
+                onCheckedChange={smoothing => provider === "bailian" ? setAli({ smoothing }) : update({ doubao_smoothing: smoothing })} />
+            </div>
+          )}
           {result && <p role="status" className={result.ok ? "text-xs text-muted-foreground" : "text-xs text-destructive"}>{result.text}</p>}
           <footer className="flex items-center gap-2 pt-1">
             <Button className="mr-auto" variant="outline" size="sm" type="button" onClick={e => {

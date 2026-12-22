@@ -78,8 +78,11 @@ fn service_error(code: &str) -> &'static str {
 
 fn task_start(config: &VoiceConfig, id: &str) -> Value {
     if config.active_profile == Provider::Bailian {
-        let mut params =
-            json!({"format":"pcm","sample_rate":16000,"disfluency_removal_enabled":false});
+        let mut params = json!({
+            "format": "pcm",
+            "sample_rate": 16000,
+            "disfluency_removal_enabled": config.bailian.smoothing,
+        });
         if config.bailian.model == QwenModel::Message {
             params["intermediate_result_enabled"] = true.into();
         }
@@ -87,10 +90,14 @@ fn task_start(config: &VoiceConfig, id: &str) -> Value {
             "payload":{"input":{},"task_group":"audio","task":"asr","function":"recognition",
                 "model":config.bailian.model,"parameters":params}})
     } else {
-        json!({"type":"session.create","event_id":id,"session":{"type":"transcription",
+        let mut start = json!({"type":"session.create","event_id":id,"session":{"type":"transcription",
             "audio":{"input":{"format":{"type":"pcm","rate":16000},
                 "transcription":{"model":"seed-asr-realtime-2.0","delay":config.doubao_delay},
-                "turn_detection":null}}}})
+                "turn_detection":null}}}});
+        if config.doubao_smoothing {
+            start["extension"] = json!({"request": {"enable_ddc": true}});
+        }
+        start
     }
 }
 
@@ -394,6 +401,45 @@ impl Transcriber {
 mod tests {
     use super::*;
     use zeta_core::voice::Delay;
+
+    #[test]
+    fn bailian_smoothing_preserves_each_models_preview_settings() {
+        let mut cfg = VoiceConfig {
+            active_profile: Provider::Bailian,
+            ..Default::default()
+        };
+        for model in [QwenModel::Streaming, QwenModel::Message] {
+            cfg.bailian.model = model;
+            for enabled in [true, false] {
+                cfg.bailian.smoothing = enabled;
+                cfg.doubao_smoothing = !enabled;
+                let start = task_start(&cfg, "task");
+                let params = &start["payload"]["parameters"];
+                assert_eq!(params["disfluency_removal_enabled"], enabled);
+                assert_eq!(
+                    params.get("intermediate_result_enabled"),
+                    (model == QwenModel::Message).then_some(&Value::Bool(true))
+                );
+                assert!(start.get("extension").is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn doubao_smoothing_uses_the_session_create_request_extension() {
+        let mut cfg = VoiceConfig {
+            active_profile: Provider::Doubao,
+            doubao_smoothing: true,
+            ..Default::default()
+        };
+        let enabled = task_start(&cfg, "task");
+        assert_eq!(enabled["extension"]["request"]["enable_ddc"], true);
+        cfg.bailian.smoothing = true;
+        cfg.doubao_smoothing = false;
+        let disabled = task_start(&cfg, "task");
+        assert!(disabled.get("extension").is_none());
+        assert_eq!(disabled["session"], enabled["session"]);
+    }
 
     #[test]
     fn streaming_contracts_for_mixed_language_pcm() {
