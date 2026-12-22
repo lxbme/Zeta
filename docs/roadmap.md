@@ -1,4 +1,6 @@
-# Zeta Roadmap — Phase 2 & Phase 3 (Toward Productization)
+# Zeta Roadmap
+
+Zeta is available on Linux Wayland. [Phase 3.4](#phase-34--windows-input-and-macos-ci) prioritizes native Windows input and adds macOS builds and tests in parallel. [Phase 4](#phase-4--native-macos-input) brings native input to macOS once the Windows frontend is stable.
 
 ## Phase 1 (Completed)
 - Standalone Rust core (`zeta-core`, `zeta-rime`, `zeta-llm`, `zeta-daemon`, `zeta-cli`)
@@ -70,7 +72,7 @@ Architectural principle: **One Control Plane, Many Frontends** — all observabi
 Confirmed architecture:
 - **Decoupled UI**: High-frequency cursor-following floating capsule lives inside each native IME frontend (zero WebView overhead, <1ms repaint); low-frequency desktop tray & settings/telemetry center lives in on-demand **Tauri v2** (`apps/zeta-gui`) consuming `zeta-protocol`.
 - **Themeable Bubble**: Font, colors, radius, padding, and timeouts are externalized into `ThemeConfig` (`~/.config/zeta/theme.toml` + built-in presets), hot-reloaded live and editable from the Phase 3.2 GUI.
-- **Linux Focus**: Pure native Wayland (`zwp_input_method_v2`) without XWayland legacy baggage (`fcitx5-zeta` remains in repo as optional fallback).
+- **Linux frontend** uses the native Wayland input method protocol (`zwp_input_method_v2`).
 
 ### Phase 3.1: Standalone Linux Wayland Frontend (`frontends/zeta-wayland`) (Completed — `9679658`..`c4ffca1`)
 1. **Theme System (`zeta-core::theme`)**:
@@ -98,7 +100,7 @@ Confirmed architecture:
    - `cargo test --workspace`: **45/45 passed**; `cd apps/zeta-gui && pnpm build` (`tsc && vite build`): 0 errors; `pnpm tauri build --no-bundle`: native 16MB Tauri v2 release binary (`~/.local/bin/zeta-gui`) built cleanly and live-verified on Hyprland against running `zeta-daemon` + `zeta-wayland` (`zeta-cli doctor` **7/7 HEALTHY**).
 
 ### Phase 3.3: Linux Productization & Cross-Platform Foundation (Completed)
-Confirmed strategy: Ship Linux distribution first (AUR split packages + generic release tarball) while decoupling cross-platform core/IPC/build layers for upcoming Windows native development (CI-verified first, real-device TSF next; macOS deferred).
+This phase shipped the Linux packages and established Windows CI coverage for the shared Rust components and named pipe transport.
 
 1. **Wave 1 — Cross-Platform Core Foundation, Legacy Cleanup & Windows CI (Completed)**:
    - Unified IPC transport abstraction in `zeta-protocol::ipc` (`Unix Domain Socket` on Unix, `Named Pipe` `\\.\pipe\zeta-daemon-<user>` on Windows) shared by `zeta-daemon`, `zeta-cli`, `zeta-wayland`, and `zeta-gui`.
@@ -116,6 +118,18 @@ Confirmed strategy: Ship Linux distribution first (AUR split packages + generic 
    - Generic Linux release tarball installer (`packaging/tarball/{install.sh,uninstall.sh}`) and `.github/workflows/release.yml` automated `v*` tag builds producing split tarballs + `SHA256SUMS`.
    - Refreshed `README.md` and `docs/architecture.md` to reflect the standalone Wayland + Control Center architecture.
 
-### Phase 3.4: Windows & macOS Native Shells (Planned)
-- **Windows (Next after Phase 3.3)**: `TSF` thin COM shell + Direct2D floating capsule + `SetWinEventHook` `WindowTracker` + Named Pipe IPC to `zeta-daemon`.
-- **macOS (Deferred)**: Swift `InputMethodKit` shell + native `NSPanel` capsule + `zeta-core`/daemon.
+### Phase 3.4 — Windows input and macOS CI
+
+**Windows comes first.** Build a Text Services Framework (TSF) input method that connects to `zeta-daemon` over named pipes. Render the candidate panel with Direct2D and track window changes with `SetWinEventHook`.
+
+- Verify Chinese and English input, candidate selection, in-place replacement and undo in Windows applications. Check that changing focus cancels pending edits and password fields bypass processing.
+- Share the Rust engine, personal dictionary, speech recognition clients and Tauri Control Center across platforms. Define interfaces for text editing, window tracking, panel rendering and microphone capture so that Wayland and PipeWire dependencies stay in the Linux implementation.
+- **In parallel**, add macOS ARM64 builds and tests to GitHub Actions. Test the Rust core and Unix socket IPC, then build the daemon, CLI and Control Center.
+
+## Phase 4 — Native macOS input
+
+Once the Windows input path is stable, reuse the shared components in a Swift `InputMethodKit` frontend. Connect to `zeta-daemon` over a Unix socket and use an `NSPanel` for the themed candidate and dictation UI.
+
+- Register Zeta as a macOS input source. Verify composition, candidate selection, text insertion and undo in TextEdit, Safari and VS Code.
+- Check shortcuts, focus changes, candidate placement across displays, microphone permissions and dictation from recording through final insertion.
+- Verify that installation, upgrades and restarting macOS preserve the input source, settings and personal dictionary.

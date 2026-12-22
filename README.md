@@ -148,7 +148,8 @@ See [docs/architecture.md](docs/architecture.md) for the full IPC protocol, cont
 | **Other wlroots compositors** | ✅ Supported | Auto-fallback via `zwlr_foreign_toplevel_manager_v1` |
 | **KDE Plasma / GNOME Wayland** | 🟡 Experimental | Input method protocol support varies; dedicated window trackers deferred |
 | **X11 / XWayland-only apps** | ❌ Not supported | Pure native Wayland (`zwp_input_method_v2`) by design |
-| **Windows (TSF) / macOS (IMKit)** | 🗓️ Planned | Core daemon & Named Pipe IPC already CI-tested on Windows; native shells next |
+| **Windows (TSF)** | 🗓️ Planned | CI covers the Rust core and named pipe IPC. Native input is next. |
+| **macOS (InputMethodKit)** | 🗓️ Planned | ARM64 builds and tests are planned alongside Windows development. |
 
 ---
 
@@ -333,9 +334,9 @@ Editing `config.toml`, `theme.toml`, or `user_words.txt` hot-reloads automatical
 ## Roadmap
 
 - ✅ **Phase 1–2**: Cross-platform Rust core, `librime` + `rime-ice` + `wanxiang`, Stream-and-Replace mode, L2/L3 hybrid pipeline, privacy guardrails, 56-case regression suite.
-- ✅ **Phase 3 (Linux)**: Pure Rust `zeta-wayland` frontend, fractional-scale themeable capsule, Waybar tray, multi-WM window trackers (Hyprland / Sway / Niri / wlroots), managed `llama-server` sidecar, Tauri v2 Control Center & onboarding wizard, split packaging & automated releases.
-- 🗓️ **Phase 3.4 (Next)**: Native Windows TSF shell + Direct2D capsule (core & Named Pipe IPC already CI-verified on Windows).
-- 🗓️ **Future**: macOS native `InputMethodKit` shell.
+- ✅ **Phase 3.1–3.3 (Linux)** — Pure Rust `zeta-wayland` frontend, fractional-scale themeable capsule, Waybar tray, multi-WM window trackers (Hyprland / Sway / Niri / wlroots), managed `llama-server` sidecar, Tauri v2 Control Center & onboarding wizard, split packaging & automated releases.
+- 🗓️ **Phase 3.4 (Next)** — Build the native Windows TSF input method and Direct2D candidate panel. Add macOS ARM64 builds and tests to GitHub Actions in parallel.
+- 🗓️ **Phase 4** — Once Windows input is stable, build the native macOS input method with Swift and `InputMethodKit`, reusing the Rust core and Control Center.
 
 Full milestone breakdown in [docs/roadmap.md](docs/roadmap.md).
 
