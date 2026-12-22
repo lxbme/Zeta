@@ -141,6 +141,22 @@ fn open_voice_key_page(page: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn list_voice_inputs() -> Result<Option<zeta_core::voice::InputDevices>, String> {
+    if !cfg!(target_os = "linux") {
+        return Ok(None);
+    }
+    tauri::async_runtime::spawn_blocking(|| {
+        match ipc::call_daemon(&DaemonRequest::ListVoiceInputs)? {
+            DaemonResponse::VoiceInputs { inputs } => Ok(Some(inputs)),
+            DaemonResponse::Error { message } => Err(message),
+            _ => Err("输入设备响应无效".into()),
+        }
+    })
+    .await
+    .map_err(|_| "无法获取输入设备，请重试".to_owned())?
+}
+
+#[tauri::command]
 async fn probe_voice(
     config: zeta_core::voice::VoiceConfig,
     key: Option<zeta_protocol::VoiceKeyEdit>,
@@ -378,6 +394,7 @@ fn main() {
             upsert_llm_profile,
             delete_llm_profile,
             probe_llm_profile,
+            list_voice_inputs,
             probe_voice,
             open_voice_key_page,
             get_theme,

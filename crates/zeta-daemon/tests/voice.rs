@@ -1,14 +1,14 @@
 #![cfg(target_os = "linux")]
 
-use std::{fs, os::unix::fs::PermissionsExt, process::Stdio, time::Duration};
+use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Stdio, time::Duration};
 
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines},
     net::{TcpListener, UnixStream},
-    process::Command,
+    process::{Child, Command},
     time::{sleep, timeout},
 };
-use zeta_core::voice::{Provider, VoiceConfig};
+use zeta_core::voice::{InputDevice, Provider, VoiceConfig};
 use zeta_protocol::{DaemonRequest, VoiceCommand, VoiceEvent};
 
 async fn event(lines: &mut Lines<BufReader<UnixStream>>) -> VoiceEvent {
@@ -47,31 +47,11 @@ async fn respond(listener: &TcpListener, status: &str, body: &str) -> Vec<u8> {
     data[offset..offset + size + 8].to_vec()
 }
 
-#[tokio::test]
-async fn dictation_retries_identical_audio_and_disconnect_cancels() {
-    timeout(Duration::from_secs(15), exercise_dictation())
-        .await
-        .unwrap();
-}
-
-async fn exercise_dictation() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    let mic = root.join("pw-record");
-    // Synthetic PCM and a blocking read. No desktop, hardware or API key required.
-    fs::write(&mic, "#!/bin/sh\n/usr/bin/head -c 15680 /dev/zero | /usr/bin/tr '\\000' '\\010'\nexec /usr/bin/sleep 10\n").unwrap();
-    fs::set_permissions(&mic, fs::Permissions::from_mode(0o700)).unwrap();
-    let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let config = VoiceConfig {
-        enabled: true,
-        active_profile: Provider::Custom,
-        custom_base_url: format!("http://{}/v1", http.local_addr().unwrap()),
-        ..Default::default()
-    };
+async fn launch(root: &Path, config: VoiceConfig) -> (Child, std::path::PathBuf) {
     let file = root.join("config.toml");
     let socket = root.join("ime.sock");
     let mut cfg = zeta_core::ZetaConfig {
-        voice: config.clone(),
+        voice: config,
         ..Default::default()
     };
     cfg.llm.active_profile = "disabled".into();
@@ -94,6 +74,39 @@ async fn exercise_dictation() {
         assert!(daemon.try_wait().unwrap().is_none());
         sleep(Duration::from_millis(10)).await;
     }
+    (daemon, socket)
+}
+
+#[tokio::test]
+async fn dictation_retries_identical_audio_and_disconnect_cancels() {
+    timeout(Duration::from_secs(15), exercise_dictation())
+        .await
+        .unwrap();
+}
+
+async fn exercise_dictation() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mic = root.join("pw-record");
+    // Synthetic PCM and a blocking read. No desktop, hardware or API key required.
+    fs::write(
+        &mic,
+        r#"#!/bin/sh
+echo "$@" > "$HOME/args"
+/usr/bin/head -c 15680 /dev/zero | /usr/bin/tr '\000' '\010'
+exec /usr/bin/sleep 10
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&mic, fs::Permissions::from_mode(0o700)).unwrap();
+    let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = VoiceConfig {
+        enabled: true,
+        active_profile: Provider::Custom,
+        custom_base_url: format!("http://{}/v1", http.local_addr().unwrap()),
+        ..Default::default()
+    };
+    let (mut daemon, socket) = launch(root, config.clone()).await;
     let start = serde_json::to_string(&DaemonRequest::VoiceStart {
         config: config.clone(),
     })
@@ -110,6 +123,8 @@ async fn exercise_dictation() {
         VoiceEvent::Level { .. }
     ));
     drop(cancelled);
+    let args = fs::read_to_string(root.join("args")).unwrap();
+    assert!(!args.contains("--target") && args.contains("state.restore-target = false"));
     assert!(
         timeout(Duration::from_millis(150), http.accept())
             .await
@@ -192,5 +207,126 @@ async fn exercise_dictation() {
     stream.write_all(start.as_bytes()).await.unwrap();
     let denied = event(&mut BufReader::new(stream).lines()).await;
     assert!(matches!(denied, VoiceEvent::Failed{message} if message.contains("已阻止云端语音")));
+    daemon.kill().await.unwrap();
+}
+
+#[tokio::test]
+async fn selected_input_never_falls_back_or_uploads_a_disconnected_recording() {
+    timeout(Duration::from_secs(10), exercise_pinned_input())
+        .await
+        .unwrap();
+}
+
+async fn exercise_pinned_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let graph = root.join("graph");
+    let dump = root.join("pw-dump");
+    let mic = root.join("pw-record");
+    fs::write(
+        &dump,
+        r#"#!/bin/sh
+if [ -f "$HOME/hold" ]; then
+    echo started > "$HOME/started"
+    exec /usr/bin/sleep 3
+fi
+exec /usr/bin/cat "$HOME/graph"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        &mic,
+        r#"#!/bin/sh
+echo "$@" > "$HOME/args"
+/usr/bin/head -c 12800 /dev/zero | /usr/bin/tr '\000' '\010'
+exec /usr/bin/sleep 10
+"#,
+    )
+    .unwrap();
+    for bin in [&dump, &mic] {
+        fs::set_permissions(bin, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = VoiceConfig {
+        enabled: true,
+        active_profile: Provider::Custom,
+        custom_base_url: format!("http://{}/v1", http.local_addr().unwrap()),
+        input_device: Some(InputDevice {
+            id: "external".into(),
+            label: "External mic".into(),
+        }),
+        ..Default::default()
+    };
+    let (mut daemon, socket) = launch(root, config.clone()).await;
+    let start = serde_json::to_string(&DaemonRequest::VoiceStart { config }).unwrap() + "\n";
+    let connect = || async {
+        let mut stream = UnixStream::connect(&socket).await.unwrap();
+        stream.write_all(start.as_bytes()).await.unwrap();
+        BufReader::new(stream).lines()
+    };
+    fs::write(&graph, "[]").unwrap();
+    // Escape during discovery must release the microphone for a new attempt.
+    fs::write(root.join("hold"), "").unwrap();
+    let cancelled = connect().await;
+    while !root.join("started").exists() {
+        sleep(Duration::from_millis(5)).await;
+    }
+    drop(cancelled);
+    fs::remove_file(root.join("hold")).unwrap();
+    sleep(Duration::from_millis(60)).await;
+    let mut missing = connect().await;
+    assert!(
+        matches!(event(&mut missing).await, VoiceEvent::Failed { message } if message.contains("未连接"))
+    );
+    assert!(!root.join("args").exists());
+    let source = |serial: u64| {
+        serde_json::json!([{
+            "type":"PipeWire:Interface:Node", "info":{"props":{
+                "media.class":"Audio/Source", "node.name":"external", "object.serial":serial
+            }}
+        }])
+        .to_string()
+    };
+    for serial in [42, 57] {
+        fs::write(&graph, source(serial)).unwrap();
+        let mut lines = connect().await;
+        while !matches!(
+            event(&mut lines).await,
+            VoiceEvent::Level { millis: 400, .. }
+        ) {}
+        let args = fs::read_to_string(root.join("args")).unwrap();
+        assert!(args.contains(&format!("--target {serial} ")), "{args}");
+        assert!(
+            args.contains("node.dont-fallback = true")
+                && args.contains("node.dont-reconnect = true")
+        );
+        // The source vanishes just as Stop arrives, before pw-record signals EOF.
+        // Reappearing with the same name cannot rescue the old session.
+        fs::write(
+            &graph,
+            if serial == 42 {
+                "[]".into()
+            } else {
+                source(58)
+            },
+        )
+        .unwrap();
+        let stop = serde_json::to_string(&VoiceCommand::Stop).unwrap() + "\n";
+        lines
+            .get_mut()
+            .get_mut()
+            .write_all(stop.as_bytes())
+            .await
+            .unwrap();
+        assert!(
+            matches!(event(&mut lines).await, VoiceEvent::Failed{message} if message.contains("断开"))
+        );
+        assert!(lines.next_line().await.unwrap().is_none());
+    }
+    assert!(
+        timeout(Duration::from_millis(100), http.accept())
+            .await
+            .is_err()
+    );
     daemon.kill().await.unwrap();
 }

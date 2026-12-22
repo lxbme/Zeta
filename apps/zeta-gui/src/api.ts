@@ -6,6 +6,7 @@ import type {
   DaemonStatus,
   DoctorReport,
   DownloadMirror,
+  InputDevices,
   LlmProfileDto,
   LlmProfileUpsert,
   LocalBackendMode,
@@ -525,6 +526,14 @@ export const api = {
     if (mockSemanticProfile === name) mockSemanticProfile = "disabled";
     mockProfiles = mockProfiles.filter((p) => p.name !== name);
     return this.getModels();
+  },
+
+  async listVoiceInputs(): Promise<InputDevices | null> {
+    if (isTauriRuntime()) return invoke("list_voice_inputs");
+    return {
+      default_id: "builtin",
+      devices: [{ id: "builtin", label: "内置麦克风" }, { id: "usb", label: "USB 麦克风" }],
+    };
   },
 
   async openVoiceKeyPage(page: keyof typeof voiceKeyPages): Promise<void> {

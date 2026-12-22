@@ -2,6 +2,7 @@ import { useRef, useState, type ButtonHTMLAttributes } from "react";
 import { AudioLines, Check, ChevronRight, Info, ShieldCheck } from "lucide-react";
 import type { RuntimeConfigPatch, VoiceConfig, VoiceCredentials, VoiceProvider } from "../types";
 import { VoiceHotkey } from "./VoiceHotkey";
+import { VoiceInputDevice } from "./VoiceInputDevice";
 import { VoiceLimits } from "./VoiceLimits";
 import { VoiceProviderIcon } from "./VoiceProviderIcon";
 import { VoiceProviderDialog, customDestination, openRouterDestination, providerNames, type Editor } from "./VoiceProviderDialog";
@@ -151,6 +152,7 @@ export function VoiceView({ config: saved, credentials, onSave }: Props) {
         }>
           <SettingsGroup>
             <VoiceHotkey value={config.hotkey} onChange={hotkey => void update({ hotkey })} />
+            <VoiceInputDevice value={config.input_device} onChange={input_device => void update({ input_device })} />
             <SettingsRow title="录音方式">
               <Tabs value={config.mode} onValueChange={mode => void update({ mode: mode as VoiceConfig["mode"] })}>
                 <TabsList aria-label="录音方式">

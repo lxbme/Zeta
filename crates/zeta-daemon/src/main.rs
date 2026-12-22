@@ -1476,6 +1476,12 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
                 },
             }
         }
+        DaemonRequest::ListVoiceInputs => match zeta_asr::input_devices().await {
+            Ok(inputs) => DaemonResponse::VoiceInputs { inputs },
+            Err(message) => DaemonResponse::Error {
+                message: message.into(),
+            },
+        },
         DaemonRequest::ProbeVoice { config, key } => DaemonResponse::ProfileProbe {
             result: voice::probe(state, config, key).await,
         },

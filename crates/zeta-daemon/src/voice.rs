@@ -208,7 +208,15 @@ async fn run(
     let original = check(state, config, &key).await?;
     let client = Transcriber::new(config, key.clone())?;
     let permit = MIC.try_lock().map_err(|_| "已有语音任务")?;
-    let mut recorder = Recorder::start()?;
+    // A device lookup may outlive a short press or the entire client connection.
+    let mut recorder = tokio::select! {
+        biased;
+        stop = command(lines, VoiceCommand::Stop) => {
+            stop?;
+            return Err("录音太短，请重新说话");
+        }
+        recorder = Recorder::start(config.input_device.as_ref()) => recorder?,
+    };
     let streaming = config.active_profile.streaming();
     // Bound any startup backlog by the recording limit, including the final short packet.
     let capacity = config.max_duration_secs as usize * 10 + 1;

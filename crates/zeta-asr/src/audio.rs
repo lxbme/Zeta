@@ -1,24 +1,58 @@
+#[cfg(target_os = "linux")]
+mod pipewire;
+
 use std::process::Stdio;
 use tokio::{
     io::AsyncReadExt,
     process::{Child, ChildStdout, Command},
     time::{Duration, timeout},
 };
+use zeta_core::voice::{InputDevice, InputDevices};
+
+pub async fn input_devices() -> Result<InputDevices, &'static str> {
+    #[cfg(target_os = "linux")]
+    return Ok(pipewire::snapshot().await?.into_devices());
+    #[cfg(not(target_os = "linux"))]
+    Err("当前平台不支持选择输入设备")
+}
 
 const RATE: u32 = 16_000;
 const BYTES_PER_SECOND: usize = RATE as usize * 2;
 const FRAME: usize = BYTES_PER_SECOND / 50;
 const DEVICE_ERROR: &str = "麦克风无响应，请检查输入设备和 PipeWire";
+const DISCONNECTED: &str = "麦克风已断开，录音已取消";
 
 pub struct Recorder {
     child: Child,
     stream: ChildStdout,
     pcm: Vec<u8>,
+    target: Option<u64>,
 }
 
 impl Recorder {
-    pub fn start() -> Result<Self, &'static str> {
+    pub async fn start(device: Option<&InputDevice>) -> Result<Self, &'static str> {
+        let target: Option<u64> = match device {
+            #[cfg(target_os = "linux")]
+            Some(device) => Some(pipewire::snapshot().await?.target(&device.id)?),
+            #[cfg(not(target_os = "linux"))]
+            Some(_) => return Err("当前平台不支持选择输入设备"),
+            None => None,
+        };
         let spawn = |command: &mut Command| {
+            // Do not let the session manager move an active recording to another mic.
+            if let Some(serial) = target {
+                command.arg("--target").arg(serial.to_string()).args([
+                    "--properties",
+                    "{ node.dont-fallback = true node.dont-reconnect = true node.dont-move = true node.follow-default-target = false }",
+                ]);
+            } else {
+                // Follow the current default at each start, never a saved pw-record
+                // route. Losing the source mid-utterance must still cancel capture.
+                command.args([
+                    "--properties",
+                    "{ state.restore-target = false node.dont-reconnect = true }",
+                ]);
+            }
             command
                 .args([
                     "--raw",
@@ -51,7 +85,24 @@ impl Recorder {
             child,
             stream,
             pcm: Vec::new(),
+            target,
         })
+    }
+
+    async fn capture_error(&self) -> &'static str {
+        if !self.pcm.is_empty() {
+            return DISCONNECTED;
+        }
+        if self.target.is_some() {
+            return "所选麦克风未连接";
+        }
+        if input_devices()
+            .await
+            .is_ok_and(|inputs| inputs.devices.is_empty())
+        {
+            return "未找到可用的麦克风";
+        }
+        DEVICE_ERROR
     }
 
     pub async fn next_frame(&mut self) -> Result<(u32, u8), &'static str> {
@@ -61,16 +112,15 @@ impl Recorder {
         let end = (self.pcm.len() / FRAME + 1) * FRAME;
         while self.pcm.len() < end {
             let needed = end - self.pcm.len();
-            let n = timeout(
+            let n = match timeout(
                 Duration::from_secs(3),
                 self.stream.read(&mut frame[..needed]),
             )
             .await
-            .map_err(|_| DEVICE_ERROR)?
-            .map_err(|_| DEVICE_ERROR)?;
-            if n == 0 {
-                return Err(DEVICE_ERROR);
-            }
+            {
+                Ok(Ok(n)) if n > 0 => n,
+                _ => return Err(self.capture_error().await),
+            };
             self.pcm.extend_from_slice(&frame[..n]);
         }
         let level = (rms(&self.pcm[end - FRAME..]).sqrt() / 8.0).min(7.0) as u8;
@@ -82,6 +132,9 @@ impl Recorder {
     }
 
     pub async fn finish_pcm(mut self, max_secs: u32) -> Result<Vec<u8>, &'static str> {
+        if self.child.try_wait().map_err(|_| DEVICE_ERROR)?.is_some() {
+            return Err(self.capture_error().await);
+        }
         // pw-record flushes its last block on SIGTERM. Drain concurrently so a
         // full pipe cannot block shutdown. Dropping a cancelled recording still
         // uses kill_on_drop and never uploads this tail.
@@ -104,6 +157,14 @@ impl Recorder {
         let _ = self.child.kill().await;
         if matches!(drained, Ok(Err(_))) {
             return Err(DEVICE_ERROR);
+        }
+        // Stop can beat EOF after an unplug. A new device with the same name must
+        // not turn that cancelled recording into a transcription or retry.
+        #[cfg(target_os = "linux")]
+        if let Some(serial) = self.target
+            && !pipewire::snapshot().await?.contains(serial)
+        {
+            return Err(DISCONNECTED);
         }
         self.pcm.truncate(self.pcm.len().min(max) & !1);
         validate(&self.pcm)?;
@@ -131,6 +192,7 @@ async fn graceful_stop_keeps_the_recorders_buffered_tail() {
         child,
         stream,
         pcm: vec![10; FRAME * 12],
+        target: None,
     };
     let pcm = recorder.finish_pcm(1).await.unwrap();
     assert_eq!(&pcm[FRAME * 12..], b"tail");

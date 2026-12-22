@@ -148,10 +148,24 @@ mod hotkey;
 pub use hotkey::Hotkey;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputDevice {
+    pub id: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InputDevices {
+    pub devices: Vec<InputDevice>,
+    pub default_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct VoiceConfig {
     pub enabled: bool,
     pub hotkey: Hotkey,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_device: Option<InputDevice>,
     pub mode: Mode,
     pub active_profile: Provider,
     pub bailian: Bailian,
@@ -173,6 +187,7 @@ impl Default for VoiceConfig {
         Self {
             enabled: false,
             hotkey: Hotkey::try_from("Ctrl+Alt+Space".to_owned()).expect("valid default hotkey"),
+            input_device: None,
             mode: Mode::Hold,
             active_profile: Provider::Openrouter,
             bailian: Bailian::default(),
@@ -353,4 +368,22 @@ fn cloud_model_defaults_preserve_explicit_choices() {
     let custom: VoiceConfig = toml::from_str("openrouter_model = 'custom/asr'").unwrap();
     assert_eq!(custom.openrouter_model, "custom/asr");
     assert_eq!(custom.custom_model, "Qwen/Qwen3-ASR-1.7B");
+}
+
+#[test]
+fn input_device_defaults_to_system_and_survives_provider_changes_and_restart() {
+    let legacy: VoiceConfig = toml::from_str("enabled = true").unwrap();
+    let mut json = serde_json::to_value(legacy).unwrap();
+    assert!(json["input_device"].is_null());
+    let mic = serde_json::json!({"id":"usb.external", "label":"桌面麦克风"});
+    json["input_device"] = mic.clone();
+    let mut config: VoiceConfig = serde_json::from_value(json).unwrap();
+    config.active_profile = Provider::Custom;
+    let saved = toml::to_string(&config).unwrap();
+    let loaded: VoiceConfig = toml::from_str(&saved).unwrap();
+    let mut edited = serde_json::to_value(loaded).unwrap();
+    assert_eq!(edited["input_device"], mic);
+    edited["input_device"] = serde_json::Value::Null;
+    let cleared: VoiceConfig = serde_json::from_value(edited).unwrap();
+    assert!(!toml::to_string(&cleared).unwrap().contains("input_device"));
 }
