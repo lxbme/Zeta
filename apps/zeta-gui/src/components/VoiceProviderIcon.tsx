@@ -8,7 +8,7 @@ import type { VoiceProvider } from "../types";
 // Allow for the different proportions of each mark at the same optical size.
 const marks = {
   bailian: { src: alibabaCloud, size: "w-6" },
-  doubao: { src: volcengine, size: "w-[21px]" },
+  doubao: { src: volcengine, size: "w-[21px] -translate-y-px" },
   openrouter: { src: openRouter, size: "w-[22px] [[data-theme=dark]_&]:hidden" },
 };
 

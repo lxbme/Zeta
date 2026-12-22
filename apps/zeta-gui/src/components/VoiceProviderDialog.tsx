@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { ExternalLink, Loader2, X } from "lucide-react";
+import { ExternalLink, Loader2, ShieldCheck, X } from "lucide-react";
 import { api, isTauriRuntime } from "../api";
 import keyPages from "../voice-key-pages.json";
 import type { RuntimeConfigPatch, VoiceConfig, VoiceKeySource, VoiceProvider } from "../types";
@@ -10,6 +10,8 @@ import { VoiceProviderIcon } from "./VoiceProviderIcon";
 export const providerNames = {
   bailian: "阿里云百炼", doubao: "豆包语音", openrouter: "OpenRouter", custom: "自定义",
 } as const;
+
+export const openRouterDestination = "音频发往 OpenRouter 及模型提供商";
 
 export type Editor = { provider: VoiceProvider; action: "edit" | "select" | "enable" };
 
@@ -146,23 +148,27 @@ export function VoiceProviderDialog({ editor, config, source = "missing", onClos
             <label className="grid gap-1.5">密钥环境变量
               <Input required spellCheck={false} value={draft.api_key_env} onChange={e => update({ api_key_env: e.target.value.trim() })} />
             </label>
+            <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
+              <ShieldCheck aria-hidden className="size-3.5" />{openRouterDestination}
+            </p>
           </>}
           {custom && <>
-            <label className="grid gap-1.5">
-              <span className="flex items-center justify-between gap-2">服务地址
-                <span className="text-xs text-muted-foreground">OpenAI 兼容 · /audio/transcriptions</span>
-              </span>
-              <Input type="url" required spellCheck={false} placeholder="https://api.example.com/v1"
-                aria-describedby="voice-destination"
+            <div className="grid gap-1.5">
+              <div className="flex items-baseline justify-between gap-2">
+                <label className="shrink-0" htmlFor="voice-url">服务地址</label>
+                <span id="voice-destination" role="status" className={destination
+                  ? "break-all text-xs text-muted-foreground" : "text-xs text-destructive"}>
+                  {destination ? (destination.local ? "本机服务" : destination.host) : "地址无效"}
+                </span>
+              </div>
+              <Input id="voice-url" type="url" required spellCheck={false} placeholder="https://api.example.com/v1"
+                aria-describedby="voice-destination" aria-invalid={!destination}
                 value={draft.custom_base_url} onChange={e => {
                   setSecret("");
                   setClear(false);
                   update({ custom_base_url: e.target.value.trim() });
                 }} />
-            </label>
-            <p id="voice-destination" className="break-all text-xs text-muted-foreground">
-              {destination ? (destination.local ? "仅在本机处理" : "音频发往 " + destination.host) : "远端服务需要 HTTPS"}
-            </p>
+            </div>
             <label className="grid gap-1.5">模型 ID
               <Input required spellCheck={false} value={draft.custom_model} onChange={e => update({ custom_model: e.target.value.trim() })} />
             </label>
