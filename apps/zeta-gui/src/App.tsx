@@ -16,7 +16,6 @@ import {
   SlidersHorizontal,
   Sparkles,
   Sun,
-  Undo2,
   X,
 } from "lucide-react";
 import logoUrl from "./assets/logo.png";
@@ -88,7 +87,7 @@ const NAV_ITEMS: NavItem[] = [
     group: "settings",
     label: "语音输入",
     title: "语音输入",
-    subtitle: "设置录音快捷键，选择本机或云端语音识别服务",
+    subtitle: "录音快捷键 阿里云百炼 Qwen 豆包语音 OpenRouter 本地识别",
     icon: Mic,
   },
   {
@@ -735,23 +734,14 @@ export function App() {
           </nav>
 
           <div className="ms-auto flex shrink-0 items-center gap-1">
-            {nav === "voice" ? (
-              <Button size="xs" variant="ghost" type="reset" form="voice-settings" disabled={!config?.voice}>
-                <Undo2 className="size-3.5" />
-                还原
-              </Button>
-            ) : (
-              <>
-                <Button size="xs" variant="ghost" onClick={handleReload}>
-                  <RefreshCw className="size-3.5" />
-                  热重载配置
-                </Button>
-                <Button size="xs" variant="ghost" onClick={refreshCore} disabled={refreshing}>
-                  <RotateCcw className={`size-3.5 ${refreshing ? "animate-spin" : ""}`} />
-                  刷新
-                </Button>
-              </>
-            )}
+            <Button size="xs" variant="ghost" onClick={handleReload}>
+              <RefreshCw className="size-3.5" />
+              热重载配置
+            </Button>
+            <Button size="xs" variant="ghost" onClick={refreshCore} disabled={refreshing}>
+              <RotateCcw className={`size-3.5 ${refreshing ? "animate-spin" : ""}`} />
+              刷新
+            </Button>
             {nav === "telemetry" && (
               <Button size="xs" variant="outline" onClick={handleResetStats}>
                 <RotateCcw className="size-3" />
@@ -788,7 +778,9 @@ export function App() {
             />
           )}
           {nav === "voice" && config?.voice && (
-            <VoiceView key={JSON.stringify(config.voice)} config={config.voice} onSave={handleUpdateRuntime} />
+            <VoiceView config={config.voice} credentials={config.voice_credentials} onSave={async patch => {
+              setConfig(await api.updateRuntimeConfig(patch, true));
+            }} />
           )}
           {nav === "models" && (
             <ModelsView

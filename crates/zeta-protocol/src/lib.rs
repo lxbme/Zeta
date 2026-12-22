@@ -1,7 +1,7 @@
 pub mod ipc;
 
 use serde::{Deserialize, Serialize};
-use zeta_core::voice::VoiceConfig;
+use zeta_core::voice::{Provider, VoiceConfig};
 use zeta_core::{
     Candidate, CandidateLang, DownloadMirror, EngineAction, InputMode, KeyModifiers,
     LlmProviderKind, ModelCatalogEntry, SemanticApplyMode, StatsSnapshot, ThemeConfig,
@@ -19,10 +19,35 @@ pub enum VoiceCommand {
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum VoiceEvent {
     Level { millis: u32, level: u8 },
+    Preview { text: String },
     Transcribing,
     Retryable { message: String },
     Failed { message: String },
     Text { text: String, same_window: bool },
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct VoiceKeyEdit {
+    pub provider: Provider,
+    /// An explicit empty value removes the override. Omit the edit to keep it.
+    pub key: String,
+}
+
+impl std::fmt::Debug for VoiceKeyEdit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VoiceKeyEdit")
+            .field("provider", &self.provider)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceKeySource {
+    Saved,
+    Environment,
+    Shared,
+    Missing,
 }
 
 /// Wire protocol version between `zeta-daemon` and all frontends / CLI / Phase 3 GUI.
@@ -34,6 +59,8 @@ fn default_memory_limit() -> usize {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RuntimeConfigPatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_key: Option<VoiceKeyEdit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voice: Option<VoiceConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -60,6 +87,8 @@ pub struct RuntimeConfigPatch {
 pub struct ConfigSummary {
     #[serde(default)]
     pub voice: VoiceConfig,
+    #[serde(default)]
+    pub voice_credentials: std::collections::BTreeMap<String, VoiceKeySource>,
     pub config_path: Option<String>,
     pub input_mode: InputMode,
     pub rime_schema: String,
@@ -392,6 +421,7 @@ pub struct PersonalReply {
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum DaemonRequest {
     VoiceStart { config: VoiceConfig },
+    ProbeVoice { config: VoiceConfig, key: Option<VoiceKeyEdit> },
     VoiceCommitted { session_id: String },
     Ping,
     Status,

@@ -128,11 +128,19 @@ enabled = false
 # Physical key or chord, e.g. LeftCtrl, RightAlt, F8, Ctrl+Space, Ctrl+Shift+V.
 hotkey = "Ctrl+Alt+Space"
 mode = "hold" # hold | toggle
-active_profile = "openrouter" # openrouter | local (loopback only, no cloud fallback)
+active_profile = "openrouter" # bailian | doubao | openrouter | custom
+doubao_delay = "medium" # medium | high, DOUBAO_ASR_API_KEY in the daemon environment
 auto_commit = true
 max_duration_secs = 120
 timeout_secs = 60
 openrouter_model = "qwen/qwen-audio-3.1-asr-flash"
 api_key_env = "OPENROUTER_API_KEY" # daemon environment, never put the key here
-local_base_url = "http://127.0.0.1:8000/v1"
-local_model = "Qwen/Qwen3-ASR-1.7B"
+# OpenAI-compatible multipart transcription. Remote hosts require HTTPS.
+custom_base_url = "http://127.0.0.1:8000/v1"
+custom_model = "Qwen/Qwen3-ASR-1.7B"
+
+[voice.bailian]
+# Set DASHSCOPE_API_KEY in the daemon environment or save a voice key in Settings.
+workspace = "" # workspace ID only
+region = "cn-beijing" # cn-beijing | ap-southeast-1
+model = "qwen-audio-3.1-asr-flash-streaming" # or qwen-audio-3.1-asr-flash-message

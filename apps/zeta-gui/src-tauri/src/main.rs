@@ -131,6 +131,32 @@ fn delete_llm_profile(name: String, persist: bool) -> Result<ModelsOverviewDto, 
 }
 
 #[tauri::command]
+fn open_voice_key_page(page: String) -> Result<(), String> {
+    // Only a provider/region identifier crosses IPC. Never open arbitrary user input.
+    let pages: std::collections::HashMap<String, String> =
+        serde_json::from_str(include_str!("../../src/voice-key-pages.json"))
+            .map_err(|_| "密钥页面配置无效")?;
+    let url = pages.get(&page).ok_or("未知的密钥页面")?;
+    open::that_detached(url).map_err(|_| "无法打开系统浏览器".into())
+}
+
+#[tauri::command]
+async fn probe_voice(
+    config: zeta_core::voice::VoiceConfig,
+    key: Option<zeta_protocol::VoiceKeyEdit>,
+) -> Result<ProfileProbeResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        match ipc::call_daemon(&DaemonRequest::ProbeVoice { config, key })? {
+            DaemonResponse::ProfileProbe { result } => Ok(result),
+            DaemonResponse::Error { message } => Err(message),
+            _ => Err("语音服务响应无效".into()),
+        }
+    })
+    .await
+    .map_err(|_| "连接测试失败".to_owned())?
+}
+
+#[tauri::command]
 fn probe_llm_profile(name: String) -> Result<ProfileProbeResult, String> {
     match ipc::call_daemon(&DaemonRequest::ProbeLlmProfile { name })? {
         DaemonResponse::ProfileProbe { result } => Ok(result),
@@ -352,6 +378,8 @@ fn main() {
             upsert_llm_profile,
             delete_llm_profile,
             probe_llm_profile,
+            probe_voice,
+            open_voice_key_page,
             get_theme,
             update_theme,
             apply_theme_preset,

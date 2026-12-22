@@ -59,13 +59,13 @@ async fn exercise_dictation() {
     let root = dir.path();
     let mic = root.join("pw-record");
     // Synthetic PCM and a blocking read. No desktop, hardware or API key required.
-    fs::write(&mic, "#!/bin/sh\n/usr/bin/head -c 15360 /dev/zero | /usr/bin/tr '\\000' '\\010'\nexec /usr/bin/sleep 10\n").unwrap();
+    fs::write(&mic, "#!/bin/sh\n/usr/bin/head -c 15680 /dev/zero | /usr/bin/tr '\\000' '\\010'\nexec /usr/bin/sleep 10\n").unwrap();
     fs::set_permissions(&mic, fs::Permissions::from_mode(0o700)).unwrap();
     let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let config = VoiceConfig {
         enabled: true,
-        active_profile: Provider::Local,
-        local_base_url: format!("http://{}/v1", http.local_addr().unwrap()),
+        active_profile: Provider::Custom,
+        custom_base_url: format!("http://{}/v1", http.local_addr().unwrap()),
         ..Default::default()
     };
     let file = root.join("config.toml");
@@ -94,7 +94,11 @@ async fn exercise_dictation() {
         assert!(daemon.try_wait().unwrap().is_none());
         sleep(Duration::from_millis(10)).await;
     }
-    let start = serde_json::to_string(&DaemonRequest::VoiceStart { config }).unwrap() + "\n";
+    let start = serde_json::to_string(&DaemonRequest::VoiceStart {
+        config: config.clone(),
+    })
+    .unwrap()
+        + "\n";
     let connect = || async {
         let mut stream = UnixStream::connect(&socket).await.unwrap();
         stream.write_all(start.as_bytes()).await.unwrap();
@@ -116,7 +120,7 @@ async fn exercise_dictation() {
         let VoiceEvent::Level { millis, .. } = event(&mut lines).await else {
             panic!("missing volume")
         };
-        if millis >= 400 {
+        if millis >= 480 {
             break;
         }
     }
@@ -129,11 +133,19 @@ async fn exercise_dictation() {
         .unwrap();
     while !matches!(event(&mut lines).await, VoiceEvent::Transcribing) {}
     let wav = respond(&http, "503 Unavailable", "{}").await;
+    // 24 full frames plus the final 10 ms still in flight at key release.
+    assert_eq!(wav.len(), 44 + 15680);
     assert_eq!(wav, respond(&http, "429 Busy", "{}").await);
     assert!(matches!(
         event(&mut lines).await,
         VoiceEvent::Retryable { .. }
     ));
+    let mut another = connect().await;
+    assert!(matches!(
+        event(&mut another).await,
+        VoiceEvent::Level { .. }
+    ));
+    drop(another);
     let retry = serde_json::to_string(&VoiceCommand::Retry).unwrap() + "\n";
     lines
         .get_mut()
@@ -148,5 +160,37 @@ async fn exercise_dictation() {
     );
     assert!(matches!(event(&mut lines).await, VoiceEvent::Text{text,..} if text=="你好 Zeta"));
     assert!(lines.next_line().await.unwrap().is_none());
+    // No compositor in this fixture, so the active application is unknown.
+    // The same provider must become subject to the cloud guard on a remote URL.
+    let remote = VoiceConfig {
+        custom_base_url: "https://asr.example.invalid/v1".into(),
+        ..config
+    };
+    let mut control = UnixStream::connect(&socket).await.unwrap();
+    let patch = DaemonRequest::UpdateRuntimeConfig {
+        patch: zeta_protocol::RuntimeConfigPatch {
+            voice: Some(remote.clone()),
+            ..Default::default()
+        },
+        persist: false,
+    };
+    let data = serde_json::to_string(&patch).unwrap() + "\n";
+    control.write_all(data.as_bytes()).await.unwrap();
+    let result = BufReader::new(control)
+        .lines()
+        .next_line()
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        serde_json::from_str(&result),
+        Ok(zeta_protocol::DaemonResponse::Config { .. })
+    ));
+    let mut stream = UnixStream::connect(&socket).await.unwrap();
+    let start =
+        serde_json::to_string(&DaemonRequest::VoiceStart { config: remote }).unwrap() + "\n";
+    stream.write_all(start.as_bytes()).await.unwrap();
+    let denied = event(&mut BufReader::new(stream).lines()).await;
+    assert!(matches!(denied, VoiceEvent::Failed{message} if message.contains("已阻止云端语音")));
     daemon.kill().await.unwrap();
 }

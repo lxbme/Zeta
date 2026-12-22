@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import type voiceKeyPages from "./voice-key-pages.json";
 import type {
   AssetStatusDto,
   ConfigSummary,
@@ -15,6 +16,9 @@ import type {
   RuntimeConfigPatch,
   StatsSnapshot,
   ThemeConfig,
+  VoiceConfig,
+  VoiceCredentials,
+  VoiceKeyEdit,
 } from "./types";
 
 export interface PersonalKey {
@@ -56,11 +60,14 @@ export interface PersonalReply {
   next: string | null;
 }
 
+const mockVoiceCredentials: VoiceCredentials = { openrouter: "shared" };
 let mockVoice: ConfigSummary["voice"] = {
+  bailian: { workspace: "", region: "cn-beijing", model: "qwen-audio-3.1-asr-flash-streaming" },
+  doubao_delay: "medium",
   enabled: false, hotkey: "Ctrl+Alt+Space", mode: "hold", active_profile: "openrouter",
   auto_commit: true, max_duration_secs: 120, timeout_secs: 60,
   openrouter_model: "qwen/qwen-audio-3.1-asr-flash", api_key_env: "OPENROUTER_API_KEY",
-  local_base_url: "http://127.0.0.1:8000/v1", local_model: "Qwen/Qwen3-ASR-1.7B",
+  custom_base_url: "http://127.0.0.1:8000/v1", custom_model: "Qwen/Qwen3-ASR-1.7B",
 };
 
 export const THEME_PRESETS: Record<string, ThemeConfig> = {
@@ -345,6 +352,7 @@ export const api = {
     if (isTauriRuntime()) return invoke<ConfigSummary>("get_config");
     return {
       voice: mockVoice,
+      voice_credentials: { ...mockVoiceCredentials },
       config_path: "~/.config/zeta/config.toml",
       input_mode: mockStatus.input_mode,
       rime_schema: "rime_ice",
@@ -359,12 +367,12 @@ export const api = {
     };
   },
 
-  async updateRuntimeConfig(patch: RuntimeConfigPatch, persist = true): Promise<void> {
+  async updateRuntimeConfig(patch: RuntimeConfigPatch, persist = true): Promise<ConfigSummary> {
     if (isTauriRuntime()) {
-      await invoke("update_runtime_config", { patch, persist });
-      return;
+      return invoke<ConfigSummary>("update_runtime_config", { patch, persist });
     }
     if (patch.voice) mockVoice = patch.voice;
+    if (patch.voice_key) mockVoiceCredentials[patch.voice_key.provider] = patch.voice_key.key ? "saved" : "missing";
     if (patch.input_mode) mockStatus = { ...mockStatus, input_mode: patch.input_mode };
     if (patch.semantic_enabled !== undefined) mockStatus = { ...mockStatus, semantic_enabled: patch.semantic_enabled };
     if (patch.semantic_apply_mode) mockStatus = { ...mockStatus, semantic_apply_mode: patch.semantic_apply_mode };
@@ -372,6 +380,7 @@ export const api = {
     if (patch.semantic_idle_ms !== undefined) mockSemanticIdleMs = patch.semantic_idle_ms;
     if (patch.daily_max_requests !== undefined) mockDailyMaxRequests = patch.daily_max_requests;
     if (patch.daily_max_cost_usd !== undefined) mockDailyMaxCostUsd = patch.daily_max_cost_usd;
+    return this.getConfig();
   },
 
   async getModels(): Promise<ModelsOverviewDto> {
@@ -516,6 +525,15 @@ export const api = {
     if (mockSemanticProfile === name) mockSemanticProfile = "disabled";
     mockProfiles = mockProfiles.filter((p) => p.name !== name);
     return this.getModels();
+  },
+
+  async openVoiceKeyPage(page: keyof typeof voiceKeyPages): Promise<void> {
+    await invoke("open_voice_key_page", { page });
+  },
+
+  async probeVoice(config: VoiceConfig, key?: VoiceKeyEdit): Promise<ProfileProbeResult> {
+    if (isTauriRuntime()) return invoke("probe_voice", { config, key: key ?? null });
+    return { name: config.active_profile, ok: true, detail: "已连接（模拟）", latency_ms: 120 };
   },
 
   async probeLlmProfile(name: string): Promise<ProfileProbeResult> {

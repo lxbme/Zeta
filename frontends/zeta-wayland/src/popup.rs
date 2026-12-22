@@ -60,6 +60,7 @@ pub enum BadgeIcon {
 
 #[derive(Debug, Clone)]
 pub enum CapsuleSegment {
+    Voice(voice::Part),
     /// Concentric accent-colored pill chip (matches selected candidate #1 in `PreeditPopup`).
     Pill {
         text: String,
@@ -869,8 +870,7 @@ fn draw_macos_panel(
         PopupContent::Segments { accent, .. } => *accent,
         _ => AccentKind::Normal,
     };
-    let voice = matches!(content, PopupContent::Voice(_));
-    let radius = if voice { ph / 2.0 } else { theme.border_radius.clamp(0.0, 20.0) };
+    let radius = theme.border_radius.clamp(0.0, 20.0);
     let bg = theme.bg_rgba();
     let light = is_light_bg(bg);
 
@@ -889,7 +889,7 @@ fn draw_macos_panel(
                 ph + spread * 1.4,
                 radius + spread * 0.65,
             );
-            cr.set_source_rgba(0.0, 0.0, 0.0, if voice { alpha * 0.5 } else { alpha });
+            cr.set_source_rgba(0.0, 0.0, 0.0, alpha);
             cr.fill()?;
         }
     }
@@ -938,6 +938,13 @@ pub fn render_capsule_argb(
     content: &PopupContent,
     scale_120: u32,
 ) -> Result<(i32, i32, i32, i32, Vec<u8>)> {
+    let expanded;
+    let content = if let PopupContent::Voice(voice) = content {
+        expanded = voice.segments();
+        &expanded
+    } else {
+        content
+    };
     let scale_f = (scale_120 as f64 / 120.0).clamp(1.0, 4.0);
     let scratch = ImageSurface::create(Format::ARgb32, 1, 1)?;
     let mcr = Context::new(&scratch)?;
@@ -1029,7 +1036,7 @@ pub fn render_capsule_argb(
     };
 
     let (panel_w, panel_h) = match content {
-        PopupContent::Voice(voice) => voice.measure(&mcr, theme),
+        PopupContent::Voice(_) => unreachable!("expanded into segments"),
         PopupContent::Hidden => {
             return Ok((1, 1, 1, 1, vec![0; 4]));
         }
@@ -1079,6 +1086,7 @@ pub fn render_capsule_argb(
                             make_layout(&mcr, &theme.font_family, theme.font_size, w_wt, text);
                         inner_w += lay.pixel_size().0 as f64;
                     }
+                    CapsuleSegment::Voice(part) => inner_w += part.width(&mcr, theme),
                     CapsuleSegment::Arrow { .. } => {
                         inner_w += ARROW_W;
                     }
@@ -1238,7 +1246,7 @@ pub fn render_capsule_argb(
 
         match content {
             PopupContent::Hidden => {}
-            PopupContent::Voice(voice) => voice.draw(&cr, theme, px, panel_w, row_cy)?,
+            PopupContent::Voice(_) => unreachable!("expanded into segments"),
             PopupContent::Segments {
                 icon,
                 accent,
@@ -1347,6 +1355,7 @@ pub fn render_capsule_argb(
                             }
                             x += tw;
                         }
+                        CapsuleSegment::Voice(part) => x += part.draw(&cr, theme, x, row_cy)?,
                         CapsuleSegment::Arrow { accent: arr_acc } => {
                             draw_vector_arrow(&cr, x, row_cy, accent_rgba(theme, *arr_acc));
                             x += ARROW_W;
@@ -2000,9 +2009,14 @@ mod tests {
                 levels: [0, 1, 2, 4, 1, 3, 5, 7, 4, 2, 1, 2, 6, 3, 5, 7, 4, 1, 3, 2, 0],
                 seconds: 12,
                 remaining: 108,
+                preview: String::new(),
                 local: false,
             }),
-            PopupContent::Voice(voice::VoiceCapsule::Waiting { frame: 0, local: true }),
+            PopupContent::Voice(voice::VoiceCapsule::Waiting {
+                frame: 0,
+                local: true,
+                preview: String::new(),
+            }),
             PopupContent::Voice(voice::VoiceCapsule::Confirm),
             PopupContent::Voice(voice::VoiceCapsule::Retry("识别超时".into())),
         ];
