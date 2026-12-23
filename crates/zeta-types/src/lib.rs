@@ -12,6 +12,8 @@ pub use theme::{Rgba, TabPickerLayout, ThemeConfig};
 pub use types::*;
 
 #[cfg(feature = "config")]
+mod asset_paths;
+#[cfg(feature = "config")]
 pub mod config;
 #[cfg(feature = "config")]
 pub mod models;

@@ -5,24 +5,14 @@ use zeta_frontend::popup::voice::{BARS, Part};
 const ICON: f64 = 16.0;
 const WAVE: f64 = (BARS * 4 - 2) as f64;
 pub(super) trait DrawPart {
-    fn layout(&self, cr: &Context, theme: &ThemeConfig, reference: bool) -> pango::Layout;
+    fn layout(&self, cr: &Context, theme: &ThemeConfig, reference: bool) -> Layout;
     fn width(&self, cr: &Context, theme: &ThemeConfig) -> f64;
     fn draw(&self, cr: &Context, theme: &ThemeConfig, x: f64, cy: f64) -> Result<f64>;
 }
 impl DrawPart for Part {
-    fn layout(&self, cr: &Context, theme: &ThemeConfig, reference: bool) -> pango::Layout {
+    fn layout(&self, cr: &Context, theme: &ThemeConfig, reference: bool) -> Layout {
         if let Self::Preview(text) = self {
-            let lay = make_layout(
-                cr,
-                &theme.font_family,
-                theme.font_size,
-                pango::Weight::Normal,
-                text,
-            );
-            lay.set_single_paragraph_mode(true);
-            lay.set_ellipsize(pango::EllipsizeMode::Start);
-            lay.set_width(288 * pango::SCALE);
-            return lay;
+            return backend::preview(cr, &theme.font_family, theme.font_size, text, 288);
         }
         let text = match self {
             Self::Timer(_, _) if reference => "−88:88".into(),
@@ -30,17 +20,7 @@ impl DrawPart for Part {
             Self::Timer(seconds, _) => format!("{:02}:{:02}", seconds / 60, seconds % 60),
             _ => unreachable!(),
         };
-        let lay = make_layout(
-            cr,
-            &theme.font_family,
-            theme.badge_font_size,
-            pango::Weight::Medium,
-            &text,
-        );
-        let attrs = pango::AttrList::new();
-        attrs.insert(pango::AttrFontFeatures::new("tnum"));
-        lay.set_attributes(Some(&attrs));
-        lay
+        backend::timer(cr, &theme.font_family, theme.badge_font_size, &text)
     }
 
     fn width(&self, cr: &Context, theme: &ThemeConfig) -> f64 {
@@ -56,8 +36,7 @@ impl DrawPart for Part {
     fn draw(&self, cr: &Context, theme: &ThemeConfig, x: f64, cy: f64) -> Result<f64> {
         let width = self.width(cr, theme);
         cr.save()?;
-        cr.set_line_cap(LineCap::Round);
-        cr.set_line_join(LineJoin::Round);
+        round_stroke(cr);
         cr.set_line_width(1.5);
         match self {
             Self::Meter(levels) => {
@@ -136,7 +115,7 @@ mod tests {
                     });
                     let (w, h, pw, ph, bytes) =
                         render_capsule_argb(&theme, &content, scale).unwrap();
-                    assert!(bytes.chunks_exact(4).any(|px| px[3] > 200));
+                    assert!(bytes.as_chunks::<4>().0.iter().any(|px| px[3] > 200));
                     ((w, h, pw, ph), bytes)
                 };
                 let (size, initial) = render(0, 12, false);

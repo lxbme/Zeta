@@ -7,6 +7,7 @@ members = [
     "crates/zeta-platform",
     "crates/zeta-assets",
     "platforms/linux",
+    "platforms/windows",
     "crates/zeta-core",
     "crates/zeta-protocol",
     "crates/zeta-client",
@@ -16,6 +17,8 @@ members = [
     "crates/zeta-daemon",
     "crates/zeta-cli",
     "frontends/zeta-wayland",
+    "frontends/zeta-tsf",
+    "frontends/zeta-capsule",
 ]
 
 [workspace.package]

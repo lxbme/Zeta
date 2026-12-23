@@ -338,10 +338,10 @@ export function ModelsView({
                     : "未安装"
               }
             >
-              {models?.server_bin_found ? (
+              {models?.server_bin_found && models.sidecar_state !== "error" ? (
                 <span className="flex items-center gap-1.5 text-[12px] text-[#a1a1aa]">
                   <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
-                  已就绪
+                  已安装
                 </span>
               ) : (
                 <Button
@@ -354,7 +354,7 @@ export function ModelsView({
                   ) : (
                     <Download className="h-3 w-3" />
                   )}
-                  安装运行时
+                  {models?.server_bin_found ? "重新安装" : "安装运行时"}
                 </Button>
               )}
             </SettingsRow>
