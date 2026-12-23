@@ -296,12 +296,18 @@ export function App() {
   }, [refreshCore, loadThemeAndLexicon]);
 
   useEffect(() => {
-    if (models?.active_download?.status !== "downloading") return;
+    if (models?.active_download?.status !== "downloading" && models?.sidecar_state !== "starting") return;
+    let cancelled = false;
     const id = window.setInterval(() => {
-      void api.getModels().then(setModels).catch(() => {});
+      void api.getModels().then((next) => {
+        if (!cancelled) setModels(next);
+      }).catch(() => {});
     }, 900);
-    return () => window.clearInterval(id);
-  }, [models?.active_download?.status]);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, [models?.active_download?.status, models?.sidecar_state]);
 
   useEffect(() => {
     const task = assets?.active_task;

@@ -1,6 +1,8 @@
 //! Managed downloads shared by the Control Center and CLI. Engine activation
 //! stays with the caller, which owns the process-global librime instance.
 mod dictionary;
+#[cfg(any(windows, test))]
+mod windows_runtime;
 pub use dictionary::{ActiveRime, PreparedRime};
 use sha2::{Digest, Sha256};
 use std::path::{Component, Path, PathBuf};
@@ -23,6 +25,28 @@ const LLAMA_CPP_RELEASE_BY_TAG_API: &str =
     "https://api.github.com/repos/ggml-org/llama.cpp/releases/tags";
 const LLAMA_CPP_RELEASES_LIST_API: &str =
     "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=20";
+
+struct RuntimeArchive {
+    name: String,
+    url: String,
+    sha256: Option<String>,
+}
+
+impl RuntimeArchive {
+    fn selected<'a>(
+        (name, url): (String, String),
+        assets: impl IntoIterator<Item = &'a serde_json::Value>,
+    ) -> Self {
+        let sha256 = assets
+            .into_iter()
+            .find(|a| a["browser_download_url"] == url && a["name"] == name)
+            .and_then(|a| a["digest"].as_str())
+            .and_then(|s| s.strip_prefix("sha256:"))
+            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(str::to_ascii_lowercase);
+        Self { name, url, sha256 }
+    }
+}
 
 pub struct ManagedAssetInstaller {
     http: reqwest::Client,
@@ -125,6 +149,7 @@ impl ManagedAssetInstaller {
     pub async fn start_llama_runtime_install(
         self: &Arc<Self>,
         backend: RuntimeBackend,
+        installed: impl Future<Output = ()> + Send + 'static,
     ) -> Result<String> {
         self.claim_task(
             AssetInstallKind::LlamaRuntime,
@@ -136,12 +161,24 @@ impl ManagedAssetInstaller {
         let detail = runtime_dir.display().to_string();
         let me = self.clone();
         tokio::spawn(async move {
-            let res = me.run_llama_runtime_install(backend, &runtime_dir).await;
-            if let Err(e) = res {
-                let err = format!("{e:#}");
-                tracing::warn!(error = %err, "llama.cpp runtime install failed");
-                me.update_task("failed", "llama-server 运行时安装失败", 0, 0, Some(err))
+            match me.run_llama_runtime_install(backend, &runtime_dir).await {
+                Ok(asset) => {
+                    installed.await;
+                    me.update_task(
+                        "completed",
+                        format!("llama-server ({asset}) 已安装就绪"),
+                        1,
+                        1,
+                        None,
+                    )
                     .await;
+                }
+                Err(e) => {
+                    let err = format!("{e:#}");
+                    tracing::warn!(error = %err, "llama.cpp runtime install failed");
+                    me.update_task("failed", "llama-server 运行时安装失败", 0, 0, Some(err))
+                        .await;
+                }
             }
         });
         Ok(detail)
@@ -151,9 +188,13 @@ impl ManagedAssetInstaller {
         &self,
         backend: RuntimeBackend,
         runtime_dir: &Path,
-    ) -> Result<()> {
+    ) -> Result<String> {
         let effective_backend = resolve_runtime_backend(backend);
-        let (asset_name, download_url) = self
+        let RuntimeArchive {
+            name: asset_name,
+            url: download_url,
+            sha256,
+        } = self
             .resolve_llama_release_asset(
                 std::env::consts::OS,
                 std::env::consts::ARCH,
@@ -161,10 +202,20 @@ impl ManagedAssetInstaller {
             )
             .await?;
 
-        if let Some(parent) = runtime_dir.parent() {
-            tokio::fs::create_dir_all(parent).await?;
+        if cfg!(windows) && sha256.is_none() {
+            bail!("GitHub 未提供 {asset_name} 的 SHA-256，无法验证运行时");
         }
-        let archive_path = runtime_dir.with_extension("archive.part");
+        let parent = runtime_dir
+            .parent()
+            .context("missing runtime parent directory")?;
+        tokio::fs::create_dir_all(parent)
+            .await
+            .with_context(|| format!("无法创建运行时目录 {}", parent.display()))?;
+        let scratch = tempfile::Builder::new()
+            .prefix(".install-")
+            .tempdir_in(parent)
+            .with_context(|| format!("无法写入运行时目录 {}", parent.display()))?;
+        let archive_path = scratch.path().join("llama.archive.part");
         let urls = [
             download_url.clone(),
             format!("https://ghfast.top/{download_url}"),
@@ -174,7 +225,7 @@ impl ManagedAssetInstaller {
             &url_refs,
             &archive_path,
             &format!("正在下载 {asset_name}..."),
-            None,
+            sha256.as_deref(),
         )
         .await?;
 
@@ -187,8 +238,7 @@ impl ManagedAssetInstaller {
         )
         .await;
 
-        let staging_dir = runtime_dir.with_extension("staging");
-        let _ = tokio::fs::remove_dir_all(&staging_dir).await;
+        let staging_dir = scratch.path().join("llama");
         let archive_clone = archive_path.clone();
         let staging_clone = staging_dir.clone();
         let is_zip = asset_name.ends_with(".zip");
@@ -213,6 +263,10 @@ impl ManagedAssetInstaller {
             .and_then(|p| p.parent().map(Path::to_path_buf))
             .with_context(|| format!("extracted archive did not contain {exe_name}"))?;
 
+        #[cfg(windows)]
+        self.prepare_windows_runtime(&bin_parent, scratch.path())
+            .await?;
+
         let backup_dir = runtime_dir.with_extension("old");
         let _ = tokio::fs::remove_dir_all(&backup_dir).await;
         if runtime_dir.exists() {
@@ -225,7 +279,6 @@ impl ManagedAssetInstaller {
             return Err(e.into());
         }
         let _ = tokio::fs::remove_dir_all(&backup_dir).await;
-        let _ = tokio::fs::remove_dir_all(&staging_dir).await;
 
         #[cfg(unix)]
         {
@@ -238,16 +291,8 @@ impl ManagedAssetInstaller {
             }
         }
 
-        self.update_task(
-            "completed",
-            format!("llama-server ({asset_name}) 已安装就绪"),
-            1,
-            1,
-            None,
-        )
-        .await;
         tracing::info!(dir = %runtime_dir.display(), asset = %asset_name, "installed prebuilt llama-server runtime");
-        Ok(())
+        Ok(asset_name)
     }
 
     async fn download_with_fallback(
@@ -312,7 +357,7 @@ impl ManagedAssetInstaller {
         os: &str,
         arch: &str,
         backend: RuntimeBackend,
-    ) -> Result<(String, String)> {
+    ) -> Result<RuntimeArchive> {
         self.resolve_llama_release_asset_with_endpoints(
             LLAMA_CPP_LATEST_RELEASE_API,
             LLAMA_CPP_RELEASE_BY_TAG_API,
@@ -332,7 +377,7 @@ impl ManagedAssetInstaller {
         os: &str,
         arch: &str,
         backend: RuntimeBackend,
-    ) -> Result<(String, String)> {
+    ) -> Result<RuntimeArchive> {
         let mut latest_err: Option<anyhow::Error> = None;
 
         // 1. Try `/releases/latest` first:
@@ -343,7 +388,7 @@ impl ManagedAssetInstaller {
             Ok(release) => {
                 if let Some(assets) = release.get("assets").and_then(|v| v.as_array()) {
                     if let Some(hit) = select_llama_release_asset(assets, os, arch, backend) {
-                        return Ok(hit);
+                        return Ok(RuntimeArchive::selected(hit, assets));
                     }
 
                     if let Some(tag_asset_url) = find_nightly_tag_asset_url(assets) {
@@ -371,7 +416,10 @@ impl ManagedAssetInstaller {
                                                 asset = %hit.0,
                                                 "resolved llama.cpp prebuilt asset via nightly-tag.txt"
                                             );
-                                            return Ok(hit);
+                                            return Ok(RuntimeArchive::selected(
+                                                hit,
+                                                tagged_assets,
+                                            ));
                                         }
                                     }
                                     Err(e) => {
@@ -428,7 +476,11 @@ impl ManagedAssetInstaller {
                 asset = %name,
                 "resolved llama.cpp prebuilt asset from recent releases list"
             );
-            return Ok((name, url));
+            let assets = releases
+                .iter()
+                .filter_map(|r| r["assets"].as_array())
+                .flatten();
+            return Ok(RuntimeArchive::selected((name, url), assets));
         }
 
         bail!("no matching llama.cpp prebuilt asset found for {os}/{arch} ({backend:?})")
@@ -950,7 +1002,7 @@ mod tests {
         .await;
 
         let installer = ManagedAssetInstaller::new();
-        let (name, url) = installer
+        let RuntimeArchive { name, url, .. } = installer
             .resolve_llama_release_asset_with_endpoints(
                 &format!("{base}/releases/latest"),
                 &format!("{base}/releases/tags"),
@@ -1016,7 +1068,7 @@ mod tests {
         .await;
 
         let installer = ManagedAssetInstaller::new();
-        let (name, url) = installer
+        let RuntimeArchive { name, url, .. } = installer
             .resolve_llama_release_asset_with_endpoints(
                 &format!("{base}/releases/latest"),
                 &format!("{base}/releases/tags"),
@@ -1047,8 +1099,14 @@ mod tests {
                         "prerelease": false,
                         "assets": [
                             {
+                                "name": "other.zip",
+                                "browser_download_url": "https://example.com/other.zip",
+                                "digest": format!("sha256:{}", "a".repeat(64))
+                            },
+                            {
                                 "name": "llama-b5000-bin-ubuntu-vulkan-x64.tar.gz",
-                                "browser_download_url": "https://example.com/b5000-vulkan.tar.gz"
+                                "browser_download_url": "https://example.com/b5000-vulkan.tar.gz",
+                                "digest": format!("sha256:{}", "B".repeat(64))
                             }
                         ]
                     })
@@ -1060,7 +1118,7 @@ mod tests {
         .await;
 
         let installer = ManagedAssetInstaller::new();
-        let (name, url) = installer
+        let RuntimeArchive { name, url, sha256 } = installer
             .resolve_llama_release_asset_with_endpoints(
                 &format!("{base}/releases/latest"),
                 &format!("{base}/releases/tags"),
@@ -1074,6 +1132,7 @@ mod tests {
 
         assert_eq!(name, "llama-b5000-bin-ubuntu-vulkan-x64.tar.gz");
         assert_eq!(url, "https://example.com/b5000-vulkan.tar.gz");
+        assert_eq!(sha256, Some("b".repeat(64)));
         handle.abort();
     }
 
@@ -1081,7 +1140,11 @@ mod tests {
     #[ignore = "hits live GitHub API and downloads prebuilt llama.cpp runtime"]
     async fn live_installs_llama_cpp_runtime_from_github() {
         let installer = ManagedAssetInstaller::new();
-        let (asset_name, download_url) = installer
+        let RuntimeArchive {
+            name: asset_name,
+            url: download_url,
+            ..
+        } = installer
             .resolve_llama_release_asset(
                 std::env::consts::OS,
                 std::env::consts::ARCH,

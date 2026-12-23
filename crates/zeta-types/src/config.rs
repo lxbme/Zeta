@@ -5,6 +5,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 pub use crate::KeyCombo;
+use crate::asset_paths;
 use crate::models::ManagedLocalConfig;
 #[cfg(test)]
 use crate::types::{KeyEvent, KeyModifiers, keysym};
@@ -106,20 +107,17 @@ impl Default for GeneralConfig {
 }
 
 pub fn default_rime_ice_dir() -> PathBuf {
-    if let Some(data_dir) = dirs::data_local_dir() {
-        return data_dir.join("zeta").join("rime-ice");
-    }
-    std::env::temp_dir().join("zeta-rime-ice")
+    asset_paths::destination("rime-ice", "zeta-rime-ice")
 }
 
 /// Auto-detects the best installed Rime dictionary directory and schema:
-/// 1. Zeta-managed `~/.local/share/zeta/rime-ice` (`rime_ice`)
+/// 1. Zeta-managed dictionary (`rime_ice`)
 /// 2. System `/usr/share/rime-data` (`rime_ice` if installed, else `pinyin_simp`)
 /// 3. Fallback default path (`pinyin_simp`)
 pub fn auto_detect_rime_assets() -> (PathBuf, String) {
-    let user_ice = default_rime_ice_dir();
-    if user_ice.join("rime_ice.schema.yaml").exists() {
-        return (user_ice, "rime_ice".to_string());
+    let ice = asset_paths::existing_or_default(default_rime_ice_dir().join("rime_ice.schema.yaml"));
+    if ice.is_file() {
+        return (ice.parent().unwrap().to_owned(), "rime_ice".to_string());
     }
     let sys_dir = default_rime_shared_data_dir();
     if sys_dir.join("rime_ice.schema.yaml").exists() {
@@ -138,10 +136,14 @@ fn default_rime_shared_data_dir() -> PathBuf {
     }
     #[cfg(windows)]
     {
-        if let Some(data_dir) = dirs::data_local_dir() {
-            return data_dir.join("zeta").join("rime-data");
+        let dir = asset_paths::destination("rime-data", "zeta-rime-data");
+        if !dir.is_dir()
+            && let Some(old) = asset_paths::data_dir().map(|data| data.join("rime-data"))
+            && old.is_dir()
+        {
+            return old;
         }
-        std::env::temp_dir().join("zeta-rime-data")
+        dir
     }
 }
 
@@ -448,9 +450,34 @@ impl ZetaConfig {
     }
 
     pub fn load_or_default(path: Option<&Path>) -> Result<Self> {
-        let config: Self = read_settings(path)?;
+        let mut config: Self = read_settings(path)?;
+        if let Some(root) = asset_paths::install_dir() {
+            config.visit_asset_paths(|path| {
+                if asset_paths::managed_relative(path) {
+                    *path = root.join(&*path);
+                }
+            });
+        }
         config.validate()?;
         Ok(config)
+    }
+
+    // Resolve managed relative paths against the install directory even when
+    // launched from a shortcut, a different working directory or another drive.
+    fn visit_asset_paths(&mut self, visit: impl Fn(&mut PathBuf)) {
+        let general = &mut self.general;
+        let local = &mut self.llm.managed_local;
+        for path in [
+            Some(&mut general.rime_shared_data_dir),
+            general.rime_user_data_dir.as_mut(),
+            local.model_path.as_mut(),
+            local.server_bin.as_mut(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            visit(path);
+        }
     }
 
     /// Validates shortcut syntax and profile references before applying or hot-reloading.
@@ -526,7 +553,20 @@ impl ZetaConfig {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("creating config dir {}", parent.display()))?;
         }
-        let body = toml::to_string_pretty(self).context("serializing ZetaConfig to TOML")?;
+        let body = if let Some(root) = asset_paths::install_dir() {
+            let mut portable = self.clone();
+            portable.visit_asset_paths(|path| {
+                if let Ok(relative) = path.strip_prefix(&root)
+                    && asset_paths::managed_relative(relative)
+                {
+                    *path = relative.to_owned();
+                }
+            });
+            toml::to_string_pretty(&portable)
+        } else {
+            toml::to_string_pretty(self)
+        }
+        .context("serializing ZetaConfig to TOML")?;
         // The configuration may include API keys. Create it private from the first byte.
         use std::io::Write;
         let dir = path

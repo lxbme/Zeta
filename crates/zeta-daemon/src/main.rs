@@ -19,7 +19,7 @@ use zeta_core::{
     EngineAction, EnglishLexicon, KeyEvent, LlmProfile, LlmStrategy, MemoryStore,
     PinyinEngine, SemanticApplyMode, TabPickerLayout, TelemetryStore, ThemeConfig,
     WindowInfo,
-    ZetaConfig, ZetaEngine, builtin_model_catalog, default_models_dir, detect_system_ram_gb,
+    ZetaConfig, ZetaEngine, builtin_model_catalog,
     find_llama_server_bin, keysym,
 };
 use zeta_llm::{LlmClient, LlmError};
@@ -204,18 +204,38 @@ impl DaemonState {
         Arc::new(LlmClient::new(llm_cfg))
     }
 
+    // A download can finish after the user changes profiles. Re-read the live
+    // config before starting a server, without resetting input sessions.
+    async fn refresh_managed_model(self: Arc<Self>) {
+        let _change = self.config_changes.lock().await;
+        let config = self.runtime.read().await.config.clone();
+        if config.llm.active_profile == "managed_local" {
+            let llm = self.build_llm_client(&config).await;
+            self.runtime.write().await.llm = llm;
+        }
+    }
+
     async fn models_overview(&self) -> ModelsOverviewDto {
         let cfg = self.runtime.read().await.config.clone();
         let ml = &cfg.llm.managed_local;
-        let models_dir = default_models_dir();
         let bin = find_llama_server_bin(ml);
         let (sidecar_state, sidecar_port, sidecar_error) = self.sidecar.status().await;
         let active_download = self.sidecar.active_download().await;
 
-        let models = builtin_model_catalog()
+        let system_ram_gb = platform::detect_system_ram_gb();
+        let mut catalog = builtin_model_catalog();
+        if system_ram_gb > 0 && catalog.iter().any(|m| m.recommended && m.min_ram_gb > system_ram_gb) {
+            for entry in &mut catalog {
+                entry.recommended = false;
+            }
+            if let Some(entry) = catalog.iter_mut().find(|m| m.min_ram_gb <= system_ram_gb) {
+                entry.recommended = true;
+            }
+        }
+        let models = catalog
             .into_iter()
             .map(|entry| {
-                let p = models_dir.join(&entry.filename);
+                let p = zeta_core::models::catalog_model_path(&entry);
                 let meta = std::fs::metadata(&p).ok();
                 let installed = meta.as_ref().is_some_and(|m| m.len() > 1_000_000);
                 let file_size_bytes = meta.map(|m| m.len()).unwrap_or(0);
@@ -270,7 +290,7 @@ impl DaemonState {
         let sv = &cfg.llm.semantic_verifier;
         ModelsOverviewDto {
             active_profile: cfg.llm.active_profile.clone(),
-            system_ram_gb: detect_system_ram_gb(),
+            system_ram_gb,
             mirror: ml.mirror,
             server_bin_found: bin.is_some(),
             server_bin_path: bin.map(|p| p.display().to_string()),
@@ -1389,7 +1409,11 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
         },
         DaemonRequest::DownloadModel { model_id, mirror } => {
             let m = mirror.unwrap_or(state.runtime.read().await.config.llm.managed_local.mirror);
-            match state.sidecar.start_download(&model_id, m).await {
+            match state
+                .sidecar
+                .start_download(&model_id, m, state.clone().refresh_managed_model())
+                .await
+            {
                 Ok(url) => DaemonResponse::DownloadStarted { model_id, url },
                 Err(e) => DaemonResponse::Error {
                     message: format!("starting download failed: {e:#}"),
@@ -1472,7 +1496,10 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
         DaemonRequest::InstallLlamaRuntime { backend } => {
             match state
                 .assets
-                .start_llama_runtime_install(backend.unwrap_or(RuntimeBackend::Auto))
+                .start_llama_runtime_install(
+                    backend.unwrap_or(RuntimeBackend::Auto),
+                    state.clone().refresh_managed_model(),
+                )
                 .await
             {
                 Ok(detail) => DaemonResponse::AssetTaskStarted {

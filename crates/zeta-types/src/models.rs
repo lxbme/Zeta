@@ -1,3 +1,4 @@
+use crate::asset_paths;
 use std::path::{Path, PathBuf};
 
 pub use crate::{DownloadMirror, ModelCatalogEntry};
@@ -69,10 +70,10 @@ pub fn builtin_model_catalog() -> Vec<ModelCatalogEntry> {
             id: "qwen2.5-0.5b-q4".into(),
             display_name: "Qwen2.5 0.5B Instruct (Q4_K_M)".into(),
             filename: "qwen2.5-0.5b-instruct-q4_k_m.gguf".into(),
-            size_mb: 398,
+            size_mb: 469,
             min_ram_gb: 4,
             tier: "ultra_lite".into(),
-            description: "极速：超低延迟纯 CPU 兜底模型，体积 <400MB".into(),
+            description: "轻量的纯 CPU 备选模型".into(),
             hf_repo: "Qwen/Qwen2.5-0.5B-Instruct-GGUF".into(),
             hf_file: "qwen2.5-0.5b-instruct-q4_k_m.gguf".into(),
             recommended: false,
@@ -81,17 +82,16 @@ pub fn builtin_model_catalog() -> Vec<ModelCatalogEntry> {
 }
 
 pub fn default_models_dir() -> PathBuf {
-    if let Some(data) = dirs::data_local_dir() {
-        return data.join("zeta").join("models");
-    }
-    std::env::temp_dir().join("zeta-models")
+    asset_paths::destination("models", "zeta-models")
 }
 
 pub fn default_llama_runtime_dir() -> PathBuf {
-    if let Some(data) = dirs::data_local_dir() {
-        return data.join("zeta").join("runtime").join("llama.cpp");
-    }
-    std::env::temp_dir().join("zeta-llama-runtime")
+    asset_paths::destination("runtime/llama.cpp", "zeta-llama-runtime")
+}
+
+/// Shared by the model catalog and the process that actually loads the GGUF.
+pub fn catalog_model_path(entry: &ModelCatalogEntry) -> PathBuf {
+    asset_paths::existing_or_default(default_models_dir().join(&entry.filename))
 }
 
 pub fn resolve_model_file(cfg: &ManagedLocalConfig) -> Option<PathBuf> {
@@ -101,7 +101,7 @@ pub fn resolve_model_file(cfg: &ManagedLocalConfig) -> Option<PathBuf> {
     let entry = builtin_model_catalog()
         .into_iter()
         .find(|m| m.id == cfg.model_id)?;
-    Some(default_models_dir().join(entry.filename))
+    Some(catalog_model_path(&entry))
 }
 
 /// Locates `llama-server` binary from explicit config, `~/.local/share/zeta/bin`, `~/.local/bin`, or `PATH`.
@@ -120,7 +120,9 @@ pub fn find_llama_server_bin(cfg: &ManagedLocalConfig) -> Option<PathBuf> {
 
     let mut candidates: Vec<PathBuf> = Vec::new();
     // 1. Zeta-managed prebuilt runtime directory (~/.local/share/zeta/runtime/llama.cpp/)
-    candidates.push(default_llama_runtime_dir().join(exe_name));
+    candidates.push(asset_paths::existing_or_default(
+        default_llama_runtime_dir().join(exe_name),
+    ));
     // 2. Legacy/custom local sidecar bin dir (~/.local/share/zeta/bin/)
     if let Some(data) = dirs::data_local_dir() {
         candidates.push(data.join("zeta").join("bin").join(exe_name));
@@ -172,6 +174,51 @@ pub fn detect_system_ram_gb() -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn managed_downloads_follow_the_executable_and_not_the_working_directory() {
+        let exe = std::env::current_exe().unwrap();
+        let root = exe.parent().unwrap();
+        assert_eq!(default_models_dir(), root.join("models"));
+        assert_eq!(default_llama_runtime_dir(), root.join("runtime/llama.cpp"));
+        assert_eq!(crate::config::default_rime_ice_dir(), root.join("rime-ice"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn saving_a_managed_dictionary_does_not_pin_the_drive_letter() {
+        use crate::ZetaConfig;
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("settings.toml");
+        let exe = std::env::current_exe().unwrap();
+        let bundle = exe.parent().unwrap().join("rime-ice/versions/bundle-test");
+        let mut cfg = ZetaConfig::default();
+        cfg.general.rime_shared_data_dir = bundle.join("shared");
+        cfg.general.rime_user_data_dir = Some(bundle.join("user"));
+        cfg.llm.managed_local.model_path = Some(tmp.path().join("external.gguf"));
+        cfg.llm.managed_local.server_bin =
+            Some(default_llama_runtime_dir().join("llama-server.exe"));
+        cfg.save_to(&file).unwrap();
+        let raw: ZetaConfig = toml::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert!(raw.general.rime_shared_data_dir.is_relative());
+        assert!(raw.general.rime_user_data_dir.unwrap().is_relative());
+        assert_eq!(
+            raw.llm.managed_local.server_bin.unwrap(),
+            Path::new("runtime/llama.cpp/llama-server.exe")
+        );
+        let loaded = ZetaConfig::load_or_default(Some(&file)).unwrap();
+        assert_eq!(loaded.general.rime_shared_data_dir, bundle.join("shared"));
+        assert_eq!(loaded.resolved_rime_user_dir(), bundle.join("user"));
+        assert_eq!(
+            loaded.llm.managed_local.server_bin,
+            cfg.llm.managed_local.server_bin
+        );
+        assert_eq!(
+            loaded.llm.managed_local.model_path,
+            cfg.llm.managed_local.model_path
+        );
+    }
 
     #[test]
     fn catalog_builds_mirror_and_hf_urls() {

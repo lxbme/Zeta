@@ -29,6 +29,7 @@ pub struct ManagedLlamaSidecar {
     inner: Mutex<SidecarInner>,
     download: Mutex<Option<DownloadProgressDto>>,
     http: Client,
+    health: Client,
 }
 
 impl ManagedLlamaSidecar {
@@ -47,6 +48,12 @@ impl ManagedLlamaSidecar {
                 .timeout(Duration::from_secs(300))
                 .build()
                 .expect("reqwest client"),
+            health: Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_millis(300))
+                .build()
+                .expect("loopback health client"),
         }
     }
 
@@ -70,10 +77,7 @@ impl ManagedLlamaSidecar {
         let Some(bin) = find_llama_server_bin(cfg) else {
             let mut g = self.inner.lock().await;
             g.state = SidecarState::MissingBinary;
-            g.last_error = Some(
-                "llama-server binary not found (install llama.cpp or place llama-server in ~/.local/share/zeta/bin/)"
-                    .into(),
-            );
+            g.last_error = Some("未找到 llama-server，请先安装运行时。".into());
             return None;
         };
         let Some(model_path) = resolve_model_file(cfg) else {
@@ -82,13 +86,10 @@ impl ManagedLlamaSidecar {
             g.last_error = Some(format!("unknown catalog model '{}'", cfg.model_id));
             return None;
         };
-        if !model_path.exists() {
+        if !model_path.is_file() {
             let mut g = self.inner.lock().await;
             g.state = SidecarState::MissingModel;
-            g.last_error = Some(format!(
-                "GGUF model not downloaded yet ({})",
-                model_path.display()
-            ));
+            g.last_error = Some(format!("请下载或选择已安装的模型（{}）。", cfg.model_id));
             return None;
         }
 
@@ -98,11 +99,13 @@ impl ManagedLlamaSidecar {
             let same_model = g.active_model_path.as_deref() == Some(model_path.as_path());
             let existing_port = g.port;
             if let Some(mut child) = g.child.take() {
-                if matches!(child.try_wait(), Ok(None)) && same_model && existing_port.is_some() {
+                if matches!(child.try_wait(), Ok(None))
+                    && same_model
+                    && let Some(port) = existing_port
+                {
                     g.child = Some(child);
                     g.last_used = Instant::now();
-                    g.state = SidecarState::Running;
-                    return Some(make_sidecar_profile(existing_port.unwrap(), &cfg.model_id));
+                    return Some(make_sidecar_profile(port, &cfg.model_id));
                 }
                 let _ = child.kill().await;
                 g.port = None;
@@ -144,6 +147,7 @@ impl ManagedLlamaSidecar {
             }
             #[cfg(windows)]
             {
+                cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
                 let mut val = bin_dir.as_os_str().to_os_string();
                 if let Some(existing) = std::env::var_os("PATH") {
                     if !existing.is_empty() {
@@ -183,7 +187,7 @@ impl ManagedLlamaSidecar {
                     g.port = Some(port);
                     g.active_model_path = Some(model_path);
                     g.last_used = Instant::now();
-                    g.state = SidecarState::Running;
+                    g.state = SidecarState::Starting;
                     g.last_error = None;
                 }
                 Some(make_sidecar_profile(port, &cfg.model_id))
@@ -236,12 +240,34 @@ impl ManagedLlamaSidecar {
 
     pub async fn status(&self) -> (SidecarState, Option<u16>, Option<String>) {
         let mut g = self.inner.lock().await;
-        if let Some(ref mut child) = g.child {
-            if let Ok(Some(exit)) = child.try_wait() {
-                g.child = None;
-                g.port = None;
-                g.state = SidecarState::Error;
-                g.last_error = Some(format!("llama-server exited unexpectedly ({exit})"));
+        if let Some(child) = &mut g.child
+            && let Ok(Some(exit)) = child.try_wait()
+        {
+            g.child = None;
+            g.port = None;
+            g.state = SidecarState::Error;
+            g.last_error = Some(format!("llama-server 意外退出（{exit}）"));
+        }
+        // Loading the model can take seconds. Never block input or profile changes
+        // on the probe, and discard results for a replaced child.
+        if g.state == SidecarState::Starting
+            && let Some(port) = g.port
+        {
+            let pid = g.child.as_ref().and_then(Child::id);
+            drop(g);
+            let ready = self
+                .health
+                .get(format!("http://127.0.0.1:{port}/health"))
+                .send()
+                .await
+                .is_ok_and(|res| res.status().is_success());
+            g = self.inner.lock().await;
+            if ready
+                && g.state == SidecarState::Starting
+                && g.port == Some(port)
+                && g.child.as_ref().and_then(Child::id) == pid
+            {
+                g.state = SidecarState::Running;
             }
         }
         (g.state, g.port, g.last_error.clone())
@@ -257,20 +283,12 @@ impl ManagedLlamaSidecar {
         self: &Arc<Self>,
         model_id: &str,
         mirror: DownloadMirror,
+        installed: impl Future<Output = ()> + Send + 'static,
     ) -> anyhow::Result<String> {
         let entry = builtin_model_catalog()
             .into_iter()
             .find(|m| m.id == model_id)
             .ok_or_else(|| anyhow::anyhow!("unknown model_id '{model_id}'"))?;
-
-        {
-            let guard = self.download.lock().await;
-            if let Some(ref cur) = *guard {
-                if cur.status == "downloading" {
-                    anyhow::bail!("a download is already in progress ({})", cur.model_id);
-                }
-            }
-        }
 
         let url = entry.download_url(mirror);
         let dest_dir = default_models_dir();
@@ -280,6 +298,11 @@ impl ManagedLlamaSidecar {
 
         {
             let mut guard = self.download.lock().await;
+            if let Some(cur) = &*guard
+                && cur.status == "downloading"
+            {
+                anyhow::bail!("a download is already in progress ({})", cur.model_id);
+            }
             *guard = Some(DownloadProgressDto {
                 model_id: entry.id.clone(),
                 downloaded_bytes: 0,
@@ -303,6 +326,11 @@ impl ManagedLlamaSidecar {
                     dp.error = Some(format!("{e:#}"));
                 }
                 tracing::warn!(model = %mid, error = %e, "GGUF model download failed");
+            } else {
+                installed.await;
+                if let Some(dp) = me.download.lock().await.as_mut() {
+                    dp.status = "completed".into();
+                }
             }
         });
 
@@ -359,7 +387,6 @@ impl ManagedLlamaSidecar {
         if let Some(ref mut dp) = *guard {
             dp.downloaded_bytes = downloaded;
             dp.total_bytes = downloaded;
-            dp.status = "completed".into();
             dp.error = None;
         }
         tracing::info!(model = %model_id, path = %final_path.display(), bytes = downloaded, "completed GGUF model download");
@@ -387,6 +414,45 @@ fn pick_free_local_port() -> Option<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_live_process_is_starting_until_its_health_check_succeeds() {
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::AsyncReadExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("server");
+        std::fs::write(&bin, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let cfg = ManagedLocalConfig {
+            server_bin: Some(bin.clone()),
+            model_path: Some(bin),
+            port,
+            ..Default::default()
+        };
+        let sc = ManagedLlamaSidecar::new();
+        let server = tokio::spawn(async move {
+            for code in ["503 Service Unavailable", "200 OK"] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0; 1024];
+                let n = stream.read(&mut buf).await.unwrap();
+                assert!(buf[..n].starts_with(b"GET /health "));
+                let reply =
+                    format!("HTTP/1.1 {code}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                stream.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        sc.ensure_running(&cfg).await.unwrap();
+        assert_eq!(sc.status().await.0, SidecarState::Starting);
+        sc.ensure_running(&cfg).await.unwrap();
+        assert_eq!(sc.status().await.0, SidecarState::Running);
+        server.await.unwrap();
+        sc.stop().await;
+        assert_eq!(sc.status().await.0, SidecarState::Stopped);
+    }
 
     #[tokio::test]
     async fn sidecar_disabled_stays_stopped_and_missing_binary_reports_cleanly() {
