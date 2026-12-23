@@ -143,6 +143,17 @@ impl RimePinyinEngine {
         Self::open(shared_data_dir, user_data_dir, schema_id, false)
     }
 
+    pub fn learning_tables_ready(user: &Path) -> bool {
+        let build = user.join("build");
+        [
+            "rime_ice.schema.yaml",
+            "rime_ice.prism.bin",
+            "rime_ice.table.bin",
+        ]
+        .iter()
+        .all(|file| build.join(file).is_file())
+    }
+
     /// Use only deployed assets and a private, initially empty UserDB.
     /// The caller must replay persisted words after each startup.
     pub fn new_with_learning(
@@ -169,14 +180,7 @@ impl RimePinyinEngine {
         let staging = user_data_dir.join("build");
         let profile = if learning {
             anyhow::ensure!(
-                schema_id == "rime_ice"
-                    && [
-                        "rime_ice.schema.yaml",
-                        "rime_ice.prism.bin",
-                        "rime_ice.table.bin"
-                    ]
-                    .iter()
-                    .all(|file| staging.join(file).is_file()),
+                schema_id == "rime_ice" && Self::learning_tables_ready(user_data_dir),
                 "word learning requires a deployed rime_ice schema"
             );
             Some(learning::private_profile()?)
@@ -241,7 +245,9 @@ impl RimePinyinEngine {
         // librime can report a selected schema even when its table failed to
         // load. Check the same decoder used for typing before reporting ready.
         if matches!(schema_id, "rime_ice" | "pinyin_simp")
-            && !query_raw(&session, "nihao", 16).iter().any(|item| has_cjk(&item.text))
+            && !query_raw(&session, "nihao", 16)
+                .iter()
+                .any(|item| has_cjk(&item.text))
         {
             unsafe { zeta_rime_shutdown(session.id) };
             bail!("Rime schema {schema_id} did not return Chinese candidates");
@@ -271,7 +277,9 @@ impl RimePinyinEngine {
 
     /// Inspect the deployed schema, including the loaded grammar module.
     pub fn wanxiang_configured(&self) -> bool {
-        let Ok(_session) = self.session.lock() else { return false; };
+        let Ok(_session) = self.session.lock() else {
+            return false;
+        };
         // SAFETY: this engine owns the initialized runtime for the entire call.
         self.schema == "rime_ice" && unsafe { zeta_rime_wanxiang_configured() != 0 }
     }

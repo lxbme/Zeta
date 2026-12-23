@@ -33,6 +33,12 @@ impl Backend {
             ..
         } = &deployment;
         let ordinary = || Rime::new(shared, user, schema);
+        // A bundled dictionary may contain only sources on first launch.
+        // Finish maintenance and release the ordinary runtime before opening
+        // the isolated learning profile against the newly deployed tables.
+        if learning && schema == "rime_ice" && !Rime::learning_tables_ready(user) {
+            drop(ordinary()?);
+        }
         let engine = if learning {
             Rime::new_with_learning(shared, user, schema).or_else(|err| {
                 tracing::warn!(%err, "private Rime learning unavailable, using ordinary Rime");
@@ -276,6 +282,23 @@ impl super::DaemonState {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    #[ignore = "requires Rime Ice and librime with private word learning"]
+    fn first_run_deploys_and_enables_learning_without_restart() {
+        let root = tempfile::tempdir().unwrap();
+        let mut cfg = ZetaConfig::default();
+        cfg.general.rime_manual_learning = true;
+        cfg.general.rime_user_data_dir = Some(root.path().join("new-user"));
+        let decoder = LivePinyin::start(&cfg, false, true);
+        assert!(
+            decoder
+                .query("nihao", 10)
+                .iter()
+                .any(|word| word.text == "你好")
+        );
+        assert!(decoder.supports_word_learning());
+    }
 
     #[test]
     fn failed_config_save_reopens_the_previous_decoder_for_existing_clients() {
