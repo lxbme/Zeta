@@ -2,8 +2,14 @@
 resolver = "2"
 members = [
     "crates/zeta-personal",
+    "crates/zeta-types",
+    "crates/zeta-frontend",
+    "crates/zeta-platform",
+    "crates/zeta-assets",
+    "platforms/linux",
     "crates/zeta-core",
     "crates/zeta-protocol",
+    "crates/zeta-client",
     "crates/zeta-rime",
     "crates/zeta-llm",
     "crates/zeta-asr",

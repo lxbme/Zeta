@@ -56,21 +56,17 @@ fn split_syllables(raw: &str) -> Option<Vec<&'static str>> {
 }
 
 impl ZetaEngine {
-    /// A menu-only action. Existing user shortcuts and voice always win.
-    pub const COLLECT_SHORTCUT: &'static str = "Ctrl+Shift+S";
+    pub const COLLECT_SHORTCUT: &'static str = crate::KeyCombo::COLLECT_SHORTCUT;
 
     pub fn collect_shortcut() -> &'static crate::KeyCombo {
-        static SHORTCUT: std::sync::LazyLock<crate::KeyCombo> = std::sync::LazyLock::new(|| {
-            crate::KeyCombo::parse(ZetaEngine::COLLECT_SHORTCUT).unwrap()
-        });
-        &SHORTCUT
+        crate::KeyCombo::collect_shortcut()
     }
 
     pub fn collection_key(&self) -> Option<zeta_personal::LexemeKey> {
         if !self.is_stream_picker_active() && self.preedit().is_empty() {
             return None;
         }
-        let shortcut = Self::collect_shortcut();
+        let shortcut = crate::KeyCombo::collect_shortcut();
         if [
             &self.undo_flip_combo,
             &self.toggle_lang_combo,
@@ -84,7 +80,7 @@ impl ZetaEngine {
                     .config
                     .voice
                     .hotkey
-                    .conflicts_with(Self::COLLECT_SHORTCUT))
+                    .conflicts_with(crate::KeyCombo::COLLECT_SHORTCUT))
         {
             return None;
         }

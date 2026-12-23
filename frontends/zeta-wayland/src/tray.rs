@@ -9,10 +9,10 @@ use std::time::{Duration, Instant};
 use ksni::blocking::TrayMethods;
 use ksni::menu::{RadioGroup, RadioItem, StandardItem};
 use ksni::{Category, Icon, MenuItem, OfflineReason, Status, ToolTip, Tray};
-use zeta_core::{InputMode, SemanticApplyMode};
-use zeta_protocol::{DaemonRequest, DaemonResponse, RuntimeConfigPatch};
+use zeta_client::tray::{TrayAction, TrayClient, TrayStatus};
+use zeta_types::{InputMode, SemanticApplyMode};
 
-use crate::client::{DaemonClient, make_nonblocking_pipe};
+use crate::client::make_nonblocking_pipe;
 
 struct QuitSignal {
     requested: AtomicBool,
@@ -143,7 +143,7 @@ impl TrayCoordinator {
 }
 
 struct ZetaTray {
-    client: DaemonClient,
+    client: TrayClient,
     input_mode: InputMode,
     semantic_enabled: bool,
     semantic_apply_mode: SemanticApplyMode,
@@ -160,7 +160,7 @@ impl ZetaTray {
         coordinator: Arc<TrayCoordinator>,
         quit_signal: Arc<QuitSignal>,
     ) -> Self {
-        let client = DaemonClient::new(socket_path);
+        let client = TrayClient::new(socket_path);
         let mut tray = Self {
             client,
             input_mode: InputMode::StreamReplace,
@@ -176,13 +176,13 @@ impl ZetaTray {
     }
 
     fn sync_from_daemon(&mut self) {
-        if let Some(DaemonResponse::Status {
+        if let Some(TrayStatus {
             input_mode,
             semantic_enabled,
             semantic_apply_mode,
             llm_profile,
             ..
-        }) = self.client.request(&DaemonRequest::Status)
+        }) = self.client.status()
         {
             self.input_mode = input_mode;
             self.semantic_enabled = semantic_enabled;
@@ -192,7 +192,7 @@ impl ZetaTray {
     }
 
     fn launch_gui(&self) {
-        if let Some(bin) = zeta_core::find_companion_binary("zeta-gui") {
+        if let Some(bin) = zeta_types::find_companion_binary("zeta-gui") {
             match Command::new(&bin)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -299,13 +299,7 @@ impl Tray for ZetaTray {
                     } else {
                         InputMode::PreeditPopup
                     };
-                    let _ = this.client.request(&DaemonRequest::UpdateRuntimeConfig {
-                        patch: RuntimeConfigPatch {
-                            input_mode: Some(mode),
-                            ..Default::default()
-                        },
-                        persist: true,
-                    });
+                    this.client.apply(TrayAction::InputMode(mode));
                     this.sync_from_daemon();
                 }),
                 options: vec![
@@ -323,26 +317,12 @@ impl Tray for ZetaTray {
             MenuItem::RadioGroup(RadioGroup {
                 selected: sem_idx,
                 select: Box::new(|this: &mut Self, idx| {
-                    let patch = match idx {
-                        0 => RuntimeConfigPatch {
-                            semantic_enabled: Some(true),
-                            semantic_apply_mode: Some(SemanticApplyMode::Suggest),
-                            ..Default::default()
-                        },
-                        1 => RuntimeConfigPatch {
-                            semantic_enabled: Some(true),
-                            semantic_apply_mode: Some(SemanticApplyMode::AutoApply),
-                            ..Default::default()
-                        },
-                        _ => RuntimeConfigPatch {
-                            semantic_enabled: Some(false),
-                            ..Default::default()
-                        },
+                    let mode = match idx {
+                        0 => Some(SemanticApplyMode::Suggest),
+                        1 => Some(SemanticApplyMode::AutoApply),
+                        _ => None,
                     };
-                    let _ = this.client.request(&DaemonRequest::UpdateRuntimeConfig {
-                        patch,
-                        persist: true,
-                    });
+                    this.client.apply(TrayAction::Semantic(mode));
                     this.sync_from_daemon();
                 }),
                 options: vec![
@@ -364,7 +344,7 @@ impl Tray for ZetaTray {
             MenuItem::Standard(StandardItem {
                 label: "热重载配置与词库".to_string(),
                 activate: Box::new(|this: &mut Self| {
-                    let _ = this.client.request(&DaemonRequest::ReloadConfig);
+                    this.client.apply(TrayAction::Reload);
                     this.sync_from_daemon();
                 }),
                 ..Default::default()
@@ -1035,7 +1015,7 @@ mod tests {
         let quit_signal = Arc::new(QuitSignal::new(Some(write_fd)));
         let coordinator = Arc::new(TrayCoordinator::new());
         let mut tray = ZetaTray {
-            client: DaemonClient::new(PathBuf::from("/nonexistent/zeta-test.sock")),
+            client: TrayClient::new(PathBuf::from("/nonexistent/zeta-test.sock")),
             input_mode: InputMode::StreamReplace,
             semantic_enabled: true,
             semantic_apply_mode: SemanticApplyMode::Suggest,

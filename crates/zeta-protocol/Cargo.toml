@@ -11,4 +11,4 @@ tokio-ipc = ["dep:tokio"]
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, optional = true }
-zeta-core = { path = "../zeta-core" }
+zeta-types = { path = "../zeta-types" }

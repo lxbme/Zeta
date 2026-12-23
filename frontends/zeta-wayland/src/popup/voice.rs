@@ -1,109 +1,15 @@
 use super::*;
-
-pub const BARS: usize = 21;
+#[cfg(test)]
+pub(super) use zeta_frontend::popup::voice::VoiceCapsule;
+use zeta_frontend::popup::voice::{BARS, Part};
 const ICON: f64 = 16.0;
 const WAVE: f64 = (BARS * 4 - 2) as f64;
-
-#[derive(Debug, Clone)]
-pub enum VoiceCapsule {
-    Recording {
-        levels: [u8; BARS],
-        seconds: u32,
-        remaining: u32,
-        local: bool,
-        preview: String,
-    },
-    Waiting {
-        frame: u8,
-        local: bool,
-        preview: String,
-    },
-    Retry(String),
-    Confirm,
-    Error(String),
+pub(super) trait DrawPart {
+    fn layout(&self, cr: &Context, theme: &ThemeConfig, reference: bool) -> pango::Layout;
+    fn width(&self, cr: &Context, theme: &ThemeConfig) -> f64;
+    fn draw(&self, cr: &Context, theme: &ThemeConfig, x: f64, cy: f64) -> Result<f64>;
 }
-
-// Voice is a lifecycle state, not a separate panel style. Only the dynamic
-// meter, timer, destination and live transcript need special content.
-#[derive(Debug, Clone)]
-pub enum Part {
-    Meter([u8; BARS]),
-    Spinner(u8),
-    Timer(u32, u32),
-    Destination(bool),
-    Preview(String),
-}
-
-impl VoiceCapsule {
-    pub(super) fn segments(&self) -> PopupContent {
-        use CapsuleSegment::{Divider, Keycap, Text, Voice};
-        let mut segments = Vec::new();
-        let mut icon = None;
-        let mut accent = AccentKind::Normal;
-        let label = |text: String| Text {
-            text,
-            muted: false,
-            bold: false,
-            strike: false,
-            accent: None,
-        };
-        match self {
-            Self::Recording {
-                levels,
-                seconds,
-                remaining,
-                local,
-                preview,
-            } => {
-                segments.push(Voice(Part::Meter(*levels)));
-                if !preview.is_empty() {
-                    segments.push(Voice(Part::Preview(preview.clone())));
-                }
-                segments.push(Voice(Part::Timer(*seconds, *remaining)));
-                segments.push(Divider);
-                segments.push(Voice(Part::Destination(*local)));
-            }
-            Self::Waiting {
-                frame,
-                local,
-                preview,
-            } => {
-                segments.push(Voice(Part::Spinner(*frame)));
-                segments.push(if preview.is_empty() {
-                    label("识别中".into())
-                } else {
-                    Voice(Part::Preview(preview.clone()))
-                });
-                segments.push(Divider);
-                segments.push(Voice(Part::Destination(*local)));
-            }
-            Self::Confirm => {
-                icon = Some(BadgeIcon::Check);
-                segments.extend([label("插入".into()), Divider, Keycap("Alt ↵".into())]);
-            }
-            Self::Retry(reason) | Self::Error(reason) => {
-                icon = Some(BadgeIcon::Privacy);
-                accent = AccentKind::Privacy;
-                if matches!(self, Self::Retry(_)) {
-                    segments.extend([
-                        label(format!("{reason} · 重试")),
-                        Divider,
-                        Keycap("Alt ↵".into()),
-                    ]);
-                } else {
-                    segments.push(label(reason.clone()));
-                }
-            }
-        }
-        PopupContent::Segments {
-            icon,
-            accent,
-            segments,
-        }
-    }
-}
-
-impl Part {
+impl DrawPart for Part {
     fn layout(&self, cr: &Context, theme: &ThemeConfig, reference: bool) -> pango::Layout {
         if let Self::Preview(text) = self {
             let lay = make_layout(
@@ -137,7 +43,7 @@ impl Part {
         lay
     }
 
-    pub(super) fn width(&self, cr: &Context, theme: &ThemeConfig) -> f64 {
+    fn width(&self, cr: &Context, theme: &ThemeConfig) -> f64 {
         match self {
             Self::Meter(_) => WAVE,
             Self::Timer(..) | Self::Preview(_) => {
@@ -147,7 +53,7 @@ impl Part {
         }
     }
 
-    pub(super) fn draw(&self, cr: &Context, theme: &ThemeConfig, x: f64, cy: f64) -> Result<f64> {
+    fn draw(&self, cr: &Context, theme: &ThemeConfig, x: f64, cy: f64) -> Result<f64> {
         let width = self.width(cr, theme);
         cr.save()?;
         cr.set_line_cap(LineCap::Round);

@@ -3,7 +3,7 @@ use learning::{Runtime, Session};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, bail};
 use libc::{c_char, c_int};
@@ -123,6 +123,7 @@ unsafe extern "C" {
 
     fn zeta_rime_free_candidates(buf: *mut ZetaRimeCandidate, count: c_int);
 
+    fn zeta_rime_wanxiang_configured() -> c_int;
     fn zeta_rime_shutdown(session: usize);
 }
 
@@ -131,7 +132,7 @@ pub struct RimePinyinEngine {
     session: Mutex<Session>,
     _runtime: Runtime,
     schema: String,
-    bigrams: Option<PinyinBigrams>,
+    bigrams: Option<Arc<PinyinBigrams>>,
     // Cache the static character lists
     // by valid syllable, never a user's composition or selected phrase.
     character_cache: Mutex<HashMap<String, Vec<char>>>,
@@ -237,6 +238,14 @@ impl RimePinyinEngine {
             unsafe { zeta_rime_shutdown(session.id) };
             return Err(e);
         }
+        // librime can report a selected schema even when its table failed to
+        // load. Check the same decoder used for typing before reporting ready.
+        if matches!(schema_id, "rime_ice" | "pinyin_simp")
+            && !query_raw(&session, "nihao", 16).iter().any(|item| has_cjk(&item.text))
+        {
+            unsafe { zeta_rime_shutdown(session.id) };
+            bail!("Rime schema {schema_id} did not return Chinese candidates");
+        }
         Ok(Self {
             _runtime: runtime,
             session: Mutex::new(session),
@@ -244,7 +253,7 @@ impl RimePinyinEngine {
             character_cache: Mutex::default(),
             bigrams: std::fs::read_to_string(shared_data_dir.join("cn_dicts/base.dict.yaml"))
                 .ok()
-                .map(|data| PinyinBigrams::from_dictionary(&data)),
+                .map(|data| Arc::new(PinyinBigrams::from_dictionary(&data))),
         })
     }
 
@@ -258,6 +267,13 @@ impl RimePinyinEngine {
             "private Rime learning unavailable"
         );
         Ok(guard)
+    }
+
+    /// Inspect the deployed schema, including the loaded grammar module.
+    pub fn wanxiang_configured(&self) -> bool {
+        let Ok(_session) = self.session.lock() else { return false; };
+        // SAFETY: this engine owns the initialized runtime for the entire call.
+        self.schema == "rime_ice" && unsafe { zeta_rime_wanxiang_configured() != 0 }
     }
 
     pub fn schema(&self) -> &str {
@@ -289,8 +305,8 @@ impl PinyinEngine for RimePinyinEngine {
         self.learning_session()?.clear()
     }
 
-    fn bigrams(&self) -> Option<&PinyinBigrams> {
-        self.bigrams.as_ref()
+    fn bigrams(&self) -> Option<Arc<PinyinBigrams>> {
+        self.bigrams.clone()
     }
 
     fn query_words(&self, syllables: &[&str]) -> Vec<String> {

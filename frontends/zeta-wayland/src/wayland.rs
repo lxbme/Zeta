@@ -38,46 +38,22 @@ use wayland_protocols_misc::zwp_input_method_v2::client::zwp_input_popup_surface
 use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1;
 use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1;
 use xkbcommon::xkb;
-use zeta_core::{EngineAction, KeyModifiers, TabPickerLayout, keysym};
-use zeta_protocol::{DaemonRequest, DaemonResponse};
+use zeta_client::input::{InputClient, Push, VoiceStream};
+use zeta_types::{
+    KeyModifiers,
+    input::{Keystroke, LogicalKey},
+};
 
-use crate::client::DaemonClient;
+use std::os::unix::net::UnixStream;
+
 use crate::popup::{PopupContent, PopupRenderer};
 
 const EVDEV_KEY_BACKSPACE: u32 = 14;
 const EVDEV_KEY_LEFT_ALT: u32 = 56;
 
-#[derive(Debug, Default, Clone)]
-struct PendingImState {
-    active: bool,
-    surrounding_text: String,
-    surrounding_cursor: usize,
-    surrounding_anchor: usize,
-    has_surrounding: bool,
-    ordinary_text: bool,
-    has_content_type: bool,
-    learning_suspended: bool,
-    in_batch: bool,
-    fresh_surrounding: bool,
-    is_password: bool,
-    is_address: bool,
-}
-
-impl PendingImState {
-    // The protocol counts bytes. Never ask the client to erase an unconfirmed
-    // range, a selection, or part of a multi-byte character.
-    fn delete_bytes(&self, before: Option<&str>, chars: usize) -> Option<u32> {
-        let before = before?;
-        if !self.has_surrounding
-            || self.surrounding_cursor != self.surrounding_anchor
-            || self.surrounding_text.get(..self.surrounding_cursor) != Some(before)
-        {
-            return None;
-        }
-        let (start, _) = before.char_indices().rev().nth(chars.checked_sub(1)?)?;
-        (before.len() - start).try_into().ok()
-    }
-}
+use zeta_frontend::{
+    Edit, EditorState as PendingImState, Effect, FieldChange, Panel, Session, voice::Voice,
+};
 
 #[derive(Debug, Clone)]
 struct RepeatState {
@@ -88,9 +64,12 @@ struct RepeatState {
 
 pub struct WaylandImeState {
     pub conn: Connection,
-    pub session_id: String,
-    pub client: DaemonClient,
-    voice: voice::Voice,
+    client: InputClient,
+    voice: Voice,
+    voice_stream: Option<VoiceStream<UnixStream>>,
+    voice_popup_deadline: Option<Instant>,
+    voice_animation_at: Option<Instant>,
+    voice_frame: u8,
     voice_socket: PathBuf,
     voice_keys: HashSet<u32>,
     pub popup: PopupRenderer,
@@ -112,23 +91,13 @@ pub struct WaylandImeState {
 
     // Double-buffered input-method-v2 state
     im_queue: Option<wayland_client::EventQueue<Self>>,
-    focus_epoch: u64,
-    chromium_client: bool,
+    session: Session,
     strict_serial: bool,
     serial_before_commit: Option<u32>,
     pending: PendingImState,
     learning_receipt: Option<learning::Receipt>,
     collection: Option<collection::Collection>,
-    active: bool,
     serial: u32,
-    surrounding_before: Option<String>,
-    predicted_at: Option<Instant>,
-    before_edit: Option<String>,
-    has_active_preedit: bool,
-    is_password: bool,
-    is_address: bool,
-    last_mode_badge: String,
-    last_revision: u64,
 
     // XKB & key forwarding state
     xkb_ctx: xkb::Context,
@@ -151,11 +120,14 @@ impl WaylandImeState {
     ) -> Self {
         Self {
             conn,
-            session_id,
-            voice: voice::Voice::default(),
+            voice: Voice::default(),
+            voice_stream: None,
+            voice_popup_deadline: None,
+            voice_animation_at: None,
+            voice_frame: 0,
             voice_socket: socket_path.clone(),
             voice_keys: HashSet::new(),
-            client: DaemonClient::new(socket_path),
+            client: InputClient::new(socket_path, session_id),
             popup: PopupRenderer::new(theme_path),
             should_exit: false,
             seat: None,
@@ -169,24 +141,14 @@ impl WaylandImeState {
             grab: None,
             vk: None,
             im_queue: None,
-            focus_epoch: 0,
-            chromium_client: false,
+            session: Session::default(),
             strict_serial: std::env::var_os("SWAYSOCK").is_some()
                 && std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_none(),
             serial_before_commit: None,
             pending: PendingImState::default(),
             learning_receipt: None,
             collection: None,
-            active: false,
             serial: 0,
-            surrounding_before: None,
-            predicted_at: None,
-            before_edit: None,
-            has_active_preedit: false,
-            is_password: false,
-            is_address: false,
-            last_mode_badge: "流".to_string(),
-            last_revision: 0,
             xkb_ctx: xkb::Context::new(xkb::CONTEXT_NO_FLAGS),
             xkb_state: None,
             vk_mods: (0, 0, 0, 0),
@@ -232,12 +194,12 @@ impl WaylandImeState {
 
     pub fn cleanup(&mut self) {
         self.hide_popup();
-        if self.active && self.has_active_preedit {
+        if self.session.field.active && self.session.field.has_preedit {
             if let Some(ref im) = self.im {
                 im.set_preedit_string(String::new(), 0, 0);
                 im.commit(self.serial);
             }
-            self.has_active_preedit = false;
+            self.session.field.has_preedit = false;
         }
         if let Some(grab) = self.grab.take() {
             grab.release();
@@ -252,10 +214,12 @@ impl WaylandImeState {
     }
 
     pub fn next_timer_deadline(&self) -> Option<Instant> {
-        let mut earliest = self.voice.expires.into_iter()
-            .chain(self.voice.start_at)
-            .chain(self.voice.popup_deadline)
-            .chain(self.voice.animation_at)
+        let mut earliest = self
+            .voice
+            .deadline()
+            .into_iter()
+            .chain(self.voice_popup_deadline)
+            .chain(self.voice_animation_at)
             .chain(self.learning_receipt.as_ref().map(|r| r.expires))
             .min();
         if let Some(ref rep) = self.active_repeat {
@@ -280,9 +244,6 @@ impl WaylandImeState {
             self.learning_receipt = None;
         }
         self.voice_timer(now, qh);
-        if self.voice.expires.is_some_and(|at| now >= at) {
-            self.cancel_voice();
-        }
 
         if let Some(hide_at) = self.popup.hide_deadline {
             if now >= hide_at {
@@ -300,92 +261,77 @@ impl WaylandImeState {
         }
     }
 
-    pub fn handle_push_response(&mut self, resp: DaemonResponse, qh: &QueueHandle<Self>) {
-        if let DaemonResponse::VoiceSettings { config } = resp {
-            if self.voice.config != config {
-                self.cancel_voice();
-                self.voice.config = config;
+    pub fn close_session(&mut self) {
+        self.client.close();
+    }
+
+    pub fn handle_push_response(&mut self, push: Push, qh: &QueueHandle<Self>) {
+        match push {
+            Push::VoiceSettings(config) => self.voice_settings(config),
+            Push::Input(update) => {
+                if let Some(effect) = self.session.update(update) {
+                    self.execute(effect, qh);
+                }
             }
-            return;
         }
-        if !self.active || self.is_password || self.is_address {
-            return;
-        }
-        match resp {
-            DaemonResponse::AsyncUpdate {
-                revision,
-                preedit,
-                candidates,
-                selected_index,
-                mode_badge,
-            } => {
-                if revision != self.last_revision {
-                    return;
-                }
-                self.last_mode_badge = short_badge(&mode_badge);
-                self.commit_preedit(&preedit, preedit.len());
-                if candidates.is_empty() && preedit.is_empty() {
-                    self.hide_popup();
-                } else {
-                    self.show_popup(
-                        &PopupContent::Candidates {
-                            composition: None,
-                            candidates,
-                            selected_index,
-                            page_label: None,
-                            show_page_keys: false,
-                            grid: false,
-                        },
-                        qh,
-                    );
+    }
+
+    /// Native editing can dispatch more input-method events. Never draw an
+    /// old menu over a different field after a synchronous Wayland roundtrip.
+    fn execute(&mut self, effect: Effect, qh: &QueueHandle<Self>) {
+        let focus = self.session.focus();
+        match effect.edit {
+            Edit::Forward => unreachable!("forwarding requires the original native key"),
+            Edit::None => {
+                // Chromium may still report the pre-Space pinyin. Ask for a
+                // fresh snapshot when its picker first opens.
+                if self.session.virtual_backspace
+                    && !self.pending.in_batch
+                    && matches!(
+                        &effect.panel,
+                        Panel::Show(
+                            PopupContent::Candidates {
+                                composition: Some(_),
+                                ..
+                            },
+                            _
+                        )
+                    )
+                    && !matches!(
+                        self.popup.last_content,
+                        Some(PopupContent::Candidates {
+                            composition: Some(_),
+                            ..
+                        })
+                    )
+                    && let Some(im) = &self.im
+                {
+                    im.commit(self.serial);
                 }
             }
-            DaemonResponse::SemanticHint {
-                revision,
-                hint,
-                ..
-            } => {
-                if revision != self.last_revision || hint.is_empty() {
-                    return;
-                }
-                let content = PopupContent::from_hint(&hint, true);
-                self.show_popup(&content, qh);
-            }
-            DaemonResponse::AsyncCommit {
-                revision,
-                text,
+            Edit::Preedit { text, cursor } => self.commit_preedit(&text, cursor),
+            Edit::Replace {
                 delete_before_chars,
-                expected_suffix,
-                hint,
-                ..
-            } => {
-                if revision != self.last_revision {
-                    return;
-                }
-                if !expected_suffix.is_empty() {
-                    if let Some(ref sb) = self.surrounding_before {
-                        if !sb.ends_with(&expected_suffix) {
-                            return;
-                        }
-                    }
-                }
-                self.apply_delete_and_commit(delete_before_chars, &text, None);
-                if let Some(h) = hint.filter(|s| !s.is_empty()) {
-                    let content = PopupContent::from_hint(&h, false);
-                    self.show_popup(&content, qh);
-                } else {
-                    self.hide_popup();
-                }
-            }
-            _ => {}
+                text,
+                learning_token,
+            } => self.apply_delete_and_commit(delete_before_chars, &text, learning_token),
+        }
+        if focus != self.session.focus() || !self.session.field.editable() {
+            return;
+        }
+        match effect.panel {
+            Panel::Keep => {}
+            Panel::Hide => self.hide_popup(),
+            Panel::Show(content, Some(offer)) => self.show_candidates(Some(offer), content, qh),
+            Panel::Show(content, None) => self.show_popup(&content, qh),
         }
     }
 
     pub fn dispatch_im(&mut self, sync: bool) -> bool {
         let Some(mut queue) = self.im_queue.take() else {
-            return self.active && !self.is_password && !self.is_address;
+            return self.session.field.editable();
         };
-        let epoch = self.focus_epoch;
+        let epoch = self.session.focus();
         let result = if sync {
             queue.roundtrip(self)
         } else {
@@ -397,15 +343,17 @@ impl WaylandImeState {
             self.should_exit = true;
             return false;
         }
-        self.focus_epoch == epoch && self.active && !self.is_password && !self.is_address
+        self.session.focus() == epoch && self.session.field.editable()
     }
 
     fn reset_session(&mut self) {
+        self.session.invalidate();
         self.learning_receipt = None;
-        let reset = self.client.request(&DaemonRequest::Reset {
-            session_id: self.session_id.clone(),
-        });
-        self.pending.learning_suspended = !matches!(reset, Some(DaemonResponse::Ok { .. }));
+        let reset = self.client.reset();
+        // Resetting in place must not undo a sensitive-field suspension.
+        // Only a confirmed focus-out can clear that guard.
+        self.pending.learning_suspended =
+            (self.session.field.active && self.pending.learning_suspended) || !reset;
     }
 
     fn commit_preedit(&mut self, preedit: &str, cursor: usize) {
@@ -416,7 +364,7 @@ impl WaylandImeState {
             let c = cursor.min(preedit.len()) as i32;
             im.set_preedit_string(preedit.to_owned(), c, c);
             im.commit(self.serial);
-            self.has_active_preedit = !preedit.is_empty();
+            self.session.field.has_preedit = !preedit.is_empty();
         }
     }
 
@@ -488,11 +436,20 @@ impl WaylandImeState {
         st.key_get_one_sym(xkb::Keycode::new(evdev_key + 8)).raw()
     }
 
+    fn keystroke(&self, code: u32) -> Keystroke {
+        Keystroke {
+            logical: LogicalKey::from_v1(self.keyval_for_evdev(code)),
+            physical: zeta_linux::physical_key(code),
+            modifiers: self.current_modifiers(),
+        }
+    }
+
     fn key_repeats(&self, evdev_key: u32) -> bool {
         let Some(ref st) = self.xkb_state else {
             return false;
         };
-        st.get_keymap().key_repeats(xkb::Keycode::new(evdev_key + 8))
+        st.get_keymap()
+            .key_repeats(xkb::Keycode::new(evdev_key + 8))
     }
 
     // Only real pass-through presses resolve a pending Alt. Synthetic
@@ -531,7 +488,7 @@ impl WaylandImeState {
         // Chromium can report the prefix *before* its last insertion, even
         // when it matches our cache. It then rejects the delete but accepts
         // commit_string in the same transaction, duplicating the old word.
-        if self.chromium_client {
+        if self.session.virtual_backspace {
             return None;
         }
         self.pending.delete_bytes(before, chars)
@@ -547,8 +504,8 @@ impl WaylandImeState {
         let original_serial = self.serial;
         // Keep the locally predicted prefix separate from partial client echoes.
         // A burst of virtual keystrokes can still be in transit while decoding.
-        let expected = self.surrounding_before.clone();
-        if self.has_active_preedit {
+        let expected = self.session.context.before.clone();
+        if self.session.field.has_preedit {
             // Popup clients publish another done after processing the last
             // preedit. Flush it before synchronizing the final commit.
             let _ = self.conn.flush();
@@ -562,7 +519,7 @@ impl WaylandImeState {
         let (depressed, latched, locked, group) = self.vk_mods;
         let mut delete_bytes = self.atomic_delete_bytes(expected.as_deref(), delete_before_chars);
         if delete_before_chars > 0
-            && !self.chromium_client
+            && !self.session.virtual_backspace
             && expected.is_some()
             && self.pending.has_surrounding
             && delete_bytes.is_none()
@@ -614,7 +571,7 @@ impl WaylandImeState {
                     vk.modifiers(0, 0, locked, group);
                 }
                 let _ = self.conn.flush();
-                if !self.chromium_client {
+                if !self.session.virtual_backspace {
                     std::thread::sleep(Duration::from_millis(3));
                 }
             }
@@ -627,7 +584,7 @@ impl WaylandImeState {
             }
 
             let _ = self.conn.flush();
-            if !self.chromium_client && (!text.is_empty() || cleared_mods) {
+            if !self.session.virtual_backspace && (!text.is_empty() || cleared_mods) {
                 let pace_ms = if cleared_mods {
                     (18 + (delete_before_chars as u64) * 2).min(40)
                 } else {
@@ -642,7 +599,7 @@ impl WaylandImeState {
                 return;
             }
         }
-        let clear_preedit = std::mem::take(&mut self.has_active_preedit);
+        let clear_preedit = std::mem::take(&mut self.session.field.has_preedit);
         let submit = |serial| {
             if let Some(bytes) = delete_bytes {
                 im.delete_surrounding_text(bytes, 0);
@@ -665,13 +622,22 @@ impl WaylandImeState {
         if original_serial == sent
             && let Some(token) = learning_token
         {
-            self.learning_receipt = if self.chromium_client && delete_before_chars > 0 {
+            self.learning_receipt = if self.session.virtual_backspace && delete_before_chars > 0 {
                 learning::Receipt::chromium(
-                    token, &self.pending, expected.as_deref(), delete_before_chars, text,
+                    token,
+                    &self.pending,
+                    expected.as_deref(),
+                    delete_before_chars,
+                    text,
                 )
             } else {
                 learning::Receipt::prepare(
-                    token, &self.pending, expected.as_deref(), delete_before_chars, delete_bytes, text,
+                    token,
+                    &self.pending,
+                    expected.as_deref(),
+                    delete_before_chars,
+                    delete_bytes,
+                    text,
                 )
             };
         }
@@ -708,18 +674,9 @@ impl WaylandImeState {
 
         // A roundtrip can deliver a partial deletion. Predict from the
         // original prefix exactly once, regardless of intermediate echoes.
-        self.before_edit = expected;
-        if let Some(before) = &self.before_edit {
-            let mut prefix = before.clone();
-            for _ in 0..delete_before_chars {
-                if prefix.pop().is_none() {
-                    break;
-                }
-            }
-            prefix.push_str(text);
-            self.surrounding_before = Some(prefix);
-            self.predicted_at = Some(Instant::now());
-        }
+        self.session
+            .context
+            .replace(expected, delete_before_chars, text);
 
         if cleared_mods {
             if let Some(ref vk) = self.vk {
@@ -736,218 +693,37 @@ impl WaylandImeState {
         is_repeat: bool,
         qh: &QueueHandle<Self>,
     ) {
-        // When no text input field is focused, or compositor hasn't activated us, pass straight through
-        if !self.active || self.is_address {
-            self.forward_app_press(time, evdev_key);
-            return;
-        }
-
-        let keyval = self.keyval_for_evdev(evdev_key);
-        // Modifiers must never dismiss popups or hints.
-        if keyval == 0 || keysym::is_modifier(keyval) {
+        let key = self.keystroke(evdev_key);
+        if !self.session.handles(key.logical) {
             self.forward_app_press(time, evdev_key);
             return;
         }
 
         if self.learning_receipt.is_some() {
-            let focus = self.focus_epoch;
-            self.settle_chromium_edit();
+            let focus = self.session.focus();
+            self.settle_pending_edit();
             self.learning_receipt = None;
-            if focus != self.focus_epoch || !self.active || self.is_address || self.is_password {
+            if focus != self.session.focus() || !self.session.field.editable() {
                 self.forward_app_press(time, evdev_key);
                 return;
             }
         }
         self.collection = None;
-        let modifiers = self.current_modifiers();
-
-        // Hardware-level privacy fast-path: password fields never even read surrounding_before
-        let req = DaemonRequest::KeyEvent {
-            session_id: self.session_id.clone(),
-            keyval,
-            modifiers,
-            surrounding_before: if self.is_password {
-                None
-            } else {
-                self.surrounding_before.clone()
-            },
-            app_class: None,
-            app_title: None,
-            is_password: self.is_password,
-            learning_receipts: true,
-        };
-
-        let Some(DaemonResponse::Action {
-            action,
-            chromium_client,
-            learning_token,
-            collection,
-        }) = self.client.request(&req)
-        else {
-            // Daemon unreachable -> fail open cleanly!
+        let effect = self
+            .session
+            .key(key, self.popup.theme.tab_picker_layout, |input| {
+                self.client.key(input)
+            });
+        if matches!(effect.edit, Edit::Forward) {
+            if matches!(effect.panel, Panel::Hide) {
+                self.hide_popup();
+            }
             self.forward_app_press(time, evdev_key);
-            return;
-        };
-
-        self.chromium_client = chromium_client;
-
-        match action {
-            EngineAction::PassThrough {
-                mode_badge,
-                llm_trigger,
-                semantic_trigger,
-            } => {
-                if !mode_badge.is_empty() {
-                    self.last_mode_badge = short_badge(&mode_badge);
-                }
-                if let Some(ref t) = llm_trigger {
-                    self.last_revision = t.revision;
-                }
-                if let Some(ref st) = semantic_trigger {
-                    self.last_revision = st.revision;
-                }
-                if self.popup.is_visible() {
-                    self.hide_popup();
-                }
-                // Update local surrounding cache for passed-through ASCII/Backspace/Return so rapid
-                // StreamReplace commits & rehydration stay exact even before client echoes `surrounding_text`.
-                self.predicted_at = None;
-                if !self.is_password && !modifiers.has_non_shift() {
-                    if keyval == keysym::BACKSPACE {
-                        if let Some(ref mut sb) = self.surrounding_before {
-                            self.before_edit = Some(sb.clone());
-                            sb.pop();
-                            self.predicted_at = Some(Instant::now());
-                        }
-                    } else if keyval == keysym::RETURN || keyval == keysym::KP_ENTER {
-                        if let Some(ref mut sb) = self.surrounding_before {
-                            sb.push('\n');
-                        }
-                    } else if matches!(
-                        keyval,
-                        keysym::LEFT
-                            | keysym::RIGHT
-                            | keysym::UP
-                            | keysym::DOWN
-                            | keysym::HOME
-                            | keysym::END
-                            | keysym::DELETE
-                    ) {
-                        self.surrounding_before = None;
-                    } else if (0x20..=0x7e).contains(&keyval) {
-                        if let Some(ch) = char::from_u32(keyval) {
-                            // Electron may omit surrounding text until the first
-                            // commit. Track the suffix we actually forwarded so
-                            // its first empty echo cannot clear the new word.
-                            if self.chromium_client && self.surrounding_before.is_none() {
-                                self.surrounding_before = Some(String::new());
-                            }
-                            if let Some(ref mut sb) = self.surrounding_before {
-                                sb.push(ch);
-                                self.predicted_at = Some(Instant::now());
-                            }
-                        }
-                    }
-                }
-                self.forward_app_press(time, evdev_key);
+        } else {
+            if !is_repeat {
+                self.grabbed_keys.insert(evdev_key);
             }
-            EngineAction::UpdatePreedit {
-                revision,
-                preedit,
-                composition,
-                cursor,
-                candidates,
-                selected_index,
-                mode_badge,
-                hint,
-                ..
-            } => {
-                if !is_repeat {
-                    self.grabbed_keys.insert(evdev_key);
-                }
-                self.last_revision = revision;
-                self.last_mode_badge = short_badge(&mode_badge);
-
-                let focus = self.focus_epoch;
-                if !preedit.is_empty() || self.has_active_preedit {
-                    self.commit_preedit(&preedit, cursor);
-                } else if self.chromium_client
-                    && composition.is_some()
-                    && !self.is_password
-                    && !self.pending.in_batch
-                    && !matches!(
-                        self.popup.last_content,
-                        Some(PopupContent::Candidates { composition: Some(_), .. })
-                    )
-                    && let Some(im) = &self.im
-                {
-                    // Chromium can still be showing the pre-Space pinyin in
-                    // surrounding_text. Request the latest editor snapshot
-                    // while the user is choosing, before staging a correction.
-                    im.commit(self.serial);
-                }
-                if preedit.is_empty() && candidates.is_empty() {
-                    self.hide_popup();
-                } else {
-                    let (page_label, show_page_keys) = extract_page_info(hint.as_deref());
-                    let grid = preedit.is_empty()
-                        && self.popup.theme.tab_picker_layout == TabPickerLayout::Grid;
-                    if collection.is_some() && focus != self.focus_epoch {
-                        return;
-                    }
-                    self.show_candidates(
-                        collection,
-                        PopupContent::Candidates {
-                            composition,
-                            candidates,
-                            selected_index,
-                            page_label,
-                            show_page_keys,
-                            grid,
-                        },
-                        qh,
-                    );
-                }
-            }
-            EngineAction::Commit {
-                text,
-                delete_before_chars,
-                mode_badge,
-                hint,
-                candidates,
-                selected_index,
-                semantic_trigger,
-                ..
-            } => {
-                if !is_repeat {
-                    self.grabbed_keys.insert(evdev_key);
-                }
-                if let Some(ref st) = semantic_trigger {
-                    self.last_revision = st.revision;
-                }
-                self.last_mode_badge = short_badge(&mode_badge);
-                self.apply_delete_and_commit(delete_before_chars, &text, learning_token);
-
-                if !candidates.is_empty() {
-                    let (page_label, show_page_keys) = extract_page_info(hint.as_deref());
-                    self.show_popup(
-                        &PopupContent::Candidates {
-                            composition: None,
-                            candidates,
-                            selected_index,
-                            page_label,
-                            show_page_keys,
-                            grid: self.popup.theme.tab_picker_layout == TabPickerLayout::Grid,
-                        },
-                        qh,
-                    );
-                } else if let Some(h) = hint.filter(|s| !s.is_empty()) {
-                    let content = PopupContent::from_hint(&h, false);
-                    self.show_popup(&content, qh);
-                } else {
-                    self.hide_popup();
-                }
-            }
+            self.execute(effect, qh);
         }
     }
 
@@ -964,10 +740,8 @@ impl WaylandImeState {
                 // Electron treats a lone Alt as a menu toggle. Keep it private
                 // until we know whether Zeta or the application owns the chord.
                 if evdev_key == EVDEV_KEY_LEFT_ALT
-                    && self.active
-                    && self.chromium_client
-                    && !self.is_password
-                    && !self.is_address
+                    && self.session.field.editable()
+                    && self.session.virtual_backspace
                     && self.keyval_for_evdev(evdev_key) == xkb::keysyms::KEY_Alt_L
                     && self.current_modifiers() == KeyModifiers::none()
                 {
@@ -1022,36 +796,6 @@ impl WaylandImeState {
     }
 }
 
-fn extract_page_info(hint: Option<&str>) -> (Option<String>, bool) {
-    let Some(h) = hint else {
-        return (None, false);
-    };
-    if let (Some(start), Some(end)) = (h.find('第'), h.find('页')) {
-        if end > start {
-            let page_num = &h[start + '第'.len_utf8()..end];
-            let multi_page = !page_num.ends_with("/1");
-            return (Some(page_num.to_string()), multi_page);
-        }
-    }
-    (None, false)
-}
-
-fn short_badge(badge: &str) -> String {
-    if badge.contains("语义") {
-        "语义".to_string()
-    } else if badge.contains("隐私") {
-        "隐私".to_string()
-    } else if badge.contains("·半") {
-        "半".to_string()
-    } else if badge.starts_with("流") {
-        "流".to_string()
-    } else if badge.is_empty() {
-        "Zeta".to_string()
-    } else {
-        badge.to_string()
-    }
-}
-
 fn read_keymap_fd(fd: &OwnedFd, size: usize) -> Option<String> {
     if size == 0 {
         return None;
@@ -1079,29 +823,6 @@ fn read_keymap_fd(fd: &OwnedFd, size: usize) -> Option<String> {
         libc::munmap(ptr, size);
     }
     Some(s)
-}
-
-// A delayed surrounding-text echo can arrive between two forwarded keys.
-// Keep our newer prefix briefly, but accept actual changes and cursor moves.
-// The original client report remains available for deletion validation.
-fn is_partial_echo(
-    local: Option<&str>,
-    echo: Option<&str>,
-    predicted: Option<Instant>,
-    before_edit: Option<&str>,
-) -> bool {
-    matches!((local, echo, predicted), (Some(local), Some(echo), Some(at))
-        if at.elapsed() < Duration::from_millis(25)
-            && (before_edit.is_some_and(|s| s.starts_with(echo))
-                || (local != echo && local.starts_with(echo))))
-}
-
-fn extract_utf8_prefix(text: &str, byte_pos: usize) -> String {
-    let mut end = byte_pos.min(text.len());
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    text[..end].to_string()
 }
 
 // =========================================================================
@@ -1138,9 +859,8 @@ impl Dispatch<WlRegistry, ()> for WaylandImeState {
                     state.viewporter = Some(registry.bind::<WpViewporter, _, _>(name, 1, qh, ()));
                 }
                 "wp_fractional_scale_manager_v1" if state.fractional_scale_mgr.is_none() => {
-                    state.fractional_scale_mgr = Some(
-                        registry.bind::<WpFractionalScaleManagerV1, _, _>(name, 1, qh, ()),
-                    );
+                    state.fractional_scale_mgr =
+                        Some(registry.bind::<WpFractionalScaleManagerV1, _, _>(name, 1, qh, ()));
                 }
                 "zwp_input_method_manager_v2" if state.im_manager.is_none() => {
                     state.im_manager =
@@ -1185,13 +905,11 @@ impl Dispatch<ZwpInputMethodV2, ()> for WaylandImeState {
                 state.learning_receipt = None;
                 // Some clients reactivate the same widget. Keep typing
                 // intact, but never credit a picker across that ambiguity.
-                state.pending.learning_suspended |= state.active;
+                state.pending.learning_suspended |= state.session.field.active;
                 state.pending.has_content_type = false;
                 state.pending.ordinary_text = false;
                 state.pending.fresh_surrounding = false;
-                state.focus_epoch = state.focus_epoch.wrapping_add(1);
-                state.predicted_at = None;
-                state.before_edit = None;
+                state.session.change_focus();
                 state.voice_changed_context(true);
                 state.pending.active = true;
             }
@@ -1208,7 +926,11 @@ impl Dispatch<ZwpInputMethodV2, ()> for WaylandImeState {
                 state.pending.is_password = false;
                 state.pending.is_address = false;
             }
-            zwp_input_method_v2::Event::SurroundingText { text, cursor, anchor } => {
+            zwp_input_method_v2::Event::SurroundingText {
+                text,
+                cursor,
+                anchor,
+            } => {
                 if state.pending.fresh_surrounding {
                     state.learning_receipt = None;
                 }
@@ -1216,11 +938,10 @@ impl Dispatch<ZwpInputMethodV2, ()> for WaylandImeState {
                 // Forwarded typing cannot move behind an already acknowledged
                 // cursor. A shorter prefix here is a real clear or cursor move,
                 // even when the new field starts with the same letters.
-                if state.before_edit.is_none()
-                    && state.pending.has_surrounding
+                if state.pending.has_surrounding
                     && (cursor as usize) < state.pending.surrounding_cursor
                 {
-                    state.predicted_at = None;
+                    state.session.context.cursor_moved_back();
                 }
                 if state.pending.surrounding_text != text
                     || state.pending.surrounding_cursor != cursor as usize
@@ -1250,7 +971,8 @@ impl Dispatch<ZwpInputMethodV2, ()> for WaylandImeState {
                     )
                 ) && matches!(hint, WEnum::Value(_));
                 // The first content type can arrive with Chromium's first text echo.
-                if state.active && state.pending.has_content_type
+                if state.session.field.active
+                    && state.pending.has_content_type
                     && state.pending.ordinary_text != ordinary_text
                 {
                     state.pending.learning_suspended = true;
@@ -1264,8 +986,12 @@ impl Dispatch<ZwpInputMethodV2, ()> for WaylandImeState {
                 state.pending.is_password = matches!(
                     purpose,
                     WEnum::Value(ContentPurpose::Password | ContentPurpose::Pin)
-                ) || u32::from(hint) & (ContentHint::HiddenText | ContentHint::SensitiveData).bits() != 0;
-                if state.active && state.is_password != state.pending.is_password {
+                ) || u32::from(hint)
+                    & (ContentHint::HiddenText | ContentHint::SensitiveData).bits()
+                    != 0;
+                if state.session.field.active
+                    && state.session.field.is_password != state.pending.is_password
+                {
                     state.pending.learning_suspended = true;
                 }
                 if !state.pending.ordinary_text || state.pending.is_password {
@@ -1285,89 +1011,58 @@ impl Dispatch<ZwpInputMethodV2, ()> for WaylandImeState {
                 {
                     match receipt.observe(&state.pending) {
                         learning::Outcome::Confirm(token) => {
-                            let _ = state.client.request(&DaemonRequest::ConfirmLearning {
-                                session_id: state.session_id.clone(),
-                                token,
-                            });
+                            state.client.confirm(token);
                         }
                         learning::Outcome::Advance(receipt) => {
-                            // A state-only commit lets Chromium release its next queued
-                            // snapshot. Never repeat the deletion or the insertion.
-                            if let Some(im) = &state.im {
-                                state.learning_receipt = Some(receipt);
-                                state.serial_before_commit = Some(state.serial);
+                            // Only Chromium needs a state-only commit to release
+                            // its next snapshot. Never repeat a text edit.
+                            if receipt.is_chromium()
+                                && let Some(im) = &state.im
+                            {
                                 im.commit(state.serial);
                             }
+                            state.learning_receipt = Some(receipt);
+                            state.serial_before_commit = Some(state.serial);
                         }
                         learning::Outcome::Reject => {}
                     }
                 }
                 state.pending.fresh_surrounding = false;
-                let was_active = state.active;
-                state.active = state.pending.active;
-                if state.is_address != state.pending.is_address && was_active {
+                let change = state.session.observe(&state.pending);
+                if change == FieldChange::PrivacyChanged {
                     state.hide_popup();
-                    state.has_active_preedit = false;
                     state.reset_session();
                 }
-                state.is_address = state.pending.is_address;
-                state.is_password = state.pending.is_password;
-                if state.is_password {
+                if state.session.field.is_password {
                     state.cancel_voice();
-                }
-                let echo =
-                    if state.pending.has_surrounding && !state.is_password && !state.is_address {
-                        Some(extract_utf8_prefix(
-                            &state.pending.surrounding_text,
-                            state.pending.surrounding_cursor,
-                        ))
-                    } else {
-                        None
-                    };
-                if !state.active
-                    || !was_active
-                    || state.pending.surrounding_cursor != state.pending.surrounding_anchor
-                    || !is_partial_echo(
-                        state.surrounding_before.as_deref(),
-                        echo.as_deref(),
-                        state.predicted_at,
-                        state.before_edit.as_deref(),
-                    )
-                {
-                    state.surrounding_before = echo;
-                    state.predicted_at = None;
-                    state.before_edit = None;
                 }
                 tracing::debug!(
                     serial = state.serial,
-                    active = state.active,
+                    active = state.session.field.active,
                     has_surrounding = state.pending.has_surrounding,
                     surr_bytes = state.pending.surrounding_text.len(),
                     surr_cursor = state.pending.surrounding_cursor,
-                    sb_chars = state.surrounding_before.as_ref().map(|s| s.chars().count()).unwrap_or(0),
+                    sb_chars = state
+                        .session
+                        .context
+                        .before
+                        .as_ref()
+                        .map(|s| s.chars().count())
+                        .unwrap_or(0),
                     "im_v2::Done"
                 );
 
-                if state.active && !was_active {
-                    state.has_active_preedit = false;
+                if change == FieldChange::Activated {
                     state.prepare_voice_popup();
-                    let focus = state.client.request(&DaemonRequest::FocusIn {
-                        session_id: state.session_id.clone(),
-                        app_class: String::new(),
-                        app_title: String::new(),
-                        is_password: state.is_password,
-                    });
-                    state.chromium_client = matches!(
-                        focus,
-                        Some(DaemonResponse::Ok { chromium_client: true })
-                    );
-                } else if !state.active && was_active {
-                    state.has_active_preedit = false;
+                    state.session.virtual_backspace =
+                        state.client.focus(state.session.field.is_password);
+                } else if change == FieldChange::Deactivated {
                     state.active_repeat = None;
                     state.grabbed_keys.clear();
                     state.hide_popup();
                     state.reset_session();
-                } else if state.active && state.voice.popup_deadline.take().is_some() {
+                } else if state.session.field.active && state.voice_popup_deadline.take().is_some()
+                {
                     state.show_voice(qh);
                 }
             }
@@ -1434,7 +1129,7 @@ impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for WaylandImeState {
                     *pending = mods;
                 } else {
                     state.vk_mods = mods;
-                    if state.voice.modifier.is_none() {
+                    if state.voice.modifier().is_none() {
                         state.forward_modifiers();
                     }
                 }
@@ -1492,6 +1187,7 @@ delegate_noop!(WaylandImeState: ignore ZwpVirtualKeyboardV1);
 #[cfg(test)]
 mod replacement_tests {
     use super::*;
+    use zeta_frontend::is_partial_echo;
 
     #[test]
     fn late_echo_does_not_rewind_a_domain_or_dotted_name() {
@@ -1541,7 +1237,7 @@ mod replacement_tests {
         ime.pending.surrounding_cursor = 6;
         ime.pending.surrounding_anchor = 6;
         assert_eq!(ime.atomic_delete_bytes(Some("你好"), 2), Some(6));
-        ime.chromium_client = true;
+        ime.session.virtual_backspace = true;
         assert_eq!(ime.atomic_delete_bytes(Some("你好"), 2), None);
     }
 
@@ -1558,7 +1254,12 @@ mod replacement_tests {
                 "{echo}"
             );
         }
-        assert!(!is_partial_echo(Some("你好"), Some("n"), None, Some("nihao")));
+        assert!(!is_partial_echo(
+            Some("你好"),
+            Some("n"),
+            None,
+            Some("nihao")
+        ));
     }
 
     #[test]

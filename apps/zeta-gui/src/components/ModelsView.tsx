@@ -1,3 +1,4 @@
+import { assetTaskRunning } from "../assetTask";
 import { useEffect, useState } from "react";
 import { ChevronRight, ChevronsUpDown, Download, Loader2 } from "lucide-react";
 import { EndpointManager } from "./EndpointManager";
@@ -345,18 +346,10 @@ export function ModelsView({
               ) : (
                 <Button
                   size="xs"
-                  disabled={
-                    assets?.active_task?.kind === "llama_runtime" &&
-                    (assets.active_task.stage === "downloading" ||
-                      assets.active_task.stage === "extracting" ||
-                      assets.active_task.stage === "resolving")
-                  }
+                  disabled={assetTaskRunning(assets?.active_task)}
                   onClick={() => onInstallRuntime("auto")}
                 >
-                  {assets?.active_task?.kind === "llama_runtime" &&
-                  (assets.active_task.stage === "downloading" ||
-                    assets.active_task.stage === "extracting" ||
-                    assets.active_task.stage === "resolving") ? (
+                  {assets?.active_task?.kind === "llama_runtime" && assetTaskRunning(assets.active_task) ? (
                     <Loader2 className="h-3 w-3 animate-spin" />
                   ) : (
                     <Download className="h-3 w-3" />

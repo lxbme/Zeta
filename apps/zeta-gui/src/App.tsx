@@ -1,3 +1,4 @@
+import { assetTaskRunning } from "./assetTask";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Activity,
@@ -36,6 +37,7 @@ import { TelemetryDashboard } from "./components/TelemetryDashboard";
 import { ThemeView } from "./components/ThemeView";
 import { Button } from "./components/ui/button";
 import type {
+  AssetInstallKind,
   AssetStatusDto,
   ConfigSummary,
   DaemonStatus,
@@ -226,6 +228,7 @@ export function App() {
       setMirror(md.mirror);
       setDaemonError(null);
     } catch (err) {
+      setStatus(null);
       setDaemonError(String(err));
       flash(`连接 daemon 失败: ${String(err)}`, "error");
     } finally {
@@ -301,39 +304,76 @@ export function App() {
   }, [models?.active_download?.status]);
 
   useEffect(() => {
-    const stage = assets?.active_task?.stage;
-    if (stage !== "downloading" && stage !== "extracting" && stage !== "resolving") return;
-    const id = window.setInterval(() => {
-      void api
-        .getAssets()
-        .then((next) => {
-          setAssets(next);
+    const task = assets?.active_task;
+    if (!task || !assetTaskRunning(task)) return;
+    let cancelled = false;
+    let timer: number;
+    let failures = 0;
+    const interrupted = (status: AssetStatusDto, error: string) => {
+      setAssets({
+        ...status,
+        active_task: { ...task, stage: "failed", message: "无法确认安装结果", error },
+      });
+    };
+    const poll = async () => {
+      try {
+        const next = await api.getAssets();
+        if (cancelled) return;
+        failures = 0;
+        if (!next.active_task) {
+          interrupted(next, "安装任务已中断，请检查当前启用的资源或重试。");
+          return;
+        }
+        setAssets(next);
+        if (!assetTaskRunning(next.active_task)) {
           if (next.active_task?.stage === "completed") {
             void api.getModels().then(setModels).catch(() => {});
+            void api.getStatus().then(setStatus).catch(() => {});
           }
-        })
-        .catch(() => {});
-    }, 800);
-    return () => window.clearInterval(id);
-  }, [assets?.active_task?.stage]);
+          return;
+        }
+      } catch {
+        // Retry transient IPC failures without overlapping polls.
+        if (!cancelled && ++failures >= 5) {
+          setStatus(null);
+          setDaemonError("安装进度查询中断");
+          interrupted(assets, "输入服务已断开。恢复连接后，请先刷新查看安装结果。");
+          return;
+        }
+      }
+      if (!cancelled) timer = window.setTimeout(poll, 800);
+    };
+    timer = window.setTimeout(poll, 800);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [assets?.active_task?.stage, assets?.active_task?.kind]);
+
+  const startAssetTask = async (kind: AssetInstallKind, start: () => Promise<string>, message: string) => {
+    const previous = assets ?? await api.getAssets();
+    await start();
+    setDaemonError(null);
+    if (!status) void api.getStatus().then(setStatus).catch(() => {});
+    // Start observing immediately after acceptance, even if the first poll fails.
+    setAssets({
+      ...previous,
+      active_task: { kind, stage: "resolving", message, downloaded_bytes: 0, total_bytes: 0 },
+    });
+    flash(message);
+  };
 
   const handleInstallRimeDict = async (includeWanxiang: boolean) => {
     try {
-      await api.installRimeDict(includeWanxiang, mirror);
-      const ast = await api.getAssets();
-      setAssets(ast);
-      flash("开始后台拉取雾凇拼音词库");
+      await startAssetTask("rime_dict", () => api.installRimeDict(includeWanxiang, mirror), "正在安装雾凇拼音");
     } catch (e) {
-      flash(`拉取词库失败: ${String(e)}`, "error");
+      flash(`安装词库失败: ${String(e)}`, "error");
     }
   };
 
   const handleInstallLlamaRuntime = async (backend: RuntimeBackend = "auto") => {
     try {
-      await api.installLlamaRuntime(backend);
-      const ast = await api.getAssets();
-      setAssets(ast);
-      flash("开始后台下载 llama-server 运行时");
+      await startAssetTask("llama_runtime", () => api.installLlamaRuntime(backend), "开始后台下载 llama-server 运行时");
     } catch (e) {
       flash(`下载运行时失败: ${String(e)}`, "error");
     }

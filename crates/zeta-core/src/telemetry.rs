@@ -5,45 +5,9 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-const MAX_LATENCY_SAMPLES: usize = 256;
+pub use zeta_types::StatsSnapshot;
 
-/// Zero-plaintext runtime telemetry snapshot shared between `zeta-daemon`, `zeta-cli`, and GUI.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct StatsSnapshot {
-    pub uptime_secs: u64,
-    pub day_key: String,
-    pub total_keystrokes: u64,
-    pub l0_passthrough: u64,
-    pub l1_sync_evals: u64,
-    pub l1_latency_p50_us: u64,
-    pub l1_latency_p99_us: u64,
-    pub stream_replaces: u64,
-    pub tab_picks: u64,
-    pub undo_flips: u64,
-    pub l2_requests: u64,
-    pub l2_errors: u64,
-    pub l2_latency_p50_ms: u64,
-    pub l2_latency_p99_ms: u64,
-    pub semantic_triggers: u64,
-    pub semantic_suggestions: u64,
-    pub semantic_accepts: u64,
-    pub semantic_auto_applies: u64,
-    pub semantic_ignores: u64,
-    pub semantic_undos: u64,
-    pub semantic_errors: u64,
-    pub semantic_latency_p50_ms: u64,
-    pub semantic_latency_p99_ms: u64,
-    pub privacy_password_blocks: u64,
-    pub privacy_app_blocks: u64,
-    pub privacy_secret_blocks: u64,
-    pub cloud_daily_requests: u64,
-    pub cloud_daily_prompt_tokens: u64,
-    pub cloud_daily_completion_tokens: u64,
-    pub cloud_daily_estimated_cost_usd: f64,
-    pub cloud_budget_tripped: bool,
-    pub daily_max_requests: u32,
-    pub daily_max_cost_usd: f64,
-}
+const MAX_LATENCY_SAMPLES: usize = 256;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct PersistedCounters {

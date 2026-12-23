@@ -1,0 +1,18 @@
+[package]
+name = "zeta-client"
+version.workspace = true
+edition.workspace = true
+
+[features]
+input = []
+tray = []
+control = []
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+zeta-types = { path = "../zeta-types", features = ["config"] }
+zeta-protocol = { path = "../zeta-protocol" }
+
+[dev-dependencies]
+tempfile = "3"

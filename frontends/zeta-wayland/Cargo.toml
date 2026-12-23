@@ -4,15 +4,15 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+zeta-linux = { path = "../../platforms/linux" }
+zeta-frontend = { path = "../../crates/zeta-frontend" }
 anyhow.workspace = true
 clap.workspace = true
 libc.workspace = true
-serde.workspace = true
-serde_json.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
-zeta-core = { path = "../../crates/zeta-core" }
-zeta-protocol = { path = "../../crates/zeta-protocol" }
+zeta-types = { path = "../../crates/zeta-types", features = ["config"] }
+zeta-client = { path = "../../crates/zeta-client", features = ["input", "tray"] }
 
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "unstable", "staging"] }
@@ -24,4 +24,6 @@ pangocairo = "0.20"
 ksni = { version = "0.3", features = ["blocking"] }
 
 [dev-dependencies]
+serde_json.workspace = true
+zeta-protocol = { path = "../../crates/zeta-protocol" }
 tempfile = "3"

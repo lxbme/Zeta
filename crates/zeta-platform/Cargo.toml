@@ -1,0 +1,11 @@
+[package]
+name = "zeta-platform"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+tokio = { version = "1", features = ["sync"] }
+zeta-types = { path = "../zeta-types" }
+
+[dev-dependencies]
+tokio.workspace = true

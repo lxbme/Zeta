@@ -15,7 +15,7 @@ use tokio_tungstenite::{
     },
 };
 use uuid::Uuid;
-use zeta_core::voice::{Provider, QwenModel, VoiceConfig};
+use zeta_types::voice::{Provider, QwenModel, VoiceConfig};
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 type Result<T> = std::result::Result<T, &'static str>;
@@ -400,7 +400,7 @@ impl Transcriber {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zeta_core::voice::Delay;
+    use zeta_types::voice::Delay;
 
     #[test]
     fn bailian_smoothing_preserves_each_models_preview_settings() {

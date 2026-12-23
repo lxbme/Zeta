@@ -17,7 +17,8 @@ use zeta_llm::LlmClient;
 use zeta_protocol::{PersonalCommand, PersonalKey, PersonalLanguage, PersonalResult};
 use zeta_protocol::ipc::async_roundtrip;
 use zeta_protocol::{
-    CheckSeverity, DaemonRequest, DaemonResponse, DoctorCheck, DoctorReport, LocalBackendMode,
+    AssetInstallKind, AssetTaskProgressDto, CheckSeverity, DaemonRequest, DaemonResponse, DoctorCheck,
+    DoctorReport, LocalBackendMode,
     PROTOCOL_VERSION, RuntimeBackend, RuntimeConfigPatch,
 };
 #[cfg(feature = "rime")]
@@ -901,7 +902,7 @@ async fn cmd_init(
                 } else {
                     println!("\nStarted Rime dictionary download into {detail}");
                     println!("Monitoring progress...");
-                    poll_asset_task(config, socket).await?;
+                    poll_asset_task(config, socket, AssetInstallKind::RimeDict).await?;
                 }
             }
             DaemonResponse::Error { message } => bail!("{message}"),
@@ -911,16 +912,33 @@ async fn cmd_init(
     Ok(())
 }
 
-async fn poll_asset_task(config: &ZetaConfig, socket: Option<PathBuf>) -> Result<()> {
+fn asset_progress(resp: DaemonResponse, expected: AssetInstallKind) -> Result<AssetTaskProgressDto> {
+    let status = match resp {
+        DaemonResponse::Assets { status } => status,
+        DaemonResponse::Error { message } => bail!("{message}"),
+        other => bail!("unexpected response while installing assets: {other:?}"),
+    };
+    status.active_task.filter(|task| task.kind == expected)
+        .context("Lost track of the installation. Check the active assets before retrying.")
+}
+
+#[test]
+fn interrupted_installation_cannot_report_success() {
+    let error = DaemonResponse::Error { message: "interrupted".into() };
+    let result = asset_progress(error, AssetInstallKind::RimeDict);
+    assert_eq!(result.unwrap_err().to_string(), "interrupted");
+    assert!(asset_progress(DaemonResponse::NoUpdate, AssetInstallKind::RimeDict).is_err());
+}
+
+async fn poll_asset_task(
+    config: &ZetaConfig,
+    socket: Option<PathBuf>,
+    expected: AssetInstallKind,
+) -> Result<()> {
     loop {
         tokio::time::sleep(std::time::Duration::from_millis(800)).await;
         let resp = send_daemon_request(config, socket.clone(), &DaemonRequest::GetAssets).await?;
-        let DaemonResponse::Assets { status } = resp else {
-            break;
-        };
-        let Some(task) = status.active_task else {
-            break;
-        };
+        let task = asset_progress(resp, expected)?;
         if task.total_bytes > 0 {
             let mb = task.downloaded_bytes as f64 / (1024.0 * 1024.0);
             let total_mb = task.total_bytes as f64 / (1024.0 * 1024.0);
@@ -942,7 +960,6 @@ async fn poll_asset_task(config: &ZetaConfig, socket: Option<PathBuf>) -> Result
             );
         }
     }
-    Ok(())
 }
 
 async fn cmd_sandbox(
@@ -1531,7 +1548,7 @@ async fn cmd_models(config: &ZetaConfig, action: ModelsCmd) -> Result<()> {
             match resp {
                 DaemonResponse::AssetTaskStarted { detail, .. } => {
                     println!("Installing prebuilt llama-server runtime into {detail}...");
-                    poll_asset_task(config, socket).await?;
+                    poll_asset_task(config, socket, AssetInstallKind::LlamaRuntime).await?;
                 }
                 DaemonResponse::Error { message } => bail!("{message}"),
                 other => bail!("unexpected response: {other:?}"),

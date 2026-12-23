@@ -1,63 +1,56 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod ipc;
-
+#[cfg(not(target_os = "linux"))]
+use tauri::Manager;
 #[cfg(not(target_os = "linux"))]
 use tauri::menu::{Menu, MenuItem};
 #[cfg(not(target_os = "linux"))]
 use tauri::tray::TrayIconBuilder;
-#[cfg(not(target_os = "linux"))]
-use tauri::Manager;
-#[cfg(not(target_os = "linux"))]
-use zeta_core::{InputMode, SemanticApplyMode};
-use zeta_core::{DownloadMirror, ThemeConfig};
-use zeta_protocol::{
-    AssetStatusDto, ConfigSummary, DaemonRequest, DaemonResponse, DoctorReport, LlmProfileUpsert,
-    LocalBackendMode, MemoryEntryDto, ModelsOverviewDto, PersonalCommand, PersonalReply,
-    ProfileProbeResult, RuntimeBackend, RuntimeConfigPatch,
+use zeta_client::control::{
+    AssetStatusDto, ConfigSummary, ControlClient, DoctorReport, LlmProfileUpsert, LocalBackendMode,
+    MemoryEntryDto, ModelsOverviewDto, PersonalCommand, PersonalReply, ProfileProbeResult,
+    Reloaded, RuntimeBackend, RuntimeConfigPatch, Status, VoiceKeyEdit,
 };
+#[cfg(not(target_os = "linux"))]
+use zeta_client::tray::TrayAction;
+use zeta_types::{DownloadMirror, ThemeConfig};
+#[cfg(not(target_os = "linux"))]
+use zeta_types::{InputMode, SemanticApplyMode};
 
-#[tauri::command]
-fn get_status() -> Result<DaemonResponse, String> {
-    ipc::call_daemon(&DaemonRequest::Status)
+fn control() -> Result<ControlClient, String> {
+    zeta_client::load_socket_path(None)
+        .map(ControlClient::new)
+        .map_err(|e| format!("config error: {e}"))
 }
 
 #[tauri::command]
-fn get_stats() -> Result<zeta_core::StatsSnapshot, String> {
-    match ipc::call_daemon(&DaemonRequest::GetStats)? {
-        DaemonResponse::Stats { stats } => Ok(stats),
-        DaemonResponse::Error { message } => Err(message),
-        other => Err(format!("unexpected response: {other:?}")),
-    }
+fn get_status() -> Result<Status, String> {
+    control()?.get_status()
+}
+
+#[tauri::command]
+fn get_stats() -> Result<zeta_types::StatsSnapshot, String> {
+    control()?.get_stats()
 }
 
 #[tauri::command]
 fn reset_stats() -> Result<(), String> {
-    ipc::call_daemon(&DaemonRequest::ResetStats)?;
-    Ok(())
+    control()?.reset_stats()
 }
 
 #[tauri::command]
 fn get_doctor() -> Result<DoctorReport, String> {
-    match ipc::call_daemon(&DaemonRequest::Doctor)? {
-        DaemonResponse::Doctor { report } => Ok(report),
-        DaemonResponse::Error { message } => Err(message),
-        other => Err(format!("unexpected response: {other:?}")),
-    }
+    control()?.get_doctor()
 }
 
 #[tauri::command]
-fn reload_config() -> Result<DaemonResponse, String> {
-    ipc::call_daemon(&DaemonRequest::ReloadConfig)
+fn reload_config() -> Result<Reloaded, String> {
+    control()?.reload_config()
 }
 
 #[tauri::command]
 fn get_config() -> Result<ConfigSummary, String> {
-    match ipc::call_daemon(&DaemonRequest::GetConfig)? {
-        DaemonResponse::Config { config } => Ok(config),
-        DaemonResponse::Error { message } => Err(message),
-        other => Err(format!("unexpected response: {other:?}")),
-    }
+    control()?.get_config()
 }
 
 #[tauri::command]
@@ -65,29 +58,17 @@ fn update_runtime_config(
     patch: RuntimeConfigPatch,
     persist: bool,
 ) -> Result<ConfigSummary, String> {
-    match ipc::call_daemon(&DaemonRequest::UpdateRuntimeConfig { patch, persist })? {
-        DaemonResponse::Config { config } => Ok(config),
-        DaemonResponse::Error { message } => Err(message),
-        other => Err(format!("unexpected response: {other:?}")),
-    }
+    control()?.update_runtime_config(patch, persist)
 }
 
 #[tauri::command]
 fn get_models() -> Result<ModelsOverviewDto, String> {
-    match ipc::call_daemon(&DaemonRequest::GetModels)? {
-        DaemonResponse::Models { overview } => Ok(overview),
-        DaemonResponse::Error { message } => Err(message),
-        other => Err(format!("unexpected response: {other:?}")),
-    }
+    control()?.get_models()
 }
 
 #[tauri::command]
 fn download_model(model_id: String, mirror: Option<DownloadMirror>) -> Result<String, String> {
-    match ipc::call_daemon(&DaemonRequest::DownloadModel { model_id, mirror })? {
-        DaemonResponse::DownloadStarted { url, .. } => Ok(url),
-        DaemonResponse::Error { message } => Err(message),
-        other => Err(format!("unexpected response: {other:?}")),
-    }
+    control()?.download_model(model_id, mirror)
 }
 
 #[tauri::command]
@@ -97,16 +78,7 @@ fn select_local_backend(
     ollama_profile: Option<String>,
     persist: bool,
 ) -> Result<ModelsOverviewDto, String> {
-    match ipc::call_daemon(&DaemonRequest::SelectLocalBackend {
-        mode,
-        model_id,
-        ollama_profile,
-        persist,
-    })? {
-        DaemonResponse::Models { overview } => Ok(overview),
-        DaemonResponse::Error { message } => Err(message),
-        other => Err(format!("unexpected response: {other:?}")),
-    }
+    control()?.select_local_backend(mode, model_id, ollama_profile, persist)
 }
 
 #[tauri::command]
@@ -114,20 +86,12 @@ fn upsert_llm_profile(
     profile: LlmProfileUpsert,
     persist: bool,
 ) -> Result<ModelsOverviewDto, String> {
-    match ipc::call_daemon(&DaemonRequest::UpsertLlmProfile { profile, persist })? {
-        DaemonResponse::Models { overview } => Ok(overview),
-        DaemonResponse::Error { message } => Err(message),
-        other => Err(format!("unexpected response: {other:?}")),
-    }
+    control()?.upsert_llm_profile(profile, persist)
 }
 
 #[tauri::command]
 fn delete_llm_profile(name: String, persist: bool) -> Result<ModelsOverviewDto, String> {
-    match ipc::call_daemon(&DaemonRequest::DeleteLlmProfile { name, persist })? {
-        DaemonResponse::Models { overview } => Ok(overview),
-        DaemonResponse::Error { message } => Err(message),
-        other => Err(format!("unexpected response: {other:?}")),
-    }
+    control()?.delete_llm_profile(name, persist)
 }
 
 #[tauri::command]
@@ -141,61 +105,40 @@ fn open_voice_key_page(page: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn list_voice_inputs() -> Result<Option<zeta_core::voice::InputDevices>, String> {
+async fn list_voice_inputs() -> Result<Option<zeta_types::voice::InputDevices>, String> {
     if !cfg!(target_os = "linux") {
         return Ok(None);
     }
-    tauri::async_runtime::spawn_blocking(|| {
-        match ipc::call_daemon(&DaemonRequest::ListVoiceInputs)? {
-            DaemonResponse::VoiceInputs { inputs } => Ok(Some(inputs)),
-            DaemonResponse::Error { message } => Err(message),
-            _ => Err("输入设备响应无效".into()),
-        }
-    })
-    .await
-    .map_err(|_| "无法获取输入设备，请重试".to_owned())?
+    tauri::async_runtime::spawn_blocking(|| control()?.list_voice_inputs().map(Some))
+        .await
+        .map_err(|_| "无法获取输入设备，请重试".to_owned())?
 }
 
 #[tauri::command]
 async fn probe_voice(
-    config: zeta_core::voice::VoiceConfig,
-    key: Option<zeta_protocol::VoiceKeyEdit>,
+    config: zeta_types::voice::VoiceConfig,
+    key: Option<VoiceKeyEdit>,
 ) -> Result<ProfileProbeResult, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        match ipc::call_daemon(&DaemonRequest::ProbeVoice { config, key })? {
-            DaemonResponse::ProfileProbe { result } => Ok(result),
-            DaemonResponse::Error { message } => Err(message),
-            _ => Err("语音服务响应无效".into()),
-        }
-    })
-    .await
-    .map_err(|_| "连接测试失败".to_owned())?
+    tauri::async_runtime::spawn_blocking(move || control()?.probe_voice(config, key))
+        .await
+        .map_err(|_| "连接测试失败".to_owned())?
 }
 
 #[tauri::command]
 fn probe_llm_profile(name: String) -> Result<ProfileProbeResult, String> {
-    match ipc::call_daemon(&DaemonRequest::ProbeLlmProfile { name })? {
-        DaemonResponse::ProfileProbe { result } => Ok(result),
-        DaemonResponse::Error { message } => Err(message),
-        other => Err(format!("unexpected response: {other:?}")),
-    }
+    control()?.probe_llm_profile(name)
 }
 
 #[tauri::command]
 fn get_theme() -> Result<ThemeConfig, String> {
-    match ipc::call_daemon(&DaemonRequest::GetTheme) {
-        Ok(DaemonResponse::Theme { theme, .. }) => Ok(theme),
-        _ => ThemeConfig::load_or_default(None).map_err(|e| e.to_string()),
-    }
+    control()
+        .and_then(|client| client.get_theme())
+        .or_else(|_| ThemeConfig::load_or_default(None).map_err(|e| e.to_string()))
 }
 
 #[tauri::command]
 fn update_theme(theme: ThemeConfig, persist: bool) -> Result<ThemeConfig, String> {
-    match ipc::call_daemon(&DaemonRequest::UpdateTheme { theme, persist })? {
-        DaemonResponse::Theme { theme, .. } => Ok(theme),
-        DaemonResponse::Error { message } => Err(message),
-        other => Err(format!("unexpected response: {other:?}")),
-    }
+    control()?.update_theme(theme, persist)
 }
 
 #[tauri::command]
@@ -209,10 +152,9 @@ async fn personal(command: PersonalCommand) -> Result<PersonalReply, String> {
     // Management can wait for a durable receipt. Keep the webview responsive
     // and never echo a key, response payload or IPC error into diagnostics.
     tauri::async_runtime::spawn_blocking(move || {
-        match ipc::call_daemon(&DaemonRequest::Personal { command }) {
-            Ok(DaemonResponse::Personal(reply)) => Ok(reply),
-            _ => Err("无法连接个人词库，请检查服务版本和连接".to_owned()),
-        }
+        control()
+            .and_then(|client| client.personal(command))
+            .map_err(|_| "无法连接个人词库，请检查服务版本和连接".to_owned())
     })
     .await
     .map_err(|_| "个人词库请求失败".to_owned())?
@@ -220,56 +162,32 @@ async fn personal(command: PersonalCommand) -> Result<PersonalReply, String> {
 
 #[tauri::command]
 fn list_memory(limit: usize) -> Result<Vec<MemoryEntryDto>, String> {
-    match ipc::call_daemon(&DaemonRequest::ListMemory { limit })? {
-        DaemonResponse::MemoryList { entries } => Ok(entries),
-        DaemonResponse::Error { message } => Err(message),
-        other => Err(format!("unexpected response: {other:?}")),
-    }
+    control()?.list_memory(limit)
 }
 
 #[tauri::command]
 fn forget_memory(raw: String) -> Result<usize, String> {
-    match ipc::call_daemon(&DaemonRequest::ForgetMemory { raw })? {
-        DaemonResponse::MemoryModified { deleted } => Ok(deleted),
-        DaemonResponse::Error { message } => Err(message),
-        other => Err(format!("unexpected response: {other:?}")),
-    }
+    control()?.forget_memory(raw)
 }
 
 #[tauri::command]
 fn clear_memory() -> Result<usize, String> {
-    match ipc::call_daemon(&DaemonRequest::ClearMemory)? {
-        DaemonResponse::MemoryModified { deleted } => Ok(deleted),
-        DaemonResponse::Error { message } => Err(message),
-        other => Err(format!("unexpected response: {other:?}")),
-    }
+    control()?.clear_memory()
 }
 
 #[tauri::command]
 fn get_user_words() -> Result<(String, String), String> {
-    match ipc::call_daemon(&DaemonRequest::GetUserWords)? {
-        DaemonResponse::UserWords { path, content } => Ok((path, content)),
-        DaemonResponse::Error { message } => Err(message),
-        other => Err(format!("unexpected response: {other:?}")),
-    }
+    control()?.get_user_words()
 }
 
 #[tauri::command]
 fn save_user_words(content: String) -> Result<(String, String), String> {
-    match ipc::call_daemon(&DaemonRequest::SaveUserWords { content })? {
-        DaemonResponse::UserWords { path, content } => Ok((path, content)),
-        DaemonResponse::Error { message } => Err(message),
-        other => Err(format!("unexpected response: {other:?}")),
-    }
+    control()?.save_user_words(content)
 }
 
 #[tauri::command]
 fn get_assets() -> Result<AssetStatusDto, String> {
-    match ipc::call_daemon(&DaemonRequest::GetAssets)? {
-        DaemonResponse::Assets { status } => Ok(status),
-        DaemonResponse::Error { message } => Err(message),
-        other => Err(format!("unexpected response: {other:?}")),
-    }
+    control()?.get_assets()
 }
 
 #[tauri::command]
@@ -277,23 +195,12 @@ fn install_rime_dict(
     include_wanxiang: bool,
     mirror: Option<DownloadMirror>,
 ) -> Result<String, String> {
-    match ipc::call_daemon(&DaemonRequest::InstallRimeDict {
-        include_wanxiang,
-        mirror,
-    })? {
-        DaemonResponse::AssetTaskStarted { detail, .. } => Ok(detail),
-        DaemonResponse::Error { message } => Err(message),
-        other => Err(format!("unexpected response: {other:?}")),
-    }
+    control()?.install_rime_dict(include_wanxiang, mirror)
 }
 
 #[tauri::command]
 fn install_llama_runtime(backend: Option<RuntimeBackend>) -> Result<String, String> {
-    match ipc::call_daemon(&DaemonRequest::InstallLlamaRuntime { backend })? {
-        DaemonResponse::AssetTaskStarted { detail, .. } => Ok(detail),
-        DaemonResponse::Error { message } => Err(message),
-        other => Err(format!("unexpected response: {other:?}")),
-    }
+    control()?.install_llama_runtime(backend)
 }
 
 fn main() {
@@ -305,8 +212,13 @@ fn main() {
             {
                 let show_i =
                     MenuItem::with_id(app, "show", "打开 Zeta 控制中心", true, None::<&str>)?;
-                let stream_i =
-                    MenuItem::with_id(app, "mode_stream", "切换为流式替换模式", true, None::<&str>)?;
+                let stream_i = MenuItem::with_id(
+                    app,
+                    "mode_stream",
+                    "切换为流式替换模式",
+                    true,
+                    None::<&str>,
+                )?;
                 let popup_i =
                     MenuItem::with_id(app, "mode_popup", "切换为传统弹窗模式", true, None::<&str>)?;
                 let sem_i = MenuItem::with_id(
@@ -339,41 +251,19 @@ fn main() {
                                 let _ = win.set_focus();
                             }
                         }
-                        "mode_stream" => {
-                            let _ = ipc::call_daemon(&DaemonRequest::UpdateRuntimeConfig {
-                                patch: RuntimeConfigPatch {
-                                    input_mode: Some(InputMode::StreamReplace),
-                                    ..Default::default()
-                                },
-                                persist: true,
-                            });
+                        "quit" => app.exit(0),
+                        id => {
+                            let action = match id {
+                                "mode_stream" => TrayAction::InputMode(InputMode::StreamReplace),
+                                "mode_popup" => TrayAction::InputMode(InputMode::PreeditPopup),
+                                "sem_suggest" => {
+                                    TrayAction::Semantic(Some(SemanticApplyMode::Suggest))
+                                }
+                                "reload" => TrayAction::Reload,
+                                _ => return,
+                            };
+                            let _ = control().and_then(|client| client.apply_tray(action));
                         }
-                        "mode_popup" => {
-                            let _ = ipc::call_daemon(&DaemonRequest::UpdateRuntimeConfig {
-                                patch: RuntimeConfigPatch {
-                                    input_mode: Some(InputMode::PreeditPopup),
-                                    ..Default::default()
-                                },
-                                persist: true,
-                            });
-                        }
-                        "sem_suggest" => {
-                            let _ = ipc::call_daemon(&DaemonRequest::UpdateRuntimeConfig {
-                                patch: RuntimeConfigPatch {
-                                    semantic_enabled: Some(true),
-                                    semantic_apply_mode: Some(SemanticApplyMode::Suggest),
-                                    ..Default::default()
-                                },
-                                persist: true,
-                            });
-                        }
-                        "reload" => {
-                            let _ = ipc::call_daemon(&DaemonRequest::ReloadConfig);
-                        }
-                        "quit" => {
-                            app.exit(0);
-                        }
-                        _ => {}
                     })
                     .build(app);
             }
