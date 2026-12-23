@@ -215,7 +215,7 @@ async fn run(
             stop?;
             return Err("录音太短，请重新说话");
         }
-        recorder = Recorder::start(config.input_device.as_ref()) => recorder?,
+        recorder = Recorder::<crate::platform::Capture>::start(config.input_device.as_ref()) => recorder?,
     };
     let streaming = config.active_profile.streaming();
     // Bound any startup backlog by the recording limit, including the final short packet.

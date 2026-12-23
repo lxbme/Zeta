@@ -1,30 +1,14 @@
+pub use zeta_types::input::{
+    CollectionOffer, PersonalKey, PersonalLanguage, PersonalResult, VoiceCommand, VoiceEvent,
+};
 pub mod ipc;
 
 use serde::{Deserialize, Serialize};
-use zeta_core::voice::{InputDevices, Provider, VoiceConfig};
-use zeta_core::{
+use zeta_types::voice::{InputDevices, Provider, VoiceConfig};
+use zeta_types::{
     Candidate, CandidateLang, DownloadMirror, EngineAction, InputMode, KeyModifiers,
     LlmProviderKind, ModelCatalogEntry, SemanticApplyMode, StatsSnapshot, ThemeConfig,
 };
-
-/// After VoiceStart this connection carries only voice commands/events. EOF cancels.
-#[derive(Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum VoiceCommand {
-    Stop,
-    Retry,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(tag = "event", rename_all = "snake_case")]
-pub enum VoiceEvent {
-    Level { millis: u32, level: u8 },
-    Preview { text: String },
-    Transcribing,
-    Retryable { message: String },
-    Failed { message: String },
-    Text { text: String, same_window: bool },
-}
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct VoiceKeyEdit {
@@ -321,29 +305,6 @@ pub struct AssetStatusDto {
     pub active_task: Option<AssetTaskProgressDto>,
 }
 
-/// Stable semantic keys. Each reading item is a complete Mandarin syllable.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PersonalLanguage {
-    Chinese,
-    English,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CollectionOffer {
-    pub token: String,
-    pub key: PersonalKey,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PersonalKey {
-    pub lang: PersonalLanguage,
-    pub reading: Vec<String>,
-    pub text: String,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PersonalCommand {
@@ -393,20 +354,6 @@ pub struct PersonalStatus {
     pub tab_enabled: bool,
     pub rime_active: bool,
     pub rime_skipped: usize,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PersonalResult {
-    Ok,
-    Saved,
-    Pending,
-    Unsaved,
-    AlreadyRetained,
-    Stale,
-    Invalid,
-    Rejected,
-    Unavailable,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

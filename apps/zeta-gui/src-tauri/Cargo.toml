@@ -15,5 +15,5 @@ open = "5"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tauri = { version = "2", features = ["tray-icon"] }
-zeta-core = { path = "../../../crates/zeta-core" }
-zeta-protocol = { path = "../../../crates/zeta-protocol" }
+zeta-types = { path = "../../../crates/zeta-types", features = ["config"] }
+zeta-client = { path = "../../../crates/zeta-client", features = ["control", "tray"] }

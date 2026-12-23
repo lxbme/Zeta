@@ -2915,13 +2915,31 @@ version = "0.2.2"
 dependencies = [
  "base64 0.22.1",
  "futures-util",
- "libc",
  "reqwest",
  "serde_json",
  "tokio",
  "tokio-tungstenite",
  "uuid",
- "zeta-core",
+ "zeta-platform",
+ "zeta-types",
+]
+
+[[package]]
+name = "zeta-assets"
+version = "0.2.2"
+dependencies = [
+ "anyhow",
+ "flate2",
+ "reqwest",
+ "serde_json",
+ "sha2",
+ "tar",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "zeta-protocol",
+ "zeta-types",
+ "zip",
 ]
 
 [[package]]
@@ -2942,18 +2960,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "zeta-client"
+version = "0.2.2"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "zeta-protocol",
+ "zeta-types",
+]
+
+[[package]]
 name = "zeta-core"
 version = "0.2.2"
 dependencies = [
  "anyhow",
- "dirs",
  "rusqlite",
  "serde",
  "serde_json",
  "tempfile",
- "toml 0.8.23",
- "url",
  "zeta-personal",
+ "zeta-types",
 ]
 
 [[package]]
@@ -2962,25 +2989,44 @@ version = "0.2.2"
 dependencies = [
  "anyhow",
  "clap",
- "flate2",
  "getrandom 0.4.3",
  "reqwest",
  "serde",
  "serde_json",
- "tar",
  "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
- "wayland-client",
- "wayland-protocols-wlr",
  "zeta-asr",
+ "zeta-assets",
  "zeta-core",
+ "zeta-linux",
  "zeta-llm",
  "zeta-personal",
+ "zeta-platform",
  "zeta-protocol",
  "zeta-rime",
- "zip",
+]
+
+[[package]]
+name = "zeta-frontend"
+version = "0.2.2"
+dependencies = [
+ "zeta-types",
+]
+
+[[package]]
+name = "zeta-linux"
+version = "0.2.2"
+dependencies = [
+ "libc",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "wayland-client",
+ "wayland-protocols-wlr",
+ "zeta-platform",
+ "zeta-types",
 ]
 
 [[package]]
@@ -3012,13 +3058,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "zeta-platform"
+version = "0.2.2"
+dependencies = [
+ "tokio",
+ "zeta-types",
+]
+
+[[package]]
 name = "zeta-protocol"
 version = "0.2.2"
 dependencies = [
  "serde",
  "serde_json",
  "tokio",
- "zeta-core",
+ "zeta-types",
 ]
 
 [[package]]
@@ -3035,6 +3089,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "zeta-types"
+version = "0.2.2"
+dependencies = [
+ "anyhow",
+ "dirs",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "toml 0.8.23",
+ "url",
+]
+
+[[package]]
 name = "zeta-wayland"
 version = "0.2.2"
 dependencies = [
@@ -3045,7 +3112,6 @@ dependencies = [
  "libc",
  "pango",
  "pangocairo",
- "serde",
  "serde_json",
  "tempfile",
  "tracing",
@@ -3054,8 +3120,11 @@ dependencies = [
  "wayland-protocols",
  "wayland-protocols-misc",
  "xkbcommon",
- "zeta-core",
+ "zeta-client",
+ "zeta-frontend",
+ "zeta-linux",
  "zeta-protocol",
+ "zeta-types",
 ]
 
 [[package]]

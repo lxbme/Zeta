@@ -137,6 +137,7 @@ impl SpellingSearch {
         if self.columns.is_empty() {
             self.columns.push(vec![Path::default()]);
         }
+        let bigrams = pinyin.bigrams();
         for end in self.columns.len()..=input.len() {
             let mut paths = Vec::new();
             for start in end.saturating_sub(7)..end {
@@ -161,7 +162,7 @@ impl SpellingSearch {
                         }
                         let pair = prev
                             .last
-                            .and_then(|a| pinyin.bigrams().map(|m| m.score(a, edge.id)))
+                            .and_then(|a| bigrams.as_ref().map(|m| m.score(a, edge.id)))
                             .unwrap_or(0);
                         let mut next = prev.clone();
                         next.cost += 36 + edge.penalty - pair - 5 * i32::from(learned);

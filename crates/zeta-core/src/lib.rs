@@ -1,17 +1,13 @@
-pub mod voice;
-pub mod config;
+pub use zeta_types::{config, models, theme, types, voice};
 pub mod context;
 pub mod engine;
 pub mod hybrid;
 pub mod lexicon;
 pub mod memory;
-pub mod models;
 mod personal;
 pub mod pinyin;
 mod spelling;
 pub mod telemetry;
-pub mod theme;
-pub mod types;
 
 pub use config::{
     InputMode, KeyCombo, LexiconConfig, LlmConfig, LlmProfile, LlmProviderKind, LlmStrategy,

@@ -37,6 +37,7 @@ void zeta_rime_destroy(uintptr_t session);
 int zeta_rime_learn(const char* name, const char* reading, const char* text,
                     const char* const* characters, size_t count);
 
+int zeta_rime_wanxiang_configured(void);
 void zeta_rime_shutdown(uintptr_t session);
 
 #ifdef __cplusplus

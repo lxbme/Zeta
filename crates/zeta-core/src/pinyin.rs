@@ -65,7 +65,7 @@ pub trait PinyinEngine: Send + Sync {
         )
     }
     fn name(&self) -> &'static str;
-    fn bigrams(&self) -> Option<&PinyinBigrams> {
+    fn bigrams(&self) -> Option<std::sync::Arc<PinyinBigrams>> {
         None
     }
 }

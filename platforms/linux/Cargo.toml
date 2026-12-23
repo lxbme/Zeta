@@ -1,0 +1,14 @@
+[package]
+name = "zeta-linux"
+version.workspace = true
+edition.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+wayland-client = "0.31"
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+zeta-platform = { path = "../../crates/zeta-platform" }
+zeta-types = { path = "../../crates/zeta-types" }

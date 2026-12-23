@@ -10,7 +10,6 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use clap::Parser;
 use wayland_client::Connection;
-use zeta_core::ZetaConfig;
 
 use crate::client::PushSubscriber;
 use crate::wayland::WaylandImeState;
@@ -44,8 +43,10 @@ fn main() -> Result<()> {
         .init();
 
     let args = Args::parse();
-    let config = ZetaConfig::load_or_default(args.config.as_deref())?;
-    let socket_path = args.socket.unwrap_or_else(|| config.resolved_socket_path());
+    let socket_path = match args.socket {
+        Some(path) => path,
+        None => zeta_client::load_socket_path(args.config.as_deref())?,
+    };
 
     let conn = Connection::connect_to_env().context("connecting to Wayland display")?;
     let mut event_queue = conn.new_event_queue();
@@ -232,9 +233,7 @@ fn main() -> Result<()> {
     }
 
     state.cleanup();
-    let _ = state.client.request(&zeta_protocol::DaemonRequest::CloseSession {
-        session_id: state.session_id.clone(),
-    });
+    state.close_session();
     drop(tray_handle);
     Ok(())
 }

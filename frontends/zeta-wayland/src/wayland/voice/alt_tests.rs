@@ -3,6 +3,8 @@ use KeyState::{Pressed, Released};
 use std::io::{BufRead, BufReader};
 use std::os::unix::net::UnixListener;
 use wayland_client::Proxy;
+use zeta_protocol::DaemonResponse;
+use zeta_types::{EngineAction, keysym};
 
 const LEFT_ALT: u32 = 56;
 const RIGHT_ALT: u32 = 100;
@@ -39,8 +41,8 @@ impl Keyboard {
         ime.grab = Some(im.grab_keyboard(&qh, ()));
         ime.im = Some(im);
         ime.vk = Some(vk.create_virtual_keyboard(&seat, &qh, ()));
-        ime.active = true;
-        ime.chromium_client = true;
+        ime.session.field.active = true;
+        ime.session.virtual_backspace = true;
         let keymap = xkb::Keymap::new_from_names(
             &ime.xkb_ctx,
             "evdev",
@@ -127,18 +129,36 @@ fn bare_left_alt_and_voice_confirmation_never_reach_the_menu() {
 
     kb.ime.voice.config.enabled = true;
     kb.ime.voice.config.hotkey = "RightAlt".to_owned().try_into().unwrap();
-    kb.ime.voice.reset(Phase::Confirm("hello".into()));
+    let now = Instant::now();
+    let field = kb.ime.session.field;
+    kb.ime.voice.config.mode = zeta_types::voice::Mode::Toggle;
+    kb.ime.voice.press(kb.ime.keystroke(RIGHT_ALT), field, now);
+    kb.ime
+        .voice
+        .release(zeta_types::input::PhysicalKey::RightAlt, field);
+    kb.ime.voice.event(
+        zeta_types::input::VoiceEvent::Text {
+            text: "hello".into(),
+            same_window: false,
+        },
+        field,
+        now,
+    );
+    assert!(matches!(kb.ime.voice.phase(), Phase::Confirm(_)));
     kb.key(LEFT_ALT, Pressed);
     kb.key(ENTER, Pressed);
-    assert!(matches!(kb.ime.voice.phase, Phase::Idle));
+    assert!(matches!(kb.ime.voice.phase(), Phase::Idle));
     kb.key(LEFT_ALT, Released);
     kb.key(ENTER, Released);
     kb.assert_no_shortcut();
 
     kb.key(RIGHT_ALT, Pressed);
-    assert_eq!(kb.ime.voice.modifier, Some(RIGHT_ALT));
+    assert_eq!(
+        kb.ime.voice.modifier(),
+        Some(zeta_types::input::PhysicalKey::RightAlt)
+    );
     kb.key(RIGHT_ALT, Released);
-    assert!(kb.ime.voice.modifier.is_none());
+    assert!(kb.ime.voice.modifier().is_none());
     kb.assert_no_shortcut();
 }
 
@@ -151,7 +171,7 @@ fn consumed_alt_chords_keep_alt_private_until_a_real_app_shortcut() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("daemon.sock");
     let listener = UnixListener::bind(&path).unwrap();
-    kb.ime.client = DaemonClient::new(path);
+    kb.ime.client = InputClient::new(path, "test".into());
     let daemon = std::thread::spawn(move || {
         let mut stream = BufReader::new(listener.accept().unwrap().0);
         for expected in [keysym::RETURN, keysym::BACKSPACE, b'f' as u32] {
@@ -220,10 +240,10 @@ fn left_alt_stays_native_outside_chromium_text_input() {
         (true, true, false, true),
     ] {
         let mut kb = Keyboard::new();
-        kb.ime.active = active;
-        kb.ime.chromium_client = chromium;
-        kb.ime.is_password = password;
-        kb.ime.is_address = address;
+        kb.ime.session.field.active = active;
+        kb.ime.session.virtual_backspace = chromium;
+        kb.ime.session.field.is_password = password;
+        kb.ime.session.field.is_address = address;
         kb.key(LEFT_ALT, Pressed);
         assert_eq!(kb.events(), [Key(LEFT_ALT, Pressed), Mods(kb.alt)]);
         kb.key(LEFT_ALT, Released);
@@ -235,12 +255,12 @@ fn left_alt_stays_native_outside_chromium_text_input() {
 fn focus_change_does_not_send_an_unmatched_alt_release() {
     let mut kb = Keyboard::new();
     kb.key(LEFT_ALT, Pressed);
-    kb.ime.active = false;
+    kb.ime.session.field.active = false;
     kb.key(LEFT_ALT, Released);
     kb.assert_no_shortcut();
 
     kb.key(LEFT_ALT, Pressed);
-    kb.ime.active = true;
+    kb.ime.session.field.active = true;
     kb.key(LEFT_ALT, Released);
     assert_eq!(
         kb.events(),
@@ -291,7 +311,7 @@ fn check_picker_collection(chromium_client: bool) {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("daemon.sock");
     let listener = UnixListener::bind(&path).unwrap();
-    kb.ime.client = DaemonClient::new(path);
+    kb.ime.client = InputClient::new(path, "test".into());
     let registry = kb.ime.conn.display().get_registry(&kb.qh, ());
     kb.ime.compositor = Some(registry.bind(4, 5, &kb.qh, ()));
     kb.ime.shm = Some(registry.bind(5, 1, &kb.qh, ()));
@@ -299,7 +319,7 @@ fn check_picker_collection(chromium_client: bool) {
     kb.ime.pending.active = true;
     kb.ime.pending.ordinary_text = true;
     kb.ime.pending.has_surrounding = true;
-    kb.ime.surrounding_before = Some(String::new());
+    kb.ime.session.context.before = Some(String::new());
 
     let server = std::thread::spawn(move || {
         let mut stream = BufReader::new(listener.accept().unwrap().0);
@@ -323,12 +343,12 @@ fn check_picker_collection(chromium_client: bool) {
             composition: Some("林钰  mo".into()),
             preedit: String::new(),
             cursor: 0,
-            candidates: vec![zeta_core::Candidate {
+            candidates: vec![zeta_types::Candidate {
                 text: "墨".into(),
                 raw_input: "mo".into(),
-                lang: zeta_core::CandidateLang::Chinese,
+                lang: zeta_types::CandidateLang::Chinese,
                 score: 1.,
-                source: zeta_core::CandidateSource::Rime,
+                source: zeta_types::CandidateSource::Rime,
                 comment: None,
             }],
             selected_index: 0,

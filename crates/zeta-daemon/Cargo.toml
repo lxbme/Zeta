@@ -8,19 +8,18 @@ default = ["rime"]
 rime = ["dep:zeta-rime"]
 
 [dependencies]
+zeta-assets = { path = "../zeta-assets" }
+zeta-platform = { path = "../zeta-platform" }
 zeta-personal = { path = "../zeta-personal" }
 anyhow.workspace = true
 clap.workspace = true
-flate2 = "1"
 getrandom = "0.4"
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tar = "0.4"
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
-zip = { version = "2", default-features = false, features = ["deflate"] }
 zeta-core = { path = "../zeta-core" }
 zeta-protocol = { path = "../zeta-protocol", features = ["tokio-ipc"] }
 zeta-rime = { path = "../zeta-rime", optional = true }
@@ -28,8 +27,7 @@ zeta-llm = { path = "../zeta-llm" }
 zeta-asr = { path = "../zeta-asr" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-wayland-client = "0.31"
-wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+zeta-linux = { path = "../../platforms/linux" }
 
 [dev-dependencies]
 tempfile = "3"

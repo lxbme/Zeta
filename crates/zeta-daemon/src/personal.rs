@@ -53,7 +53,8 @@ impl Personal {
         this
     }
 
-    fn replay(&self) {
+    pub(crate) fn replay(&self) {
+        self.skipped.lock().unwrap().clear();
         if !self.backend.supports_word_learning() {
             return;
         }

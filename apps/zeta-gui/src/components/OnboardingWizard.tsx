@@ -1,3 +1,4 @@
+import { assetTaskRunning } from "../assetTask";
 import { useState } from "react";
 import {
   ArrowLeft,
@@ -126,12 +127,20 @@ export function OnboardingWizard({
   const [probeMsg, setProbeMsg] = useState<string | null>(null);
   const [finishing, setFinishing] = useState(false);
 
+  const [includeWanxiang, setIncludeWanxiang] = useState(true);
+  const [startingDict, setStartingDict] = useState(false);
   const activeTask = assets?.active_task;
-  const taskRunning =
-    activeTask?.stage === "downloading" ||
-    activeTask?.stage === "extracting" ||
-    activeTask?.stage === "resolving";
+  const taskRunning = startingDict || assetTaskRunning(activeTask);
   const dictTaskActive = activeTask?.kind === "rime_dict";
+  const installingDict = startingDict || (dictTaskActive && taskRunning);
+  const installDictionary = async () => {
+    setStartingDict(true);
+    try {
+      await onInstallRimeDict(includeWanxiang);
+    } finally {
+      setStartingDict(false);
+    }
+  };
   const runtimeTaskActive = activeTask?.kind === "llama_runtime";
 
   const modelDl = models?.active_download;
@@ -232,7 +241,7 @@ export function OnboardingWizard({
               {isDark ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
               {isDark ? "浅色" : "深色"}
             </Button>
-            <Button size="xs" variant="ghost" onClick={() => onComplete()}>
+            <Button size="xs" variant="ghost" disabled={installingDict} onClick={() => onComplete()}>
               <X className="h-3.5 w-3.5" />
               跳过引导
             </Button>
@@ -252,6 +261,7 @@ export function OnboardingWizard({
               <button
                 key={num}
                 type="button"
+                disabled={installingDict && !active}
                 onClick={() => setStep(num)}
                 className={`flex items-center justify-center gap-1.5 rounded-lg py-1.5 transition-colors ${
                   active
@@ -277,14 +287,14 @@ export function OnboardingWizard({
               <div className="grid grid-cols-2 gap-3">
                 <div className="rounded-xl border border-border/80 bg-card p-3.5">
                   <div className="flex items-center justify-between text-[12px] text-muted-foreground">
-                    <span>守护进程 & 窗口感知</span>
-                    <span className={`flex items-center gap-1 font-medium ${okText}`}>
-                      <CheckCircle2 className="h-3.5 w-3.5" />
-                      在线
+                    <span>输入服务</span>
+                    <span className={`flex items-center gap-1 font-medium ${status ? okText : warnText}`}>
+                      {status && <CheckCircle2 className="h-3.5 w-3.5" />}
+                      {status ? "在线" : "未连接"}
                     </span>
                   </div>
                   <div className="mt-1.5 font-mono text-[12px] text-foreground">
-                    {status ? `${status.window_tracker} · ${status.pinyin_engine}` : "连接中..."}
+                    {status ? `${status.window_tracker} · ${status.pinyin_engine}` : "请检查输入服务是否已启动"}
                   </div>
                 </div>
                 <div className="rounded-xl border border-border/80 bg-card p-3.5">
@@ -299,7 +309,7 @@ export function OnboardingWizard({
                     </span>
                   </div>
                   <div className="mt-1.5 truncate font-mono text-[12px] text-foreground">
-                    {assets?.rime_schema || "pinyin_simp"}
+                    {assets?.rime_schema_ready ? assets.rime_schema : "尚未启用拼音方案"}
                     {assets?.wanxiang_gram_installed ? " + 万象模型" : ""}
                   </div>
                 </div>
@@ -309,30 +319,40 @@ export function OnboardingWizard({
                 <div className="flex items-start justify-between gap-4">
                   <div>
                     <h3 className="text-[13px] font-medium text-foreground">
-                      雾凇拼音 (rime-ice) + 万象语言模型
+                      雾凇拼音
                     </h3>
                     <p className="mt-1 text-[12px] text-muted-foreground">
-                      显著提升长句首选准确率与现代词汇覆盖（下载至{" "}
-                      <span className="font-mono text-foreground/85">
-                        {assets?.rime_ice_dir || "~/.local/share/zeta/rime-ice"}
-                      </span>
-                      ）。Arch 用户也可直接安装{" "}
-                      <span className="font-mono text-foreground/85">rime-ice-git</span>。
+                      词库约 17 MB。安装后自动启用，无需重启。
                     </p>
+                    <label className="mt-2 flex items-center gap-2 text-[12px]">
+                      <input
+                        type="checkbox"
+                        checked={includeWanxiang}
+                        disabled={taskRunning}
+                        onChange={(event) => setIncludeWanxiang(event.target.checked)}
+                      />
+                      同时安装万象语言模型（约 384 MB，帮助整句选词）
+                    </label>
+                    {assets?.wanxiang_gram_installed && !includeWanxiang && (
+                      <p className="mt-1 text-[12px] text-muted-foreground">
+                        仅安装雾凇拼音会停用当前的万象模型。
+                      </p>
+                    )}
                   </div>
                   <Button
                     size="sm"
                     disabled={taskRunning}
-                    onClick={() => onInstallRimeDict(true)}
+                    onClick={installDictionary}
                   >
-                    {taskRunning && dictTaskActive ? (
+                    {installingDict ? (
                       <Loader2 className="h-3.5 w-3.5 animate-spin" />
                     ) : (
                       <Download className="h-3.5 w-3.5" />
                     )}
-                    {assets?.rime_ice_installed && assets?.wanxiang_gram_installed
-                      ? "重新拉取更新"
-                      : "一键拉取词库"}
+                    {installingDict ? "安装中"
+                      : dictTaskActive && activeTask.stage === "failed" ? "重试安装"
+                      : assets?.rime_ice_installed && (!includeWanxiang || assets.wanxiang_gram_installed)
+                        ? "重新安装" : "一键安装"}
                   </Button>
                 </div>
 
@@ -689,7 +709,7 @@ export function OnboardingWizard({
           </div>
           <div className="flex items-center gap-2">
             {step < 3 ? (
-              <Button size="sm" onClick={() => setStep((s) => (s === 1 ? 2 : 3))}>
+              <Button size="sm" disabled={installingDict} onClick={() => setStep((s) => (s === 1 ? 2 : 3))}>
                 下一步
                 <ArrowRight className="h-3.5 w-3.5" />
               </Button>

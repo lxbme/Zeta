@@ -63,7 +63,14 @@ int zeta_rime_init(
     if (!session) { api->finalize(); return -3; }
 
     if (schema_id && schema_id[0] != '\0') {
-        api->select_schema(session, schema_id);
+        char selected[256] = {0};
+        if (!api->select_schema(session, schema_id) ||
+            !api->get_current_schema(session, selected, sizeof(selected)) ||
+            strcmp(selected, schema_id)) {
+            api->destroy_session(session);
+            api->finalize();
+            return -6;
+        }
     }
     /* Ensure Chinese mode (not ascii_mode) and simplified output */
     api->set_option(session, "ascii_mode", False);
@@ -208,6 +215,20 @@ void zeta_rime_free_candidates(ZetaRimeCandidate* buf, int count) {
         buf[i].comment = NULL;
         buf[i].remaining = NULL;
     }
+}
+
+int zeta_rime_wanxiang_configured(void) {
+    RimeApi* api = rime_get_api();
+    RimeConfig cfg = {0};
+    if (!api->find_module("grammar") || !api->schema_open("rime_ice", &cfg)) return 0;
+    char language[128] = {0};
+    Bool contextual = False;
+    int configured = api->config_get_string(&cfg, "grammar/language", language, sizeof(language)) &&
+                     !strcmp(language, "wanxiang-lts-zh-hans") &&
+                     api->config_get_bool(&cfg, "translator/contextual_suggestions", &contextual) &&
+                     contextual;
+    api->config_close(&cfg);
+    return configured;
 }
 
 void zeta_rime_shutdown(uintptr_t session) {

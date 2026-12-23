@@ -33,6 +33,12 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
 
+      - name: Check cross-platform dependency boundaries
+        run: |
+          bash scripts/check-platform-deps.sh
+          cargo test -p zeta-frontend
+          cargo test -p zeta-client --all-features
+
       - name: Run workspace unit tests
         run: cargo test --workspace
 
@@ -62,6 +68,10 @@ jobs:
 
       - name: Test cross-platform core, LLM, and Named Pipe IPC on Windows
         run: |
+          cargo test -p zeta-types --features config
+          cargo test -p zeta-frontend
+          cargo test -p zeta-client --all-features
+          cargo test -p zeta-platform -p zeta-assets -p zeta-asr
           cargo test -p zeta-core -p zeta-llm
           cargo test -p zeta-protocol --features tokio-ipc
 
@@ -76,6 +86,19 @@ jobs:
           New-Item -ItemType Directory -Force apps/zeta-gui/dist | Out-Null
           Set-Content -Path apps/zeta-gui/dist/index.html -Value "<!doctype html>"
           cargo check --manifest-path apps/zeta-gui/src-tauri/Cargo.toml
+
+  macos-input-check:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Test shared input, control clients and Unix IPC
+        run: |
+          cargo test -p zeta-frontend
+          cargo test -p zeta-client --all-features
+          cargo test -p zeta-types --features config
+          cargo test -p zeta-platform -p zeta-protocol --features tokio-ipc
 
   gui-frontend-check:
     runs-on: ubuntu-latest
@@ -108,5 +131,6 @@ jobs:
 
       - name: Validate bash syntax and ShellCheck
         run: |
-          bash -n scripts/install.sh scripts/package-release.sh packaging/tarball/install.sh packaging/tarball/uninstall.sh
-          shellcheck scripts/install.sh scripts/package-release.sh packaging/tarball/install.sh packaging/tarball/uninstall.sh
+          scripts=(scripts/check-platform-deps.sh scripts/install.sh scripts/package-release.sh packaging/tarball/install.sh packaging/tarball/uninstall.sh)
+          for script in "${scripts[@]}"; do bash -n "$script"; done
+          shellcheck "${scripts[@]}"

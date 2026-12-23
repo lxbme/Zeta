@@ -1,155 +1,27 @@
 use super::*;
-use crate::popup::voice::{BARS, VoiceCapsule};
+use zeta_client::input::VoiceSettings;
+use zeta_frontend::voice::{Action, Phase};
+use zeta_linux::physical_key;
+
+#[cfg(test)]
 use std::io::{self, Read, Write};
-use std::os::unix::net::UnixStream;
-use zeta_core::voice::{Mode, VoiceConfig};
-use zeta_protocol::{VoiceCommand, VoiceEvent};
+#[cfg(test)]
+use zeta_protocol::DaemonRequest;
+#[cfg(test)]
+const ESC: u32 = 1;
+#[cfg(test)]
+const ENTER: u32 = 28;
 
 // Clients with an unchanged cursor rectangle may not commit another text-input state.
 const POPUP_SYNC_TIMEOUT: Duration = Duration::from_millis(50);
-const MODIFIER_HOLD: Duration = Duration::from_millis(220);
-const ESC: u32 = 1;
-const ENTER: u32 = 28;
-
-#[derive(Default)]
-enum Phase {
-    #[default]
-    Idle,
-    Recording,
-    Waiting,
-    Retry(String),
-    Confirm(String),
-    Error(String),
-}
-
-#[derive(Default)]
-pub(super) struct Voice {
-    pub(super) config: VoiceConfig,
-    phase: Phase,
-    stream: Option<UnixStream>,
-    buffer: Vec<u8>,
-    moved: bool,
-    levels: [u8; BARS],
-    preview: String,
-    pub(super) popup_deadline: Option<Instant>,
-    pub(super) animation_at: Option<Instant>,
-    frame: u8,
-    millis: u32,
-    pub(super) expires: Option<Instant>,
-    pub(super) modifier: Option<u32>,
-    pub(super) start_at: Option<Instant>,
-}
-
-impl Voice {
-    fn reset(&mut self, phase: Phase) {
-        self.expires = match phase {
-            Phase::Error(_) => Some(Instant::now() + Duration::from_secs(5)),
-            Phase::Confirm(_) => Some(Instant::now() + Duration::from_secs(120)),
-            _ => None,
-        };
-        self.phase = phase;
-        self.stream = None;
-        self.buffer.clear();
-        self.moved = false;
-        self.levels = [0; BARS];
-        self.preview.clear();
-        self.frame = 0;
-        self.popup_deadline = None;
-        self.animation_at = None;
-        self.millis = 0;
-    }
-
-    pub(super) fn disarm(&mut self) {
-        self.modifier = None;
-        self.start_at = None;
-    }
-
-    fn start(&mut self, path: &std::path::Path) -> io::Result<()> {
-        self.reset(Phase::Recording);
-        let mut stream = UnixStream::connect(path)?;
-        stream.set_nonblocking(true)?;
-        let mut request = serde_json::to_vec(&DaemonRequest::VoiceStart {
-            config: self.config.clone(),
-        })?;
-        request.push(b'\n');
-        stream.write_all(&request)?;
-        self.stream = Some(stream);
-        Ok(())
-    }
-
-    fn send(&mut self, command: VoiceCommand) {
-        let mut data = serde_json::to_vec(&command).expect("unit enum");
-        data.push(b'\n');
-        if self
-            .stream
-            .as_mut()
-            .is_some_and(|s| s.write_all(&data).is_ok())
-        {
-            self.phase = Phase::Waiting;
-        } else {
-            self.reset(Phase::Error("语音连接已断开".into()));
-        }
-    }
-
-    // A nonblocking read can split JSON or a multibyte character anywhere.
-    fn read_event(&mut self) -> io::Result<Option<VoiceEvent>> {
-        let Some(stream) = &mut self.stream else {
-            return Ok(None);
-        };
-        loop {
-            if let Some(end) = self.buffer.iter().position(|&b| b == b'\n') {
-                let event = serde_json::from_slice(&self.buffer[..end])?;
-                self.buffer.drain(..=end);
-                return Ok(Some(event));
-            }
-            let mut chunk = [0; 4096];
-            match stream.read(&mut chunk) {
-                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
-                Ok(n) => self.buffer.extend_from_slice(&chunk[..n]),
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(None),
-                Err(e) => return Err(e),
-            }
-        }
-    }
-
-    fn can_commit(&self, same_window: bool, active: bool, sensitive: bool, preedit: bool) -> bool {
-        self.config.auto_commit && !self.moved && same_window && active && !sensitive && !preedit
-    }
-
-    fn content(&self) -> Option<PopupContent> {
-        let local = self.config.is_local();
-        Some(PopupContent::Voice(match &self.phase {
-            Phase::Idle => return None,
-            Phase::Recording => VoiceCapsule::Recording {
-                levels: self.levels,
-                preview: self.preview.clone(),
-                seconds: self.millis / 1000,
-                remaining: self
-                    .config
-                    .max_duration_secs
-                    .saturating_sub(self.millis / 1000),
-                local,
-            },
-            Phase::Waiting => VoiceCapsule::Waiting {
-                frame: self.frame,
-                preview: self.preview.clone(),
-                local,
-            },
-            Phase::Retry(message) => VoiceCapsule::Retry(message.clone()),
-            Phase::Confirm(_) => VoiceCapsule::Confirm,
-            Phase::Error(message) => VoiceCapsule::Error(message.clone()),
-        }))
-    }
-}
 
 impl WaylandImeState {
     // Writer can defer reporting a cleared field until our first caret sync.
     // Only accept a collapsed, empty field during that initial transaction.
     pub(super) fn voice_initial_clear(&self, text: &str, cursor: u32, anchor: u32) -> bool {
-        matches!(self.voice.phase, Phase::Recording)
+        matches!(self.voice.phase(), Phase::Recording)
             && self
-                .voice
-                .popup_deadline
+                .voice_popup_deadline
                 .is_some_and(|deadline| Instant::now() < deadline)
             && self.pending.has_surrounding
             && self.pending.surrounding_cursor == self.pending.surrounding_anchor
@@ -159,41 +31,83 @@ impl WaylandImeState {
             && anchor == 0
     }
 
-    pub fn voice_fd(&self) -> i32 {
-        self.voice.stream.as_ref().map_or(-1, AsRawFd::as_raw_fd)
-    }
-
-    pub(super) fn voice_changed_context(&mut self, lost_focus: bool) {
-        self.voice.moved = true;
-        self.voice.preview.clear();
-        if lost_focus {
-            self.voice.popup_deadline = None;
-            self.voice.disarm();
-            if matches!(self.voice.phase, Phase::Recording) {
-                self.cancel_voice();
-            }
+    pub(super) fn voice_settings(&mut self, config: VoiceSettings) {
+        if let Some(options) = self.client.update_voice(config) {
+            self.cancel_voice();
+            self.voice.config = options;
         }
     }
 
+    pub fn voice_fd(&self) -> i32 {
+        self.voice_stream
+            .as_ref()
+            .map_or(-1, |s| s.transport().as_raw_fd())
+    }
+
+    pub(super) fn voice_changed_context(&mut self, lost_focus: bool) {
+        if lost_focus {
+            self.voice_popup_deadline = None;
+        }
+        let action = self.voice.context_changed(lost_focus);
+        self.apply_voice(action);
+    }
+
     pub(super) fn cancel_voice(&mut self) {
-        self.voice.disarm();
-        if !matches!(self.voice.phase, Phase::Idle) {
-            self.voice.reset(Phase::Idle);
-            self.hide_popup();
+        let action = self.voice.cancel();
+        self.apply_voice(action);
+    }
+
+    fn apply_voice(&mut self, action: Action) {
+        match action {
+            Action::Start => {
+                self.active_repeat = None;
+                let stream = UnixStream::connect(&self.voice_socket).and_then(|stream| {
+                    stream.set_nonblocking(true)?;
+                    self.client.voice(stream)
+                });
+                match stream {
+                    Ok(stream) => self.voice_stream = Some(stream),
+                    Err(_) => self.voice.failed("无法连接语音服务".into(), Instant::now()),
+                }
+                self.prepare_voice_popup();
+            }
+            Action::Send(command) => {
+                if !self
+                    .voice_stream
+                    .as_mut()
+                    .is_some_and(|s| s.send(command).is_ok())
+                {
+                    self.voice.failed("语音连接已断开".into(), Instant::now());
+                }
+            }
+            Action::Insert(text) => {
+                self.hide_popup();
+                self.commit_voice(&text);
+            }
+            Action::Dismiss => self.hide_popup(),
+            Action::None => {}
+        }
+        if !self.voice.needs_stream() {
+            self.voice_stream = None;
+            self.voice_popup_deadline = None;
+            self.voice_animation_at = None;
+            self.voice_frame = 0;
         }
     }
 
     // A voice shortcut is consumed here, so unlike typing it does not prompt
     // the editor to update the caret rectangle before mapping the popup.
     pub(super) fn prepare_voice_popup(&mut self) {
-        if !self.active
-            || (self.is_password || self.is_address)
-            || self.has_active_preedit
-            || matches!(self.voice.phase, Phase::Idle)
+        if !self.session.field.editable()
+            || self.session.field.has_preedit
+            || matches!(self.voice.phase(), Phase::Idle)
         {
             return;
         }
         let Some(im) = &self.im else { return };
+        // commit_preedit dispatches input-method events during its roundtrip.
+        // Arm the initial echo guard before that first response can arrive.
+        self.voice_popup_deadline = Some(Instant::now() + POPUP_SYNC_TIMEOUT);
         if self.pending.has_surrounding
             && self.pending.surrounding_cursor == self.pending.surrounding_anchor
         {
@@ -209,26 +123,23 @@ impl WaylandImeState {
             im.commit(self.serial);
         }
         let _ = self.conn.flush();
-        self.voice.popup_deadline = Some(Instant::now() + POPUP_SYNC_TIMEOUT);
     }
 
     pub(super) fn show_voice(&mut self, qh: &QueueHandle<Self>) {
-        if self.voice.popup_deadline.is_none()
-            && self.active
-            && !(self.is_password || self.is_address)
-            && !self.has_active_preedit
-            && let Some(content) = self.voice.content()
+        if self.voice_popup_deadline.is_none()
+            && self.session.field.editable()
+            && !self.session.field.has_preedit
+            && let Some(content) = self.voice.content(self.voice_frame)
         {
             self.show_popup(&content, qh);
-            if matches!(self.voice.phase, Phase::Waiting) {
-                self.voice.animation_at = Some(Instant::now() + Duration::from_millis(80));
+            if matches!(self.voice.phase(), Phase::Waiting) {
+                self.voice_animation_at = Some(Instant::now() + Duration::from_millis(80));
             }
         }
     }
 
     fn commit_voice(&mut self, text: &str) {
-        self.cancel_voice();
-        self.last_revision = u64::MAX;
+        self.session.invalidate();
         // Wayland limits each protocol message to 4096 bytes.
         let mut rest = text;
         while !rest.is_empty() {
@@ -236,181 +147,80 @@ impl WaylandImeState {
             self.apply_delete_and_commit(0, &rest[..end], None);
             rest = &rest[end..];
         }
-        let _ = self.client.request(&DaemonRequest::VoiceCommitted {
-            session_id: self.session_id.clone(),
-        });
+        self.client.voice_committed();
     }
 
     pub fn receive_voice(&mut self, qh: &QueueHandle<Self>) {
-        loop {
-            let event = match self.voice.read_event() {
-                Ok(Some(e)) => e,
+        while let Some(stream) = &mut self.voice_stream {
+            let action = match stream.read_event() {
+                Ok(Some(event)) => self.voice.event(event, self.session.field, Instant::now()),
                 Ok(None) => break,
                 Err(_) => {
-                    self.voice.reset(Phase::Error("语音连接已断开".into()));
-                    break;
+                    self.voice.failed("语音连接已断开".into(), Instant::now());
+                    Action::None
                 }
             };
-            match event {
-                VoiceEvent::Level { millis, level } => {
-                    self.voice.millis = millis;
-                    self.voice.levels.rotate_left(1);
-                    self.voice.levels[BARS - 1] = level;
-                }
-                VoiceEvent::Preview { text } => {
-                    if !self.voice.moved
-                        && matches!(self.voice.phase, Phase::Recording | Phase::Waiting)
-                    {
-                        self.voice.preview = text;
-                    }
-                }
-                VoiceEvent::Transcribing => self.voice.phase = Phase::Waiting,
-                VoiceEvent::Retryable { message } => self.voice.phase = Phase::Retry(message),
-                VoiceEvent::Failed { message } => self.voice.reset(Phase::Error(message)),
-                VoiceEvent::Text { text, same_window } => {
-                    if self.voice.can_commit(
-                        same_window,
-                        self.active,
-                        self.is_password || self.is_address,
-                        self.has_active_preedit,
-                    ) {
-                        self.commit_voice(&text);
-                    } else {
-                        self.voice.reset(Phase::Confirm(text));
-                    }
-                }
-            }
-        }
-        self.show_voice(qh);
-    }
-
-    fn trigger_voice(&mut self, qh: &QueueHandle<Self>) {
-        match self.voice.phase {
-            Phase::Recording if self.voice.config.mode == Mode::Toggle => {
-                self.voice.send(VoiceCommand::Stop);
-            }
-            Phase::Idle | Phase::Error(_) => {
-                self.active_repeat = None;
-                if self.voice.start(&self.voice_socket).is_err() {
-                    self.voice.reset(Phase::Error("无法连接语音服务".into()));
-                }
-                self.prepare_voice_popup();
-            }
-            _ => return,
+            self.apply_voice(action);
         }
         self.show_voice(qh);
     }
 
     pub(super) fn voice_timer(&mut self, now: Instant, qh: &QueueHandle<Self>) {
         if self
-            .voice
-            .popup_deadline
+            .voice_popup_deadline
             .is_some_and(|deadline| now >= deadline)
         {
-            self.voice.popup_deadline = None;
+            self.voice_popup_deadline = None;
             self.show_voice(qh);
         }
         if self
-            .voice
-            .animation_at
+            .voice_animation_at
             .is_some_and(|deadline| now >= deadline)
         {
-            self.voice.animation_at = None;
-            if matches!(self.voice.phase, Phase::Waiting)
+            self.voice_animation_at = None;
+            if matches!(self.voice.phase(), Phase::Waiting)
                 && matches!(self.popup.last_content, Some(PopupContent::Voice(_)))
             {
-                self.voice.frame = (self.voice.frame + 1) % 12;
+                self.voice_frame = (self.voice_frame + 1) % 12;
                 self.show_voice(qh);
             }
         }
-        if self.voice.start_at.is_some_and(|deadline| now >= deadline) {
-            self.voice.start_at = None;
-            if self.active && !(self.is_password || self.is_address) && !self.has_active_preedit {
-                self.trigger_voice(qh);
-            }
+        let action = self.voice.tick(now, self.session.field);
+        if action != Action::None {
+            self.apply_voice(action);
+            self.show_voice(qh);
         }
     }
 
     pub(super) fn voice_press(&mut self, key: u32, time: u32, qh: &QueueHandle<Self>) -> bool {
-        if !self.voice.config.enabled || !self.active || (self.is_password || self.is_address) {
-            return false;
+        let press = self
+            .voice
+            .press(self.keystroke(key), self.session.field, Instant::now());
+        if press.action != Action::None {
+            self.apply_voice(press.action);
+            self.show_voice(qh);
         }
-        if key == ESC && !matches!(self.voice.phase, Phase::Idle) {
-            self.cancel_voice();
-            return true;
-        }
-
-        // A standalone modifier became part of an ordinary chord (e.g. Ctrl+C).
-        // Replay it before the next key, and let its real release pass through.
-        if let Some(modifier) = self.voice.modifier {
-            self.voice.disarm();
-            self.voice_keys.remove(&modifier);
-            if self.voice.config.mode == Mode::Hold && matches!(self.voice.phase, Phase::Recording)
-            {
-                self.cancel_voice();
-            }
-            // A LeftAlt voice binding may be giving way to a Zeta chord.
-            if modifier != EVDEV_KEY_LEFT_ALT || self.deferred_left_alt.is_none() {
-                self.forward_key(time, modifier, true);
+        if let Some(position) = press.replay
+            && let Some(code) = self
+                .voice_keys
+                .iter()
+                .copied()
+                .find(|&code| physical_key(code) == position)
+        {
+            self.voice_keys.remove(&code);
+            // Left Alt can still be deferred for a Zeta shortcut.
+            if code != EVDEV_KEY_LEFT_ALT || self.deferred_left_alt.is_none() {
+                self.forward_key(time, code, true);
                 self.forward_modifiers();
             }
         }
-
-        let mods = self.current_modifiers();
-        if key == ENTER && mods.alt && !self.has_active_preedit {
-            match &self.voice.phase {
-                Phase::Retry(_) => {
-                    self.voice.preview.clear();
-                    self.voice.send(VoiceCommand::Retry);
-                }
-                Phase::Confirm(text) => self.commit_voice(&text.clone()),
-                _ => {
-                    self.voice.moved = true;
-                    return false;
-                }
-            }
-            self.show_voice(qh);
-            return true;
-        }
-
-        if self.voice.config.hotkey.matches(key, mods)
-            && (!self.has_active_preedit || matches!(self.voice.phase, Phase::Recording))
-            && matches!(
-                self.voice.phase,
-                Phase::Idle | Phase::Error(_) | Phase::Recording
-            )
-        {
-            if matches!(key, 29 | 97 | 42 | 54 | 56 | 100) {
-                self.voice.modifier = Some(key);
-                if self.voice.config.mode == Mode::Hold {
-                    self.voice.start_at = Some(Instant::now() + MODIFIER_HOLD);
-                }
-            } else {
-                self.trigger_voice(qh);
-            }
-            return true;
-        }
-
-        // Pressing the modifiers of a toggle shortcut a second time is not editing.
-        if !self.voice.config.hotkey.requires_modifier(key) {
-            self.voice.moved = true;
-        }
-        false
+        press.consumed
     }
 
     pub(super) fn voice_release(&mut self, key: u32, qh: &QueueHandle<Self>) {
-        let hotkey = &self.voice.config.hotkey;
-        if self.voice.modifier == Some(key) {
-            self.voice.disarm();
-            if self.voice.config.mode == Mode::Toggle {
-                self.trigger_voice(qh);
-                return;
-            }
-        } else if key != hotkey.key() && !hotkey.requires_modifier(key) {
-            return;
-        }
-        if self.voice.config.mode == Mode::Hold && matches!(self.voice.phase, Phase::Recording) {
-            self.voice.send(VoiceCommand::Stop);
+        let action = self.voice.release(physical_key(key), self.session.field);
+        if action != Action::None {
+            self.apply_voice(action);
             self.show_voice(qh);
         }
     }
@@ -422,6 +232,73 @@ mod alt_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zeta_frontend::voice::MODIFIER_HOLD;
+    use zeta_types::voice::{Mode, VoiceConfig};
+
+    #[test]
+    fn writer_can_report_a_clear_during_the_first_caret_roundtrip() {
+        use wayland_client::Proxy;
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let conn = Connection::from_socket(client).unwrap();
+        let queue = conn.new_event_queue::<WaylandImeState>();
+        let qh = queue.handle();
+        let registry = conn.display().get_registry(&qh, ());
+        let seat = registry.bind::<WlSeat, _, _>(1, 7, &qh, ());
+        let manager = registry.bind::<ZwpInputMethodManagerV2, _, _>(2, 1, &qh, ());
+        let im = manager.get_input_method(&seat, &qh, ());
+        let id = im.id().protocol_id();
+        let mut ime = WaylandImeState::new(conn, "test".into(), PathBuf::new(), None);
+        ime.im = Some(im);
+        ime.im_queue = Some(queue);
+        ime.session.field.active = true;
+        ime.pending.active = true;
+        ime.pending.has_surrounding = true;
+        ime.pending.surrounding_text = "old".into();
+        ime.pending.surrounding_cursor = 3;
+        ime.pending.surrounding_anchor = 3;
+        ime.voice.config.enabled = true;
+        ime.voice.config.hotkey = "F8".to_owned().try_into().unwrap();
+        assert_eq!(
+            ime.voice
+                .press(ime.keystroke(66), ime.session.field, Instant::now())
+                .action,
+            Action::Start
+        );
+
+        // Send surrounding_text("", 0, 0) in the same batch as wl_callback.done,
+        // while prepare_voice_popup is still inside commit_preedit.
+        let compositor = std::thread::spawn(move || {
+            server
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            loop {
+                let mut header = [0; 8];
+                server.read_exact(&mut header).unwrap();
+                let object = u32::from_ne_bytes(header[..4].try_into().unwrap());
+                let message = u32::from_ne_bytes(header[4..].try_into().unwrap());
+                let mut args = vec![0; (message >> 16) as usize - 8];
+                server.read_exact(&mut args).unwrap();
+                if object == 1 && message & 0xffff == 0 {
+                    let callback = u32::from_ne_bytes(args.try_into().unwrap());
+                    let op = ZwpInputMethodV2::interface()
+                        .events
+                        .iter()
+                        .position(|e| e.name == "surrounding_text")
+                        .unwrap() as u32;
+                    let events = [id, (24 << 16) | op, 1, 0, 0, 0, callback, 12 << 16, 42];
+                    server
+                        .write_all(&events.map(u32::to_ne_bytes).concat())
+                        .unwrap();
+                    return server;
+                }
+            }
+        });
+        ime.prepare_voice_popup();
+        let _socket = compositor.join().unwrap();
+        assert_eq!(ime.pending.surrounding_text, "");
+        assert!(!ime.voice.moved());
+    }
+
     #[test]
     fn first_voice_frame_waits_for_editor_or_timeout_and_never_writes_text() {
         use wayland_client::Proxy;
@@ -442,7 +319,7 @@ mod tests {
         ime.im = Some(im.clone());
         ime.compositor = Some(registry.bind(3, 5, &qh, ()));
         ime.shm = Some(registry.bind(4, 1, &qh, ()));
-        ime.active = true;
+        ime.session.field.active = true;
         ime.pending.active = true;
         ime.serial = 42;
         ime.pending.has_surrounding = true;
@@ -477,8 +354,10 @@ mod tests {
             names
         };
         requests();
-        ime.trigger_voice(&qh);
-        assert!(matches!(ime.voice.phase, Phase::Recording));
+        ime.voice.config.enabled = true;
+        ime.voice.config.hotkey = "F8".to_owned().try_into().unwrap();
+        assert!(ime.voice_press(66, 0, &qh));
+        assert!(matches!(ime.voice.phase(), Phase::Recording));
         ime.show_voice(&qh);
         assert_eq!(
             requests(),
@@ -490,7 +369,7 @@ mod tests {
             ]
         );
         assert!(!ime.popup.is_visible());
-        assert!(!ime.has_active_preedit);
+        assert!(!ime.session.field.has_preedit);
         // Writer sometimes reports the preceding Ctrl+A, Backspace only
         // in response to the empty preedit requesting the caret rectangle.
         <WaylandImeState as Dispatch<ZwpInputMethodV2, ()>>::event(
@@ -505,7 +384,7 @@ mod tests {
             &conn,
             &qh,
         );
-        assert!(!ime.voice.moved);
+        assert!(!ime.voice.moved());
         <WaylandImeState as Dispatch<ZwpInputMethodV2, ()>>::event(
             &mut ime,
             &im,
@@ -516,7 +395,7 @@ mod tests {
         );
         assert!(ime.popup.is_visible());
         assert_eq!(requests(), ["get_input_popup_surface"]);
-        assert!(ime.voice.popup_deadline.is_none());
+        assert!(ime.voice_popup_deadline.is_none());
         ime.show_voice(&qh);
         assert!(requests().is_empty());
 
@@ -525,17 +404,17 @@ mod tests {
             .write_all(b"{\"event\":\"preview\",\"text\":\"draft\"}\n")
             .unwrap();
         ime.receive_voice(&qh);
-        assert_eq!(ime.voice.preview, "draft");
-        assert!(!ime.has_active_preedit);
+        assert_eq!(ime.voice.preview(), "draft");
+        assert!(!ime.session.field.has_preedit);
         assert!(requests().is_empty());
         ime.voice_changed_context(false);
-        assert!(ime.voice.preview.is_empty());
-        assert!(ime.voice.moved);
+        assert!(ime.voice.preview().is_empty());
+        assert!(ime.voice.moved());
         service
             .write_all(b"{\"event\":\"preview\",\"text\":\"late\"}\n")
             .unwrap();
         ime.receive_voice(&qh);
-        assert!(ime.voice.preview.is_empty());
+        assert!(ime.voice.preview().is_empty());
         // A resize may remap the surface but must never edit the field.
         assert!(
             requests()
@@ -555,23 +434,11 @@ mod tests {
         ime.pending.has_surrounding = false;
         ime.prepare_voice_popup();
         assert_eq!(requests(), ["commit"]);
-        let deadline = ime.voice.popup_deadline.unwrap();
+        let deadline = ime.voice_popup_deadline.unwrap();
         ime.voice_changed_context(true);
         ime.voice_timer(deadline, &qh);
         assert!(!ime.popup.is_visible());
         assert!(requests().is_empty());
-    }
-
-    #[test]
-    fn focus_or_typing_requires_confirmation() {
-        let mut voice = Voice::default();
-        assert!(voice.can_commit(true, true, false, false));
-        assert!(!voice.can_commit(false, true, false, false));
-        assert!(!voice.can_commit(true, false, false, false));
-        assert!(!voice.can_commit(true, true, true, false));
-        assert!(!voice.can_commit(true, true, false, true));
-        voice.moved = true;
-        assert!(!voice.can_commit(true, true, false, false));
     }
 
     #[test]
@@ -587,23 +454,23 @@ mod tests {
         let queue = conn.new_event_queue::<WaylandImeState>();
         let qh = queue.handle();
         let mut ime = WaylandImeState::new(conn, "test".into(), socket, None);
-        ime.active = true;
+        ime.session.field.active = true;
         ime.voice.config.hotkey = "F8".to_owned().try_into().unwrap();
         assert!(!ime.voice_press(66, 0, &qh));
         ime.voice.config.enabled = true;
-        ime.is_password = true;
+        ime.session.field.is_password = true;
         assert!(!ime.voice_press(66, 0, &qh));
-        ime.is_password = false;
-        ime.is_address = true;
+        ime.session.field.is_password = false;
+        ime.session.field.is_address = true;
         assert!(!ime.voice_press(66, 0, &qh));
-        ime.is_address = false;
+        ime.session.field.is_address = false;
         for mode in [Mode::Hold, Mode::Toggle] {
             ime.voice.config.mode = mode;
             let key = |ime: &mut WaylandImeState, value, state| {
                 ime.handle_key_event(0, value, WEnum::Value(state), &qh);
             };
             key(&mut ime, 66, KeyState::Pressed);
-            assert!(matches!(ime.voice.phase, Phase::Recording));
+            assert!(matches!(ime.voice.phase(), Phase::Recording));
             let (server, _) = listener.accept().unwrap();
             server
                 .set_read_timeout(Some(Duration::from_secs(1)))
@@ -616,20 +483,20 @@ mod tests {
             ));
             key(&mut ime, 66, KeyState::Released);
             if mode == Mode::Toggle {
-                assert!(matches!(ime.voice.phase, Phase::Recording));
+                assert!(matches!(ime.voice.phase(), Phase::Recording));
                 key(&mut ime, 66, KeyState::Pressed);
                 key(&mut ime, 66, KeyState::Released);
             }
-            assert!(matches!(ime.voice.phase, Phase::Waiting));
+            assert!(matches!(ime.voice.phase(), Phase::Waiting));
             assert_eq!(lines.next().unwrap().unwrap(), r#""stop""#);
             key(&mut ime, ESC, KeyState::Pressed);
             key(&mut ime, ESC, KeyState::Released);
             assert!(lines.next().is_none());
-            assert!(matches!(ime.voice.phase, Phase::Idle));
+            assert!(matches!(ime.voice.phase(), Phase::Idle));
         }
         assert!(ime.voice_press(66, 0, &qh));
         ime.voice_changed_context(true);
-        assert!(matches!(ime.voice.phase, Phase::Idle));
+        assert!(matches!(ime.voice.phase(), Phase::Idle));
     }
 
     #[test]
@@ -642,7 +509,7 @@ mod tests {
         let queue = conn.new_event_queue::<WaylandImeState>();
         let qh = queue.handle();
         let mut ime = WaylandImeState::new(conn, "test".into(), socket, None);
-        ime.active = true;
+        ime.session.field.active = true;
         ime.voice.config.enabled = true;
         let keymap = xkb::Keymap::new_from_names(
             &ime.xkb_ctx,
@@ -671,64 +538,45 @@ mod tests {
         assert!(!ime.voice_press(57, 0, &qh));
         modifiers(&mut ime, ctrl | alt);
         key(&mut ime, 57, KeyState::Pressed);
-        assert!(matches!(ime.voice.phase, Phase::Recording));
+        assert!(matches!(ime.voice.phase(), Phase::Recording));
         key(&mut ime, 29, KeyState::Released);
-        assert!(matches!(ime.voice.phase, Phase::Waiting));
+        assert!(matches!(ime.voice.phase(), Phase::Waiting));
         key(&mut ime, 57, KeyState::Released);
         ime.cancel_voice();
 
         modifiers(&mut ime, 0);
-        let mut config = ime.voice.config.clone();
+        let mut config = VoiceConfig {
+            enabled: true,
+            ..Default::default()
+        };
         config.hotkey = "LeftCtrl".to_owned().try_into().unwrap();
-        ime.handle_push_response(DaemonResponse::VoiceSettings { config }, &qh);
+        ime.handle_push_response(
+            Push::try_from(zeta_protocol::DaemonResponse::VoiceSettings { config }).unwrap(),
+            &qh,
+        );
         key(&mut ime, 29, KeyState::Pressed);
         assert!(ime.next_timer_deadline().is_some());
         modifiers(&mut ime, ctrl);
         assert!(!ime.voice_press(46, 1, &qh)); // Ctrl+C
         assert!(ime.voice_keys.is_empty());
         ime.handle_timers(&qh);
-        assert!(ime.voice.start_at.is_none() && ime.voice.stream.is_none());
+        assert!(ime.voice.deadline().is_none() && ime.voice_stream.is_none());
         modifiers(&mut ime, 0);
         key(&mut ime, 29, KeyState::Pressed);
         ime.voice_timer(Instant::now() + MODIFIER_HOLD, &qh);
-        assert!(matches!(ime.voice.phase, Phase::Recording));
+        assert!(matches!(ime.voice.phase(), Phase::Recording));
         key(&mut ime, 29, KeyState::Released);
-        assert!(matches!(ime.voice.phase, Phase::Waiting));
+        assert!(matches!(ime.voice.phase(), Phase::Waiting));
         ime.cancel_voice();
 
         ime.voice.config.mode = Mode::Toggle;
         key(&mut ime, 29, KeyState::Pressed);
-        assert!(matches!(ime.voice.phase, Phase::Idle));
+        assert!(matches!(ime.voice.phase(), Phase::Idle));
         key(&mut ime, 29, KeyState::Released);
-        assert!(matches!(ime.voice.phase, Phase::Recording));
+        assert!(matches!(ime.voice.phase(), Phase::Recording));
         key(&mut ime, 29, KeyState::Pressed);
         key(&mut ime, 29, KeyState::Released);
-        assert!(matches!(ime.voice.phase, Phase::Waiting));
-        assert!(!ime.voice.moved);
-    }
-
-    #[test]
-    fn fragmented_result_and_cancellation() {
-        let (a, mut b) = UnixStream::pair().unwrap();
-        a.set_nonblocking(true).unwrap();
-        let mut voice = Voice {
-            stream: Some(a),
-            ..Voice::default()
-        };
-        let mut data = serde_json::to_vec(&VoiceEvent::Text {
-            text: "语音".into(),
-            same_window: true,
-        })
-        .unwrap();
-        data.push(b'\n');
-        let mid = data.iter().position(|b| !b.is_ascii()).unwrap() + 1;
-        b.write_all(&data[..mid]).unwrap();
-        assert!(voice.read_event().unwrap().is_none());
-        b.write_all(&data[mid..]).unwrap();
-        assert!(
-            matches!(voice.read_event().unwrap(),Some(VoiceEvent::Text{text,..}) if text=="语音")
-        );
-        voice.reset(Phase::Idle);
-        assert_eq!(b.read(&mut [0]).unwrap(), 0);
+        assert!(matches!(ime.voice.phase(), Phase::Waiting));
+        assert!(!ime.voice.moved());
     }
 }

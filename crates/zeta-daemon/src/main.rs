@@ -1,17 +1,9 @@
 mod manual;
 mod personal;
 mod voice;
-mod assets;
-#[cfg(unix)]
-mod hyprland;
-#[cfg(unix)]
-mod niri;
+mod pinyin;
+mod platform;
 mod sidecar;
-#[cfg(unix)]
-mod sway;
-mod window;
-#[cfg(target_os = "linux")]
-mod wlr_toplevel;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -23,11 +15,9 @@ use clap::Parser;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{Mutex, RwLock, mpsc};
 use tokio::task::AbortHandle;
-#[cfg(feature = "rime")]
-use zeta_core::auto_detect_rime_assets;
 use zeta_core::{
     EngineAction, EnglishLexicon, KeyEvent, LlmProfile, LlmStrategy, MemoryStore,
-    MockPinyinEngine, PinyinEngine, SemanticApplyMode, TabPickerLayout, TelemetryStore, ThemeConfig,
+    PinyinEngine, SemanticApplyMode, TabPickerLayout, TelemetryStore, ThemeConfig,
     WindowInfo,
     ZetaConfig, ZetaEngine, builtin_model_catalog, default_models_dir, detect_system_ram_gb,
     find_llama_server_bin, keysym,
@@ -40,12 +30,11 @@ use zeta_protocol::{
     ModelStatusDto, ModelsOverviewDto, PROTOCOL_VERSION, ProfileProbeResult, RuntimeBackend,
     RuntimeConfigPatch,
 };
-#[cfg(feature = "rime")]
-use zeta_rime::RimePinyinEngine;
 
-use crate::assets::ManagedAssetInstaller;
+use zeta_assets::ManagedAssetInstaller;
 use crate::sidecar::ManagedLlamaSidecar;
-use crate::window::{WindowTracker, detect_window_tracker};
+use zeta_platform::{Microphone, WindowTracker};
+use platform::detect_window_tracker;
 
 const SESSION_IDLE_TTL: Duration = Duration::from_secs(30 * 60);
 const MAX_ACTIVE_SESSIONS: usize = 64;
@@ -62,6 +51,9 @@ struct Args {
     /// Use built-in mock pinyin engine instead of librime
     #[arg(long)]
     mock_pinyin: bool,
+    #[cfg(feature = "rime")]
+    #[arg(long, hide = true)]
+    deploy_rime: Option<PathBuf>,
 }
 
 // On a local model, start earlier if a long composition has slowed down.
@@ -112,7 +104,8 @@ struct DaemonState {
     voice_pool: zeta_asr::ConnectionPool,
     config_path: Option<PathBuf>,
     runtime: RwLock<RuntimeBundle>,
-    pinyin: Arc<dyn PinyinEngine>,
+    pinyin: Arc<pinyin::LivePinyin>,
+    config_changes: Mutex<()>,
     memory: Arc<MemoryStore>,
     personal: Option<personal::Personal>,
     telemetry: Arc<TelemetryStore>,
@@ -325,6 +318,7 @@ impl DaemonState {
             anyhow::bail!("模型名称 (model) 不能为空");
         }
 
+        let _change = self.config_changes.lock().await;
         let mut next_cfg = self.runtime.read().await.config.clone();
         let existing_key = next_cfg
             .llm
@@ -382,6 +376,7 @@ impl DaemonState {
     }
 
     async fn delete_llm_profile(&self, name: &str, persist: bool) -> Result<ModelsOverviewDto> {
+        let _change = self.config_changes.lock().await;
         let mut next_cfg = self.runtime.read().await.config.clone();
         if next_cfg.llm.active_profile == name {
             anyhow::bail!("节点 '{name}' 正在作为 L2 快路径引擎使用，请先切换后再删除");
@@ -446,6 +441,7 @@ impl DaemonState {
         ollama_profile: Option<String>,
         persist: bool,
     ) -> Result<ModelsOverviewDto> {
+        let _change = self.config_changes.lock().await;
         let mut next_cfg = self.runtime.read().await.config.clone();
         if let Some(mid) = model_id {
             next_cfg.llm.managed_local.model_id = mid;
@@ -534,6 +530,7 @@ impl DaemonState {
 
     /// Atomically reloads `config.toml` and user lexicon. Preserves previous live config on error.
     async fn reload_from_disk(&self) -> (bool, u64, Option<String>) {
+        let _change = self.config_changes.lock().await;
         self.reload_theme_from_disk().await;
         let loaded = ZetaConfig::load_or_default(self.config_path.as_deref());
         match loaded {
@@ -577,6 +574,7 @@ impl DaemonState {
         patch: RuntimeConfigPatch,
         persist: bool,
     ) -> Result<ConfigSummary> {
+        let _change = self.config_changes.lock().await;
         let mut next_cfg = self.runtime.read().await.config.clone();
         if patch.voice.is_some() || patch.voice_key.is_some() {
             voice::apply_settings(&mut next_cfg, patch.voice, patch.voice_key)?;
@@ -763,9 +761,7 @@ impl DaemonState {
         }
 
         // 3. Wanxiang N-gram grammar file (when using rime_ice)
-        let gram_path = cfg.general.rime_shared_data_dir.join("wanxiang-lts-zh-hans.gram");
-        let gram_user_path = cfg.resolved_rime_user_dir().join("wanxiang-lts-zh-hans.gram");
-        let has_gram = gram_path.exists() || gram_user_path.exists();
+        let has_gram = self.pinyin.active().is_some_and(|a| a.wanxiang);
         checks.push(DoctorCheck {
             id: "grammar".into(),
             title: "N-gram Language Model".into(),
@@ -775,9 +771,9 @@ impl DaemonState {
                 CheckSeverity::Warn
             },
             detail: if has_gram {
-                "wanxiang-lts-zh-hans.gram present".into()
+                "Wanxiang grammar enabled".into()
             } else {
-                "wanxiang-lts-zh-hans.gram not found".into()
+                "Wanxiang grammar inactive".into()
             },
             hint: if has_gram {
                 None
@@ -999,6 +995,8 @@ async fn main() -> Result<()> {
         .init();
 
     let args = Args::parse();
+    #[cfg(feature = "rime")]
+    if let Some(shared) = args.deploy_rime { return pinyin::deploy(&shared); }
     let config_path = args.config.clone().or_else(ZetaConfig::default_config_path);
     let config = ZetaConfig::load_or_default(config_path.as_deref())?;
     let socket_path = args.socket.unwrap_or_else(|| config.resolved_socket_path());
@@ -1021,56 +1019,7 @@ async fn main() -> Result<()> {
             None
         }
     };
-    let pinyin: Arc<dyn PinyinEngine> = if args.mock_pinyin {
-        tracing::info!("using mock pinyin engine");
-        Arc::new(MockPinyinEngine::default())
-    } else {
-        #[cfg(feature = "rime")]
-        {
-            let user_dir = config.resolved_rime_user_dir();
-            let configured_schema = config
-                .general
-                .rime_shared_data_dir
-                .join(format!("{}.schema.yaml", config.general.rime_schema));
-            let (shared_dir, schema_name) = if configured_schema.exists() {
-                (
-                    config.general.rime_shared_data_dir.clone(),
-                    config.general.rime_schema.clone(),
-                )
-            } else {
-                let (detected_dir, detected_schema) = auto_detect_rime_assets();
-                tracing::info!(
-                    configured = %configured_schema.display(),
-                    detected_dir = %detected_dir.display(),
-                    detected_schema = %detected_schema,
-                    "configured Rime schema not found; using auto-detected Rime dictionary"
-                );
-                (detected_dir, detected_schema)
-            };
-            let regular = || RimePinyinEngine::new(&shared_dir, &user_dir, &schema_name);
-            let engine = if config.general.rime_manual_learning && service.is_some() {
-                RimePinyinEngine::new_with_learning(&shared_dir, &user_dir, &schema_name)
-                    .or_else(|_| {
-                        tracing::warn!("private Rime learning unavailable, using ordinary Rime");
-                        regular()
-                    })
-            } else {
-                regular()
-            };
-            match engine {
-                Ok(engine) => Arc::new(engine),
-                Err(e) => {
-                    tracing::warn!(error = %e, "failed to initialize librime, falling back to mock pinyin");
-                    Arc::new(MockPinyinEngine::default())
-                }
-            }
-        }
-        #[cfg(not(feature = "rime"))]
-        {
-            tracing::warn!("built without `rime` feature; falling back to mock pinyin");
-            Arc::new(MockPinyinEngine::default())
-        }
-    };
+    let pinyin = Arc::new(pinyin::LivePinyin::start(&config, args.mock_pinyin, service.is_some()));
 
     let stats_path = config.resolved_stats_path();
     let telemetry = Arc::new(TelemetryStore::open(Some(stats_path)));
@@ -1098,6 +1047,7 @@ async fn main() -> Result<()> {
     let state = Arc::new(DaemonState {
         voice_pool: Default::default(),
         config_path,
+        config_changes: Mutex::new(()),
         runtime: RwLock::new(RuntimeBundle {
             config: config.clone(),
             lexicon,
@@ -1476,7 +1426,7 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
                 },
             }
         }
-        DaemonRequest::ListVoiceInputs => match zeta_asr::input_devices().await {
+        DaemonRequest::ListVoiceInputs => match platform::Capture::input_devices().await {
             Ok(inputs) => DaemonResponse::VoiceInputs { inputs },
             Err(message) => DaemonResponse::Error {
                 message: message.into(),
@@ -1491,7 +1441,7 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
         DaemonRequest::GetAssets => {
             let cfg = state.runtime.read().await.config.clone();
             DaemonResponse::Assets {
-                status: state.assets.status(&cfg, state.pinyin.name()).await,
+                status: state.assets.status(&cfg, state.pinyin.name(), state.pinyin.active().as_ref()).await,
             }
         }
         DaemonRequest::InstallRimeDict {
@@ -1499,9 +1449,15 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
             mirror,
         } => {
             let m = mirror.unwrap_or(state.runtime.read().await.config.llm.managed_local.mirror);
+            if !state.pinyin.can_install {
+                return DaemonResponse::Error { message: "当前服务未启用 Rime 引擎，无法安装词库".into() };
+            }
+            let owner = state.clone();
             match state
                 .assets
-                .start_rime_dict_install(include_wanxiang, m, state.config_path.clone())
+                .start_rime_dict_install(include_wanxiang, m, move |bundle| async move {
+                    owner.activate_rime(bundle).await
+                })
                 .await
             {
                 Ok(detail) => DaemonResponse::AssetTaskStarted {
@@ -1574,7 +1530,7 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
             entry.engine.set_window(win);
             entry.engine.set_password_field(is_password);
             DaemonResponse::Ok {
-                chromium_client: window::is_chromium_client(&entry.engine.ctx.window.app_class),
+                chromium_client: platform::is_chromium_client(&entry.engine.ctx.window.app_class),
             }
         }
         DaemonRequest::Reset { ref session_id } | DaemonRequest::VoiceCommitted { ref session_id } => {
@@ -1995,7 +1951,7 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
                     }
                 }
 
-                let chromium_client = window::is_chromium_client(&entry.engine.ctx.window.app_class);
+                let chromium_client = platform::is_chromium_client(&entry.engine.ctx.window.app_class);
                 (action, chromium_client, learning_token, collection)
             };
 

@@ -7,7 +7,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use reqwest::{Client, StatusCode, multipart, redirect};
 use serde_json::json;
 use std::time::Duration;
-use zeta_core::voice::{Provider, VoiceConfig};
+use zeta_types::voice::{Provider, VoiceConfig};
 
 pub struct Transcriber {
     client: Client,
