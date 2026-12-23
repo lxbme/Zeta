@@ -29,5 +29,8 @@ zeta-asr = { path = "../zeta-asr" }
 [target.'cfg(target_os = "linux")'.dependencies]
 zeta-linux = { path = "../../platforms/linux" }
 
+[target.'cfg(windows)'.dependencies]
+zeta-windows = { path = "../../platforms/windows" }
+
 [dev-dependencies]
 tempfile = "3"

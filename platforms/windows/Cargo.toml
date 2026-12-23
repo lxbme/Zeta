@@ -1,0 +1,21 @@
+[package]
+name = "zeta-windows"
+version.workspace = true
+edition.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+tokio.workspace = true
+zeta-types = { path = "../../crates/zeta-types" }
+zeta-platform = { path = "../../crates/zeta-platform" }
+windows = { version = "0.62", features = [
+    "Win32_Devices_FunctionDiscovery",
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_Accessibility",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_UI_WindowsAndMessaging",
+] }

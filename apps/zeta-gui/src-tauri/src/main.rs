@@ -106,7 +106,7 @@ fn open_voice_key_page(page: String) -> Result<(), String> {
 
 #[tauri::command]
 async fn list_voice_inputs() -> Result<Option<zeta_types::voice::InputDevices>, String> {
-    if !cfg!(target_os = "linux") {
+    if !cfg!(any(target_os = "linux", target_os = "windows")) {
         return Ok(None);
     }
     tauri::async_runtime::spawn_blocking(|| control()?.list_voice_inputs().map(Some))

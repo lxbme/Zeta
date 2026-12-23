@@ -1,0 +1,24 @@
+[package]
+name = "zeta-capsule"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+zeta-frontend = { path = "../../crates/zeta-frontend" }
+zeta-types = { path = "../../crates/zeta-types", features = ["config"] }
+
+[target.'cfg(not(windows))'.dependencies]
+cairo-rs = "0.20"
+pango = "0.20"
+pangocairo = "0.20"
+
+[target.'cfg(windows)'.dependencies]
+windows-numerics = "0.3"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_DirectWrite",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+] }

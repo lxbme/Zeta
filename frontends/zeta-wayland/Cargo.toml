@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+zeta-capsule = { path = "../zeta-capsule" }
 zeta-linux = { path = "../../platforms/linux" }
 zeta-frontend = { path = "../../crates/zeta-frontend" }
 anyhow.workspace = true
@@ -18,12 +19,10 @@ wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "unstable", "staging"] }
 wayland-protocols-misc = { version = "0.3", features = ["client"] }
 xkbcommon = "0.8"
-cairo-rs = "0.20"
-pango = "0.20"
-pangocairo = "0.20"
 ksni = { version = "0.3", features = ["blocking"] }
 
 [dev-dependencies]
+cairo-rs = "0.20"
 serde_json.workspace = true
 zeta-protocol = { path = "../../crates/zeta-protocol" }
 tempfile = "3"

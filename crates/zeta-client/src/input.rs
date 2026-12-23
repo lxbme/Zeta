@@ -19,7 +19,7 @@ pub struct InputClient {
 impl InputClient {
     pub fn new(endpoint: PathBuf, session_id: String) -> Self {
         Self {
-            channel: Channel::new(endpoint),
+            channel: Channel::input(endpoint),
             session_id,
             voice: VoiceConfig::default(),
         }
@@ -27,17 +27,20 @@ impl InputClient {
 
     /// Returns true when the host needs virtual backspaces instead of atomic deletion.
     pub fn focus(&mut self, is_password: bool) -> bool {
-        matches!(
-            self.channel.request(&DaemonRequest::FocusIn {
-                session_id: self.session_id.clone(),
-                app_class: String::new(),
-                app_title: String::new(),
-                is_password,
-            }),
-            Some(DaemonResponse::Ok {
-                chromium_client: true
-            })
-        )
+        self.try_focus(is_password).unwrap_or(false)
+    }
+
+    /// A disconnected input method must leave the original key with the host.
+    pub fn try_focus(&mut self, is_password: bool) -> Option<bool> {
+        match self.channel.request(&DaemonRequest::FocusIn {
+            session_id: self.session_id.clone(),
+            app_class: String::new(),
+            app_title: String::new(),
+            is_password,
+        })? {
+            DaemonResponse::Ok { chromium_client } => Some(chromium_client),
+            _ => None,
+        }
     }
 
     pub fn key(&mut self, key: KeyInput<'_>) -> Option<KeyReply> {
@@ -173,6 +176,82 @@ impl TryFrom<DaemonResponse> for Push {
             }
             _ => return Err(()),
         }))
+    }
+}
+
+#[cfg(windows)]
+pub struct Events {
+    stream: BufReader<SyncIpcStream>,
+    partial: Vec<u8>,
+}
+
+#[cfg(windows)]
+impl InputClient {
+    fn open_stream(&self) -> io::Result<SyncIpcStream> {
+        use std::time::{Duration, Instant};
+        let mut stream = SyncIpcStream::try_connect(&self.channel.socket_path)?;
+        stream.set_deadline(Instant::now() + Duration::from_millis(80));
+        stream.set_write_timeout(Some(Duration::from_millis(80)))?;
+        Ok(stream)
+    }
+
+    pub fn events(&mut self) -> io::Result<(Events, VoiceOptions)> {
+        let mut stream = self.open_stream()?;
+        write_message(
+            &mut stream,
+            &DaemonRequest::Subscribe {
+                session_id: self.session_id.clone(),
+            },
+        )?;
+        let mut sub = Subscription(BufReader::new(stream));
+        if !matches!(sub.response()?, DaemonResponse::Ok { .. }) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        // Subscribe always queues settings first. Include them in the bounded
+        // handshake so a dictation shortcut can be the first key after focus.
+        let DaemonResponse::VoiceSettings { config } = sub.response()? else {
+            return Err(io::ErrorKind::InvalidData.into());
+        };
+        self.voice = config;
+        sub.0.get_mut().poll_reads();
+        Ok((
+            Events {
+                stream: sub.0,
+                partial: Vec::new(),
+            },
+            VoiceOptions::from(&self.voice),
+        ))
+    }
+
+    pub fn start_voice(&self) -> io::Result<WindowsVoice> {
+        let mut stream = self.open_stream()?;
+        stream.poll_reads();
+        self.voice(stream)
+    }
+}
+
+#[cfg(windows)]
+pub type WindowsVoice = VoiceStream<SyncIpcStream>;
+
+#[cfg(windows)]
+impl Events {
+    pub fn try_read(&mut self) -> io::Result<Option<Push>> {
+        use std::io::ErrorKind;
+        const LIMIT: usize = 1024 * 1024;
+        let result = (&mut self.stream)
+            .take((LIMIT - self.partial.len()) as u64)
+            .read_until(b'\n', &mut self.partial);
+        match result {
+            Ok(0) => Err(ErrorKind::UnexpectedEof.into()),
+            Ok(_) if self.partial.last() != Some(&b'\n') => Err(ErrorKind::InvalidData.into()),
+            Ok(_) => {
+                let response: DaemonResponse = serde_json::from_slice(&self.partial)?;
+                self.partial.clear();
+                Ok(response.try_into().ok())
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 }
 

@@ -10,6 +10,8 @@ use std::time::Duration;
 use crate::{DaemonRequest, DaemonResponse};
 
 #[cfg(windows)]
+mod pipe;
+#[cfg(windows)]
 const ERROR_PIPE_BUSY: i32 = 231;
 
 /// Synchronous bidirectional IPC stream (used by `zeta-gui`, `zeta-wayland`, and future native shells).
@@ -17,7 +19,7 @@ pub struct SyncIpcStream {
     #[cfg(unix)]
     inner: std::os::unix::net::UnixStream,
     #[cfg(windows)]
-    inner: std::fs::File,
+    inner: pipe::Pipe,
 }
 
 impl SyncIpcStream {
@@ -29,9 +31,8 @@ impl SyncIpcStream {
         }
         #[cfg(windows)]
         {
-            use std::fs::OpenOptions;
             for attempt in 0..25 {
-                match OpenOptions::new().read(true).write(true).open(endpoint) {
+                match pipe::Pipe::open(endpoint) {
                     Ok(file) => return Ok(Self { inner: file }),
                     Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) && attempt < 24 => {
                         std::thread::sleep(Duration::from_millis(20));
@@ -46,6 +47,25 @@ impl SyncIpcStream {
         }
     }
 
+    /// The in-process input method cannot wait for a busy pipe. A later
+    /// keystroke can open a new connection without replaying the previous one.
+    #[cfg(windows)]
+    pub fn try_connect(endpoint: &Path) -> io::Result<Self> {
+        pipe::Pipe::open(endpoint).map(|inner| Self { inner })
+    }
+
+    #[cfg(windows)]
+    pub fn set_deadline(&mut self, deadline: std::time::Instant) {
+        self.inner.deadline = Some(deadline);
+    }
+
+    /// Switch a Windows event stream to nonblocking reads after its handshake.
+    #[cfg(windows)]
+    pub fn poll_reads(&mut self) {
+        self.inner.deadline = None;
+        self.inner.poll_reads = true;
+    }
+
     pub fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
         #[cfg(unix)]
         {
@@ -53,8 +73,7 @@ impl SyncIpcStream {
         }
         #[cfg(windows)]
         {
-            let _ = dur;
-            Ok(())
+            self.inner.read_timeout(dur)
         }
     }
 
@@ -65,8 +84,7 @@ impl SyncIpcStream {
         }
         #[cfg(windows)]
         {
-            let _ = dur;
-            Ok(())
+            self.inner.write_timeout(dur)
         }
     }
 }
@@ -98,8 +116,8 @@ pub fn sync_roundtrip(
     let _ = stream.set_read_timeout(read_timeout);
     let _ = stream.set_write_timeout(write_timeout);
 
-    let mut encoded = serde_json::to_string(req)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let mut encoded =
+        serde_json::to_string(req).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     encoded.push('\n');
     stream.write_all(encoded.as_bytes())?;
     stream.flush()?;
@@ -337,7 +355,7 @@ mod async_ipc {
 }
 
 #[cfg(feature = "tokio-ipc")]
-pub use async_ipc::{async_roundtrip, AsyncIpcListener, AsyncIpcStream};
+pub use async_ipc::{AsyncIpcListener, AsyncIpcStream, async_roundtrip};
 
 #[cfg(all(test, feature = "tokio-ipc"))]
 mod tests {

@@ -80,6 +80,25 @@ jobs:
           cargo test -p zeta-daemon --no-default-features
           cargo test -p zeta-cli --no-default-features
 
+      - name: Test the Windows frontend and build the TSF COM server
+        run: |
+          cargo test --locked -p zeta-capsule -p zeta-tsf -p zeta-windows
+          cargo build --locked -p zeta-tsf
+
+      - name: Build the Windows daemon and CLI with librime
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'rime.7z'
+          $url = 'https://github.com/rime/librime/releases/download/1.18.0/rime-1.18.0-Windows-msvc-x64.7z'
+          Invoke-WebRequest $url -OutFile $archive
+          if ((Get-FileHash $archive).Hash -ne 'a10f0adabbe4aff889ce9555f9ebea9857d2ce565e25246efe9c9d878d3cbad7') {
+            throw 'Unexpected librime archive digest'
+          }
+          7z x $archive "-o$env:RUNNER_TEMP/rime" -y
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $env:RIME_DIR = Join-Path $env:RUNNER_TEMP 'rime/dist'
+          cargo build --locked -p zeta-daemon -p zeta-cli
+
       - name: Check Tauri GUI Rust backend on Windows
         shell: pwsh
         run: |
