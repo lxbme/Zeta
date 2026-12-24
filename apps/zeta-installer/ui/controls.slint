@@ -1,0 +1,104 @@
+export global Ink {
+    in-out property <bool> night;
+    in-out property <bool> reduced-motion;
+    out property <color> paper: night ? #191919 : #fcfcfb;
+    out property <color> text: night ? #f4f4f2 : #202020;
+    out property <color> muted: night ? #ababaa : #696967;
+    out property <color> wash: night ? #ffffff10 : #0000000a;
+    out property <color> line: night ? #3e3e3d : #e5e5e3;
+}
+
+// All custom actions share tab traversal, a focus ring and the same hit area.
+export component Action inherits Rectangle {
+    in property <string> label;
+    in property <bool> primary;
+    in property <bool> enabled: true;
+    in property <bool> close-button;
+    in property <image> icon;
+    out property <bool> hovered: touch.has-hover;
+    out property <bool> pressed: touch.pressed && touch.has-hover;
+    out property <color> foreground: primary ? Ink.paper :
+        close-button && hovered ? #fff : hovered ? Ink.text : Ink.muted;
+    callback clicked;
+    accessible-role: button;
+    accessible-label: label;
+    accessible-enabled: enabled;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
+    forward-focus: keys;
+    border-radius: primary ? 10px : 7px;
+    background: primary ? pressed ? Ink.text.mix(Ink.paper, 80%) :
+            hovered ? Ink.text.mix(Ink.paper, 90%) : Ink.text
+        : close-button && hovered ? #ce3546 : pressed ? Ink.line : hovered ? Ink.wash : transparent;
+    animate background { duration: Ink.reduced-motion ? 0ms : 110ms; }
+    if keys.has-focus: Rectangle {
+        x: -4px;
+        y: -4px;
+        width: parent.width + 8px;
+        height: parent.height + 8px;
+        border-radius: parent.border-radius + 4px;
+        border-width: 2px;
+        border-color: Ink.text;
+    }
+    if root.icon.width > 0: Image {
+        width: 16px;
+        height: 16px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        source: root.icon;
+        colorize: root.foreground;
+    }
+    if root.primary: Text {
+        text: root.label;
+        color: root.foreground;
+        font-size: 16px;
+        font-weight: 500;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    @children
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+    keys := FocusScope {
+        width: 0;
+        enabled: root.enabled;
+        key-pressed(e) => {
+            if e.text == Key.Space || e.text == Key.Return {
+                if !e.repeat { root.clicked(); }
+                return accept;
+            }
+            return reject;
+        }
+    }
+}
+
+export component Keycap inherits Rectangle {
+    in property <bool> pressed;
+    in property <bool> lifted;
+    private property <length> depth: root.width * 0.085;
+    private property <length> offset: Ink.reduced-motion ? 0px : pressed ? depth * 0.8 : lifted ? -2px : 0px;
+    animate offset { duration: pressed ? 65ms : 200ms; easing: ease-out; }
+    // The fixed base and moving face form a single physical key.
+    Rectangle {
+        x: 0px; y: root.depth;
+        height: root.width;
+        border-radius: root.width * 0.245;
+        background: Ink.text;
+    }
+    Rectangle {
+        x: 0px; y: root.offset;
+        height: root.width;
+        border-radius: root.width * 0.245;
+        background: Ink.text;
+        border-color: Ink.paper;
+        border-width: max(1px, root.width * 0.022);
+        Image {
+            source: @image-url("assets/z.svg");
+            colorize: Ink.paper;
+            width: 100%; height: 100%;
+            accessible-role: none;
+        }
+    }
+}

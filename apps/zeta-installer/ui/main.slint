@@ -1,0 +1,330 @@
+import { AboutSlint, Palette, CheckBox, LineEdit } from "std-widgets.slint";
+export { Ink } from "controls.slint";
+import { Ink, Action, Keycap } from "controls.slint";
+
+enum Step { welcome, options, running, trial, failed, about }
+
+component Heading inherits Text {
+    font-size: 26px;
+    font-weight: 600;
+    horizontal-alignment: center;
+    vertical-alignment: center;
+    color: Ink.text;
+}
+
+component Caption inherits Text {
+    font-size: 14px;
+    color: Ink.muted;
+    horizontal-alignment: center;
+    vertical-alignment: center;
+}
+
+export component Setup inherits Window {
+    width: 620px;
+    height: 454px;
+    no-frame: true;
+    title: "Zeta 输入法 · 安装";
+    icon: @image-url("assets/mark.svg");
+    default-font-size: 14px;
+    background: Ink.paper;
+    in property <string> version;
+    in property <bool> has-picker;
+    out property <length> design-width: root.width;
+    out property <length> design-height: root.height;
+    in-out property <string> folder: "C:\\Program Files\\Zeta";
+    in-out property <string> edited-folder;
+    in-out property <bool> autostart: true;
+    in-out property <bool> shortcut;
+    private property <bool> edit-autostart;
+    private property <bool> edit-shortcut;
+    private property <Step> step: Step.welcome;
+    private property <int> progress;
+    out property <bool> running: step == Step.running;
+    in property <bool> repairing;
+    in property <string> control-error;
+    private property <string> status;
+    callback install();
+    callback open-control();
+    callback minimize();
+    callback browse();
+    pure callback valid-folder(string) -> bool;
+    forward-focus: shortcuts;
+    init => { Palette.color-scheme = ColorScheme.light; }
+
+    public function home() {
+        try-input.text = "";
+        step = Step.welcome;
+        shortcuts.focus();
+    }
+    function begin() {
+        if running { return; }
+        progress = 0;
+        status = "准备安装文件";
+        step = Step.running;
+        shortcuts.focus();
+        root.install();
+    }
+    function options() {
+        edited-folder = folder;
+        edit-autostart = autostart;
+        edit-shortcut = shortcut;
+        step = Step.options;
+    }
+    function save-options() {
+        if root.valid-folder(root.edited-folder) {
+            root.folder = root.edited-folder;
+            root.autostart = root.edit-autostart;
+            root.shortcut = root.edit-shortcut;
+            root.home();
+        }
+    }
+    function toggle-theme() {
+        Ink.night = !Ink.night;
+        Palette.color-scheme = Ink.night ? ColorScheme.dark : ColorScheme.light;
+    }
+
+    public function report(value: int, message: string) {
+        progress = value;
+        status = message;
+    }
+    public function finish() {
+        progress = 100;
+        step = Step.trial;
+        trial.focus();
+    }
+    public function fail(message: string) {
+        status = message;
+        step = Step.failed;
+        shortcuts.focus();
+    }
+
+    shortcuts := FocusScope {
+        key-pressed(e) => {
+            if e.text == Key.Escape {
+                if root.running { return accept; }
+                if root.step == Step.welcome || root.step == Step.trial { root.close(); }
+                else { root.home(); }
+                return accept;
+            }
+            if e.text == Key.Return && !e.repeat && (root.step == Step.welcome || root.step == Step.failed) {
+                root.begin();
+                return accept;
+            }
+            return reject;
+        }
+        WindowMoveArea { height: 57px; }
+
+        if root.step == Step.welcome || root.running: Rectangle {
+            Keycap {
+                x: (parent.width - self.width) / 2;
+                y: 84px;
+                width: 88px;
+                height: 96px;
+                lifted: !root.running && start.hovered;
+                pressed: start.pressed || (root.running && root.progress < 4);
+            }
+
+            if !root.running: HorizontalLayout {
+                height: 44px; y: 203px; spacing: 8px; alignment: center;
+                Heading { text: "Zeta"; font-family: "Segoe UI"; font-size: 31px; font-weight: 700; letter-spacing: -0.6px; }
+                Heading { text: "输入法"; }
+            }
+            if !root.running: Caption {
+                y: 251px; height: 24px;
+                text: "v" + root.version + "   ·   Windows x64";
+                font-family: "Segoe UI";
+            }
+
+            start := Action {
+                visible: !root.running;
+                primary: true;
+                label: root.repairing ? "重新安装" : "立即安装";
+                x: (parent.width - self.width) / 2;
+                y: self.pressed && !Ink.reduced-motion ? 321px : 320px;
+                width: 238px;
+                height: 48px;
+                clicked => { root.begin(); }
+            }
+
+            if !root.running: Action {
+                x: (parent.width - self.width) / 2;
+                width: min(400px, path.preferred-width + 68px);
+                height: 32px;
+                y: 379px;
+                label: "安装选项，当前目录 " + root.folder;
+                clicked => { root.options(); }
+                HorizontalLayout {
+                    alignment: center; spacing: 7px; padding-left: 10px; padding-right: 10px;
+                    Image { source: @image-url("assets/folder.svg"); width: 16px; colorize: Ink.muted; }
+                    path := Caption {
+                        text: root.folder; font-size: 13px; font-family: "Segoe UI";
+                        max-width: 330px; overflow: elide;
+                    }
+                    Image { source: @image-url("assets/down.svg"); width: 14px; colorize: Ink.muted; }
+                }
+            }
+
+            if root.running: Rectangle {
+                Heading { y: 203px; height: 44px; text: "正在安装"; }
+                Rectangle {
+                    x: (parent.width - self.width) / 2;
+                    y: 280px; width: 288px; height: 40px;
+                    HorizontalLayout {
+                        y: 0; height: 24px; spacing: 12px;
+                        Caption {
+                            horizontal-alignment: left;
+                            text: root.status;
+                        }
+                        Caption {
+                            width: 50px; horizontal-alignment: right;
+                            text: root.progress + "%"; color: Ink.text;
+                            font-family: "Segoe UI";
+                        }
+                    }
+                    Rectangle {
+                        y: 36px; height: 4px; border-radius: 2px; background: Ink.line;
+                        Rectangle {
+                            x: 0px; width: parent.width * root.progress / 100;
+                            border-radius: 2px; background: Ink.text;
+                            animate width { duration: Ink.reduced-motion ? 0ms : 52ms; }
+                        }
+                    }
+                }
+                if root.progress >= 85: Caption {
+                    y: 362px; height: 30px; font-size: 13px;
+                    text: "首次构建词库需要一点时间，请稍候";
+                }
+            }
+        }
+
+        if root.step == Step.failed: Rectangle {
+            Keycap { x: 278px; y: 64px; width: 64px; height: 70px; }
+            Heading { y: 160px; height: 42px; text: "安装未完成"; }
+            Caption {
+                x: 74px; y: 211px; width: 472px; height: 66px;
+                text: root.status; wrap: word-wrap;
+            }
+            Action {
+                x: 191px; y: 315px; width: 238px; height: 46px;
+                label: "重试"; primary: true; clicked => { root.begin(); }
+            }
+            Action {
+                x: 242px; y: 374px; width: 136px; height: 32px;
+                label: "返回安装选项"; clicked => { root.options(); }
+                Caption { text: parent.label; }
+            }
+        }
+
+        if root.step == Step.options: Rectangle {
+            Heading { y: 64px; height: 44px; text: "安装选项"; font-size: 25px; }
+            Rectangle {
+                x: 102px; y: 133px; width: 416px; height: 204px;
+                Text { x: 0; y: 0; text: "安装位置"; font-weight: 600; color: Ink.text; height: 24px; }
+                HorizontalLayout {
+                    y: 35px; height: 38px; spacing: 8px;
+                    LineEdit {
+                        enabled: !root.repairing; accessible-label: "安装位置"; text <=> root.edited-folder;
+                        accepted(value) => { root.save-options(); }
+                    }
+                    if root.has-picker && !root.repairing: Action {
+                        width: 70px; height: 36px; label: "浏览";
+                        background: self.hovered ? Ink.line : Ink.wash;
+                        Caption { text: parent.label; color: Ink.text; }
+                        clicked => { root.browse(); }
+                    }
+                }
+                if !root.valid-folder(root.edited-folder): Caption {
+                    x: 0; y: 76px; height: 23px; text: "请输入带盘符的文件夹路径";
+                    horizontal-alignment: left; color: Ink.night ? #ffa499 : #aa353a; font-size: 12px;
+                }
+                CheckBox { x: 0; y: 110px; text: "登录 Windows 时启动 Zeta"; checked <=> root.edit-autostart; }
+                CheckBox { x: 0; y: 150px; text: "创建控制中心桌面快捷方式"; checked <=> root.edit-shortcut; }
+            }
+            Action {
+                x: 191px; y: 351px; width: 238px; height: 46px;
+                label: "保存选项"; primary: true;
+                enabled: root.valid-folder(root.edited-folder);
+                opacity: self.enabled ? 1 : 0.45;
+                clicked => { root.save-options(); }
+            }
+        }
+
+        trial := Rectangle {
+            visible: root.step == Step.trial;
+            forward-focus: try-input;
+            release-key := Timer {
+                running: false;
+                interval: 85ms;
+                triggered => { self.running = false; }
+            }
+            Keycap {
+                x: 278px; y: 70px; width: 64px; height: 70px;
+                pressed: release-key.running;
+            }
+            Heading { y: 163px; height: 44px; text: "现在试试看"; font-size: 26px; }
+            Caption { y: 210px; height: 24px; text: "按 Win + 空格切换到 Zeta，输入 nihao"; }
+            try-input := LineEdit {
+                x: 124px; y: 257px; width: 372px; height: 47px;
+                accessible-label: "试打"; placeholder-text: "你好，Zeta";
+                font-size: 17px;
+                edited(_) => { release-key.running = !Ink.reduced-motion; }
+            }
+            Action {
+                x: 191px; y: 339px; width: 238px; height: 46px;
+                label: "完成"; primary: true;
+                clicked => { root.close(); }
+            }
+            Action {
+                x: 202px; y: 396px; width: 216px; height: 33px;
+                label: "打开控制中心";
+                clicked => { root.open-control(); }
+                Caption { text: root.control-error == "" ? parent.label : root.control-error; font-size: 13px; }
+            }
+        }
+
+        if root.step == Step.about: Rectangle {
+            Keycap { x: 282px; y: 74px; width: 56px; height: 61px; }
+            Heading { y: 151px; height: 42px; text: "Zeta 输入法"; font-size: 24px; }
+            Caption { y: 200px; height: 24px; text: "安装程序  v" + root.version; }
+            Caption { y: 245px; height: 28px; text: "内含雾凇拼音，安装后即可离线输入。"; }
+            AboutSlint { x: 170px; y: 306px; width: 280px; height: 114px; }
+        }
+
+        if root.step == Step.welcome: Action {
+            x: 13px; y: 10px; width: 92px; height: 32px;
+            label: "关于安装程序";
+            clicked => { root.step = Step.about; }
+            HorizontalLayout {
+                alignment: center; spacing: 6px;
+                Image { source: @image-url("assets/info.svg"); width: 15px; colorize: Ink.muted; }
+                Caption { text: "关于"; font-size: 12px; }
+            }
+        }
+        if root.running || root.step == Step.trial: Caption {
+            x: 22px; y: 10px; height: 32px; horizontal-alignment: left;
+            text: root.running ? "Zeta 输入法" : "安装完成"; font-size: 12px;
+        }
+        if root.step == Step.options || root.step == Step.about: Action {
+            x: 12px; y: 10px; width: 35px; height: 32px;
+            icon: @image-url("assets/back.svg"); label: "返回";
+            clicked => { root.home(); }
+        }
+        Action {
+            x: root.width - 126px; y: 10px; width: 34px; height: 32px;
+            icon: Ink.night ? @image-url("assets/sun.svg") : @image-url("assets/moon.svg");
+            label: Ink.night ? "切换到浅色" : "切换到深色";
+            clicked => { root.toggle-theme(); }
+        }
+        Action {
+            x: root.width - 86px; y: 10px; width: 34px; height: 32px;
+            label: "最小化"; icon: @image-url("assets/minus.svg");
+            clicked => { root.minimize(); }
+        }
+        Action {
+            x: root.width - 46px; y: 10px; width: 34px; height: 32px;
+            icon: @image-url("assets/x.svg"); close-button: true; label: "关闭";
+            enabled: !root.running; opacity: self.enabled ? 1 : 0.35;
+            clicked => { root.close(); }
+        }
+    }
+}

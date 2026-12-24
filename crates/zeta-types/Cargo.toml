@@ -5,7 +5,7 @@ edition.workspace = true
 
 [features]
 # Wire clients only need serde and shortcut parsing.
-config = ["dep:dirs", "dep:tempfile", "dep:toml", "dep:url"]
+config = ["dep:dirs", "dep:tempfile", "dep:toml", "dep:url", "dep:windows-sys"]
 
 [dependencies]
 anyhow.workspace = true
@@ -14,6 +14,11 @@ dirs = { workspace = true, optional = true }
 tempfile = { version = "3", optional = true }
 toml = { workspace = true, optional = true }
 url = { version = "2", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", optional = true, features = [
+    "Win32_Foundation", "Win32_Security_Authorization", "Win32_System_Threading",
+] }
 
 [dev-dependencies]
 serde_json.workspace = true
