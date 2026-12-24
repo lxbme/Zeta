@@ -12,9 +12,14 @@ on:
         default: "v0.2.2-dev"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  build-windows:
+    uses: ./.github/workflows/windows.yml
+    with:
+      revision: ${{ github.sha }}
+
   build-linux-x86_64:
     runs-on: ubuntu-24.04
     steps:
@@ -67,12 +72,45 @@ jobs:
       - name: Assemble split Linux x86_64 release tarballs & SHA256SUMS
         run: bash scripts/package-release.sh "${{ steps.meta.outputs.tag }}" dist-release
 
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Zeta-Linux-x86_64
+          path: |
+            dist-release/*.tar.gz
+            dist-release/SHA256SUMS
+          if-no-files-found: error
+          compression-level: 0
+
+  publish-release:
+    needs: [build-linux-x86_64, build-windows]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Zeta-Linux-x86_64
+          path: dist-release
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: Zeta-Windows-x64
+          path: dist-release
+
+      - name: Verify both platforms and combine checksums
+        working-directory: dist-release
+        run: |
+          cat Zeta-Setup.exe.sha256 >> SHA256SUMS
+          sha256sum --check --strict SHA256SUMS
+
       - name: Publish GitHub Release
-        if: github.ref_type == 'tag'
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
+          fail_on_unmatched_files: true
           files: |
-            dist-release/zeta-${{ steps.meta.outputs.tag }}-linux-x86_64.tar.gz
-            dist-release/zeta-gui-${{ steps.meta.outputs.tag }}-linux-x86_64.tar.gz
+            dist-release/Zeta-Setup.exe
+            dist-release/zeta-${{ github.ref_name }}-linux-x86_64.tar.gz
+            dist-release/zeta-gui-${{ github.ref_name }}-linux-x86_64.tar.gz
             dist-release/SHA256SUMS

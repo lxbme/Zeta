@@ -1,0 +1,96 @@
+name: Windows installer
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      revision:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-installer-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  build:
+    name: Build and package Windows x64
+    runs-on: windows-2025
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.revision || github.sha }}
+
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: apps/zeta-gui/pnpm-lock.yaml
+
+      - name: Install Inno Setup 7
+        shell: pwsh
+        run: |
+          $url = 'https://github.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1-x64.exe'
+          $installer = Join-Path $env:RUNNER_TEMP 'innosetup.exe'
+          $dir = Join-Path $env:RUNNER_TEMP 'InnoSetup7'
+          Invoke-WebRequest $url -OutFile $installer
+          if ((Get-FileHash $installer -Algorithm SHA256).Hash -ne '8a5a6711c3766a6e5fb74f280ba0e3551e719ce94538d901fdbd1f8f9920b3f0') {
+            throw 'Unexpected Inno Setup archive digest'
+          }
+          $arguments = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', "/DIR=`"$dir`"")
+          $process = Start-Process $installer -ArgumentList $arguments -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "Inno Setup installation failed ($($process.ExitCode))" }
+          Get-Item "$dir\ISCC.exe", "$dir\Languages\ChineseSimplified.isl"
+          "ISCC=$dir\ISCC.exe" >> $env:GITHUB_ENV
+
+      - name: Build daemon, CLI, TSF, GUI, host and one-click installer
+        shell: pwsh
+        run: python scripts/windows/build-installer.py --iscc "$env:ISCC"
+
+      - name: Verify installer and write SHA-256 checksum
+        working-directory: target/Zeta-Windows
+        shell: python
+        run: |
+          import hashlib
+          from pathlib import Path
+
+          setup = Path("Zeta-Setup.exe")
+          with setup.open("rb") as stream:
+              if stream.read(2) != b"MZ":
+                  raise SystemExit("Invalid Windows installer")
+              stream.seek(0)
+              digest = hashlib.file_digest(stream, "sha256").hexdigest()
+          Path("Zeta-Setup.exe.sha256").write_text(f"{digest}  {setup.name}\n", encoding="ascii", newline="\n")
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Zeta-Windows-x64
+          path: |
+            target/Zeta-Windows/Zeta-Setup.exe
+            target/Zeta-Windows/Zeta-Setup.exe.sha256
+          if-no-files-found: error
+          compression-level: 0
