@@ -59,17 +59,21 @@ jobs:
             echo "should_release=false" >> "$GITHUB_OUTPUT"
           fi
 
-  publish-nightly:
+  build-windows:
+    needs: check-changes
+    if: needs.check-changes.outputs.should_release == 'true'
+    uses: ./.github/workflows/windows.yml
+    with:
+      revision: ${{ needs.check-changes.outputs.head_sha }}
+
+  build-linux-x86_64:
     needs: check-changes
     if: needs.check-changes.outputs.should_release == 'true'
     runs-on: ubuntu-24.04
-    permissions:
-      contents: write
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: main
-          fetch-depth: 0
+          ref: ${{ needs.check-changes.outputs.head_sha }}
 
       - name: Install system build dependencies (librime, Wayland, Cairo/Pango, Tauri WebKitGTK)
         run: |
@@ -112,6 +116,42 @@ jobs:
       - name: Assemble nightly Linux x86_64 tarballs & SHA256SUMS
         run: bash scripts/package-release.sh nightly dist-release
 
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Zeta-Linux-x86_64
+          path: |
+            dist-release/*.tar.gz
+            dist-release/SHA256SUMS
+          if-no-files-found: error
+          compression-level: 0
+
+  publish-nightly:
+    needs: [check-changes, build-linux-x86_64, build-windows]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.check-changes.outputs.head_sha }}
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: Zeta-Linux-x86_64
+          path: dist-release
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: Zeta-Windows-x64
+          path: dist-release
+
+      - name: Verify both platforms and combine checksums
+        working-directory: dist-release
+        run: |
+          cat Zeta-Setup.exe.sha256 >> SHA256SUMS
+          sha256sum --check --strict SHA256SUMS
+
       - name: Prepare nightly metadata and release notes
         id: meta
         env:
@@ -153,6 +193,10 @@ jobs:
             echo "> **Nightly build** automatically built from \`main\` at **${TS_CST}** (${TS_UTC})."
             echo "> Commit: [\`${SHORT_SHA}\`](https://github.com/${REPO}/commit/${FULL_SHA})"
             echo ""
+            echo "### Windows x64"
+            echo ""
+            echo "Download and run [Zeta-Setup.exe](https://github.com/${REPO}/releases/download/nightly/Zeta-Setup.exe)."
+            echo ""
             echo "### Quick Install (Linux Wayland x86_64)"
             echo ""
             echo '```bash'
@@ -187,7 +231,9 @@ jobs:
           prerelease: true
           make_latest: "false"
           body_path: dist-release/RELEASE_NOTES.md
+          fail_on_unmatched_files: true
           files: |
+            dist-release/Zeta-Setup.exe
             dist-release/zeta-nightly-linux-x86_64.tar.gz
             dist-release/zeta-gui-nightly-linux-x86_64.tar.gz
             dist-release/SHA256SUMS
