@@ -56,6 +56,9 @@ jobs:
           ./target/release/zeta-cli --mock-pinyin bench -f benchmarks/cases_phase2.json --stream
 
   windows-core-check:
+    # Keep the required check on every PR. Run tests if detection fails.
+    needs: shell-scripts-check
+    if: ${{ !cancelled() && needs.shell-scripts-check.outputs.docs_only != 'true' }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -145,8 +148,21 @@ jobs:
 
   shell-scripts-check:
     runs-on: ubuntu-latest
+    outputs:
+      docs_only: ${{ steps.changes.outputs.docs_only }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Detect documentation-only pull requests
+        id: changes
+        if: github.event_name == 'pull_request'
+        run: |
+          # Compare the PR merge commit with its base parent, including deletions.
+          if git diff --quiet --no-renames HEAD^1 HEAD -- . ':(exclude)docs/' ':(exclude,glob)**/*.md'; then
+            echo "docs_only=true" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Validate bash syntax and ShellCheck
         run: |
