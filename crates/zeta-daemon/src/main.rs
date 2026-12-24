@@ -1128,7 +1128,12 @@ async fn main() -> Result<()> {
             _ = terminate.recv() => {},
             _ = tokio::signal::ctrl_c() => {},
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        tokio::select! {
+            _ = zeta_windows::wait_for_setup_stop() => {},
+            _ = tokio::signal::ctrl_c() => {},
+        }
+        #[cfg(not(any(unix, windows)))]
         let _ = tokio::signal::ctrl_c().await;
     };
     tokio::pin!(shutdown);

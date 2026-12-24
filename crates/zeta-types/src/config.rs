@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 
 pub use crate::KeyCombo;
 use crate::asset_paths;
+#[cfg(windows)]
+pub use crate::asset_paths::current_user_sid;
 use crate::models::ManagedLocalConfig;
 #[cfg(test)]
 use crate::types::{KeyEvent, KeyModifiers, keysym};
@@ -136,7 +138,10 @@ fn default_rime_shared_data_dir() -> PathBuf {
     }
     #[cfg(windows)]
     {
-        let dir = asset_paths::destination("rime-data", "zeta-rime-data");
+        // Only the installer writes the bundled, offline dictionary.
+        let dir = asset_paths::binary_dir()
+            .map(|root| root.join("rime-data"))
+            .unwrap_or_else(|| asset_paths::destination("rime-data", "zeta-rime-data"));
         if !dir.is_dir()
             && let Some(old) = asset_paths::data_dir().map(|data| data.join("rime-data"))
             && old.is_dir()
@@ -451,12 +456,22 @@ impl ZetaConfig {
 
     pub fn load_or_default(path: Option<&Path>) -> Result<Self> {
         let mut config: Self = read_settings(path)?;
-        if let Some(root) = asset_paths::install_dir() {
+        if let (Some(binaries), Some(downloads)) =
+            (asset_paths::binary_dir(), asset_paths::install_dir())
+        {
             config.visit_asset_paths(|path| {
-                if asset_paths::managed_relative(path) {
-                    *path = root.join(&*path);
-                }
+                asset_paths::map_settings_path(path, &binaries, &downloads, false)
             });
+            // Older copies saved the absolute path of the bundled dictionary.
+            // Recover it only when the previous installation is gone.
+            let shared = &mut config.general.rime_shared_data_dir;
+            if config.general.rime_schema == "rime_ice"
+                && shared.ends_with("Zeta/rime-data")
+                && !shared.exists()
+                && binaries.join("rime-data/rime_ice.schema.yaml").is_file()
+            {
+                *shared = binaries.join("rime-data");
+            }
         }
         config.validate()?;
         Ok(config)
@@ -553,14 +568,12 @@ impl ZetaConfig {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("creating config dir {}", parent.display()))?;
         }
-        let body = if let Some(root) = asset_paths::install_dir() {
+        let body = if let (Some(binaries), Some(downloads)) =
+            (asset_paths::binary_dir(), asset_paths::install_dir())
+        {
             let mut portable = self.clone();
             portable.visit_asset_paths(|path| {
-                if let Ok(relative) = path.strip_prefix(&root)
-                    && asset_paths::managed_relative(relative)
-                {
-                    *path = relative.to_owned();
-                }
+                asset_paths::map_settings_path(path, &binaries, &downloads, true)
             });
             toml::to_string_pretty(&portable)
         } else {

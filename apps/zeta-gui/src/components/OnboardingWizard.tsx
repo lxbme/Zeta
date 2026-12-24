@@ -322,7 +322,9 @@ export function OnboardingWizard({
                       雾凇拼音
                     </h3>
                     <p className="mt-1 text-[12px] text-muted-foreground">
-                      词库约 17 MB。安装后自动启用，无需重启。
+                      {assets?.rime_ice_installed
+                        ? "已可离线输入。可直接进入下一步，或重新下载词库（约 17 MB）。"
+                        : "词库约 17 MB。安装后自动启用，无需重启。"}
                     </p>
                     <label className="mt-2 flex items-center gap-2 text-[12px]">
                       <input
@@ -351,8 +353,8 @@ export function OnboardingWizard({
                     )}
                     {installingDict ? "安装中"
                       : dictTaskActive && activeTask.stage === "failed" ? "重试安装"
-                      : assets?.rime_ice_installed && (!includeWanxiang || assets.wanxiang_gram_installed)
-                        ? "重新安装" : "一键安装"}
+                      : !assets?.rime_ice_installed ? "一键安装"
+                      : includeWanxiang && !assets.wanxiang_gram_installed ? "加装万象" : "重新安装"}
                   </Button>
                 </div>
 
