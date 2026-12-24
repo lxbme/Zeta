@@ -325,6 +325,26 @@ Editing `config.toml`, `theme.toml`, or `user_words.txt` hot-reloads automatical
 - **No GPU / low RAM laptop?**
   Zeta works great with L2 disabled (`zeta-cli models use off --persist`), or with the lightweight CPU-friendly `qwen3-0.6b-q4` (~462 MB) / `qwen2.5-0.5b-q4` (~398 MB) models.
 
+### QQ on Arch Linux (`linuxqq`)
+
+If Space leaves `nihao` in the chat editor even though Zeta detects the QQ window, check whether QQ is running under XWayland.
+
+```bash
+ps -C qq -o args= | grep -oE -- '--ozone-platform=[^ ]+' | sort -u
+```
+
+If the output shows `--ozone-platform=x11`, create or edit `~/.config/qq-flags.conf` (or `$XDG_CONFIG_HOME/qq-flags.conf` if set). The `linuxqq` launcher reads one flag per line. Replace conflicting flags and keep unrelated settings.
+
+```text
+--ozone-platform=wayland
+--enable-wayland-ime
+--wayland-text-input-version=3
+```
+
+Quit QQ completely from the system tray and relaunch it with `linuxqq`. Run the command again and check for `--ozone-platform=wayland`.
+
+In `stream_replace` mode, type `nihao` and press Space in an empty chat draft. Chinese text such as `你好` should replace the pinyin. Clear the draft without sending it.
+
 </details>
 
 ---

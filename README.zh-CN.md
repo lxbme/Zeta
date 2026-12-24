@@ -325,6 +325,26 @@ zeta-cli bench -f benchmarks/cases_phase2.json --stream
 - **没有独显或内存较小的轻薄本能否流畅使用？**
   完全可以：既可关闭 L2 仅用纯本地 L0+L1（`zeta-cli models use off --persist`），也可选用轻量 CPU 友好模型 `qwen3-0.6b-q4`（约 462 MB）或 `qwen2.5-0.5b-q4`（约 398 MB）。
 
+### Arch Linux 下的 QQ（`linuxqq`）
+
+如果 Zeta 能识别 QQ 窗口，但在聊天框里输入 `nihao` 并按空格后仍然是拼音，先检查 QQ 是否运行在 XWayland 下。
+
+```bash
+ps -C qq -o args= | grep -oE -- '--ozone-platform=[^ ]+' | sort -u
+```
+
+如果输出包含 `--ozone-platform=x11`，新建或编辑 `~/.config/qq-flags.conf`（若已设置 `XDG_CONFIG_HOME`，则使用 `$XDG_CONFIG_HOME/qq-flags.conf`）。`linuxqq` 启动器按行读取参数。每行写一项，替换冲突参数，保留其他设置。
+
+```text
+--ozone-platform=wayland
+--enable-wayland-ime
+--wayland-text-input-version=3
+```
+
+从系统托盘彻底退出 QQ，再用 `linuxqq` 启动。重新运行上面的命令，确认输出为 `--ozone-platform=wayland`。
+
+使用 `stream_replace` 模式，在空白聊天框里输入 `nihao` 并按空格，拼音应被替换成“你好”等中文。清空草稿即可，无需发送。
+
 </details>
 
 ---
