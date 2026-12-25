@@ -11,7 +11,10 @@ use windows::{
     Win32::{
         Foundation::*,
         System::Com::CoTaskMemFree,
-        UI::{Input::KeyboardAndMouse::GetFocus, TextServices::*, WindowsAndMessaging::*},
+        UI::{
+            Controls::EM_GETPASSWORDCHAR, Input::KeyboardAndMouse::GetFocus, TextServices::*,
+            WindowsAndMessaging::*,
+        },
     },
     core::*,
 };
@@ -90,21 +93,49 @@ fn set_caret(ctx: &ITfContext, ec: u32, range: &ITfRange) -> Result<()> {
     }
 }
 
+fn window_class(hwnd: HWND) -> String {
+    let mut name = [0; 64];
+    let len = unsafe { GetClassNameW(hwnd, &mut name) };
+    String::from_utf16_lossy(&name[..len as usize])
+}
+
+// Windows 11 Notepad returns E_FAIL for GUID_PROP_INPUTSCOPE even in an
+// ordinary document. Never generalize this exception to unknown fields.
+fn allow_missing_scope(error: HRESULT, class: &str, root: &str, style: i32, masked: bool) -> bool {
+    error == E_FAIL
+        && class == "RichEditD2DPT"
+        && root == "Notepad"
+        && style & (ES_MULTILINE | ES_PASSWORD | ES_READONLY) == ES_MULTILINE
+        && !masked
+}
+
 fn bypass(ctx: &ITfContext, ec: u32, range: &ITfRange) -> Result<bool> {
     unsafe {
         let focus = GetFocus();
-        let mut name = [0; 64];
-        let len = GetClassNameW(focus, &mut name);
-        if len > 0
-            && String::from_utf16_lossy(&name[..len as usize])
-                .to_ascii_lowercase()
-                .contains("edit")
+        let class = window_class(focus);
+        if class.to_ascii_lowercase().contains("edit")
             && GetWindowLongW(focus, GWL_STYLE) & ES_PASSWORD != 0
         {
             return Ok(true);
         }
         let prop = ctx.GetAppProperty(&GUID_PROP_INPUTSCOPE)?;
-        let value = prop.GetValue(ec, range)?;
+        let value = match prop.GetValue(ec, range) {
+            Ok(value) => value,
+            Err(error)
+                if class == "RichEditD2DPT"
+                    && GetFocus() == focus
+                    && allow_missing_scope(
+                        error.code(),
+                        &class,
+                        &window_class(GetAncestor(focus, GA_ROOT)),
+                        GetWindowLongW(focus, GWL_STYLE),
+                        SendMessageW(focus, EM_GETPASSWORDCHAR, None, None).0 != 0,
+                    ) =>
+            {
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
+        };
         let Ok(unknown) = IUnknown::try_from(&value) else {
             return Ok(false);
         };
@@ -443,12 +474,20 @@ impl Editor {
                     ctx,
                     ec,
                     &range,
+                    None,
                 );
                 if finished || self.popup.is_none() {
                     self.collection = None;
                 }
                 return Ok(());
             }
+        };
+        let before_edit = if matches!(effect.panel, Panel::Show(..))
+            && matches!(effect.edit, Edit::Replace { .. } | Edit::Preedit { .. })
+        {
+            crate::panel::caret(ctx, ec, &range).ok()
+        } else {
+            None
         };
         match effect.edit {
             Edit::Forward => {}
@@ -549,7 +588,15 @@ impl Editor {
             Panel::Keep => self.feed.expires,
             Panel::Hide => None,
         };
-        crate::panel::present(&mut self.popup, effect.panel, &self.theme, ctx, ec, &range);
+        crate::panel::present(
+            &mut self.popup,
+            effect.panel,
+            &self.theme,
+            ctx,
+            ec,
+            &range,
+            before_edit,
+        );
         if self.popup.is_none() {
             self.collection = None;
         }
@@ -580,7 +627,7 @@ impl Host {
                 if !editor
                     .popup
                     .as_ref()
-                    .is_some_and(crate::panel::Popup::moved) =>
+                    .is_some_and(crate::panel::Popup::needs_refresh) =>
             {
                 return;
             }
@@ -680,6 +727,26 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn missing_scope_is_only_accepted_in_an_unmasked_notepad_document() {
+        let rich = "RichEditD2DPT";
+        let doc = ES_MULTILINE | ES_NOHIDESEL;
+        assert!(allow_missing_scope(E_FAIL, rich, "Notepad", doc, false));
+        for style in [0, doc | ES_PASSWORD, doc | ES_READONLY] {
+            assert!(!allow_missing_scope(E_FAIL, rich, "Notepad", style, false));
+        }
+        assert!(!allow_missing_scope(E_FAIL, rich, "Notepad", doc, true));
+        assert!(!allow_missing_scope(
+            E_ACCESSDENIED,
+            rich,
+            "Notepad",
+            doc,
+            false
+        ));
+        assert!(!allow_missing_scope(E_FAIL, rich, "Other", doc, false));
+        assert!(!allow_missing_scope(E_FAIL, "Edit", "Notepad", doc, false));
+    }
+
     #[test]
     fn deletion_counts_scalars_instead_of_utf16_units() {
         assert_eq!(suffix("前😊字", 2).unwrap().encode_utf16().count(), 3);

@@ -1,4 +1,5 @@
 //! Place the shared capsule next to the caret without taking focus.
+use std::time::{Duration, Instant};
 use windows::{
     Win32::{
         Foundation::*,
@@ -13,12 +14,14 @@ use windows::{
 use zeta_frontend::{Panel, popup::PopupContent};
 use zeta_types::ThemeConfig;
 
-fn caret(ctx: &ITfContext, ec: u32, range: &ITfRange) -> Result<RECT> {
+pub fn caret(ctx: &ITfContext, ec: u32, range: &ITfRange) -> Result<RECT> {
     unsafe {
         let mut rect = RECT::default();
         let mut clipped = BOOL::default();
         if let Ok(view) = ctx.GetActiveView()
-            && view.GetTextExt(ec, range, &mut rect, &mut clipped).is_ok()
+            && let Ok(end) = range.Clone()
+            && end.Collapse(ec, TF_ANCHOR_END).is_ok()
+            && view.GetTextExt(ec, &end, &mut rect, &mut clipped).is_ok()
             && !clipped.as_bool()
             && rect.bottom > rect.top
         {
@@ -29,6 +32,7 @@ fn caret(ctx: &ITfContext, ec: u32, range: &ITfRange) -> Result<RECT> {
             ..Default::default()
         };
         if GetGUIThreadInfo(0, &mut gui).is_ok()
+            && !gui.hwndCaret.is_invalid()
             && gui.hwndCaret == GetFocus()
             && gui.rcCaret.bottom > gui.rcCaret.top
         {
@@ -38,16 +42,15 @@ fn caret(ctx: &ITfContext, ec: u32, range: &ITfRange) -> Result<RECT> {
             OffsetRect(&mut rect, origin.x, origin.y).ok()?;
             return Ok(rect);
         }
-        let mut point = POINT::default();
-        GetCaretPos(&mut point)?;
-        ClientToScreen(GetFocus(), &mut point).ok()?;
-        Ok(RECT {
-            left: point.x,
-            top: point.y,
-            right: point.x + 1,
-            bottom: point.y + (GetDpiForWindow(GetFocus()).max(96) * 22 / 96) as i32,
-        })
+        // GetCaretPos can succeed with (0, 0) even without a system caret.
+        Err(TF_E_NOLAYOUT.into())
     }
+}
+
+fn choose_anchor(current: Option<RECT>, before: Option<RECT>) -> Option<(RECT, bool)> {
+    current
+        .map(|rect| (rect, false))
+        .or_else(|| before.map(|rect| (rect, true)))
 }
 
 fn place(caret: RECT, work: RECT, size: SIZE, gap: i32) -> POINT {
@@ -89,6 +92,7 @@ pub struct Popup {
     hwnd: HWND,
     content: PopupContent,
     view: View,
+    pending_layout: Option<(RECT, Instant)>,
 }
 impl Drop for Popup {
     fn drop(&mut self) {
@@ -105,6 +109,7 @@ pub fn present(
     ctx: &ITfContext,
     ec: u32,
     range: &ITfRange,
+    before: Option<RECT>,
 ) {
     match panel {
         Panel::Keep => {}
@@ -116,7 +121,14 @@ pub fn present(
                 } else {
                     *popup = Some(Popup::new(content)?);
                 }
-                popup.as_mut().ok_or(E_FAIL)?.refresh(theme, ctx, ec, range)
+                let popup = popup.as_mut().ok_or(E_FAIL)?;
+                let (anchor, provisional) =
+                    choose_anchor(caret(ctx, ec, range).ok(), before).ok_or(TF_E_NOLAYOUT)?;
+                // Chromium can return TS_E_INVALIDPOS while committing, followed
+                // by the old layout for several frames. Recheck only this edit.
+                popup.pending_layout =
+                    provisional.then(|| (anchor, Instant::now() + Duration::from_millis(300)));
+                popup.draw(theme, anchor)
             };
             if (draw)().is_err() {
                 *popup = None;
@@ -151,12 +163,19 @@ impl Popup {
                 hwnd,
                 content,
                 view,
+                pending_layout: None,
             })
         }
     }
 
     pub fn moved(&self) -> bool {
         View::current().is_ok_and(|current| current != self.view)
+    }
+
+    pub fn needs_refresh(&self) -> bool {
+        self.pending_layout
+            .is_some_and(|(_, until)| Instant::now() < until)
+            || self.moved()
     }
 
     pub fn refresh(
@@ -166,7 +185,19 @@ impl Popup {
         ec: u32,
         range: &ITfRange,
     ) -> Result<()> {
-        let anchor = caret(ctx, ec, range)?;
+        let measured = caret(ctx, ec, range);
+        if let Some((previous, until)) = self.pending_layout
+            && Instant::now() < until
+            && !self.moved()
+            && measured.as_ref().ok().is_none_or(|rect| *rect == previous)
+        {
+            return Ok(());
+        }
+        self.pending_layout = None;
+        self.draw(theme, measured?)
+    }
+
+    fn draw(&mut self, theme: &ThemeConfig, anchor: RECT) -> Result<()> {
         self.view = View::current()?;
         unsafe {
             let scale = self.view.dpi as f32 / 96.;
@@ -215,6 +246,27 @@ impl Popup {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_post_edit_layout_uses_the_same_edits_caret_until_layout_returns() {
+        let previous = RECT {
+            left: 3034,
+            top: 165,
+            right: 3034,
+            bottom: 201,
+        };
+        let actual = RECT {
+            left: 3007,
+            right: 3007,
+            ..previous
+        };
+        assert_eq!(choose_anchor(None, Some(previous)), Some((previous, true)));
+        assert_eq!(
+            choose_anchor(Some(actual), Some(previous)),
+            Some((actual, false))
+        );
+        assert_eq!(choose_anchor(None, None), None);
+    }
 
     #[test]
     fn moving_the_focused_editor_invalidates_the_cached_position() -> Result<()> {
