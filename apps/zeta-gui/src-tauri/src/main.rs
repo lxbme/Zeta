@@ -204,7 +204,11 @@ fn install_llama_runtime(backend: Option<RuntimeBackend>) -> Result<String, Stri
 }
 
 fn main() {
-    tauri::Builder::default()
+    let mut builder = tauri::Builder::default();
+    if std::env::args_os().skip(1).any(|arg| arg == "--onboarding") {
+        builder = builder.append_invoke_initialization_script("window.__ZETA_ONBOARDING__ = true;");
+    }
+    builder
         .setup(|app| {
             // On Linux Wayland, `zeta-wayland` owns the persistent Waybar StatusNotifierItem tray icon
             // so launching the on-demand Control Center does not create a duplicate tray entry.

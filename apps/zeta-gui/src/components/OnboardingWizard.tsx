@@ -32,6 +32,7 @@ import type {
 } from "../types";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
+import { DownloadProgress, formatMb } from "./DownloadProgress";
 
 interface Props {
   status: DaemonStatus | null;
@@ -39,6 +40,7 @@ interface Props {
   models: ModelsOverviewDto | null;
   theme: ThemeConfig;
   mirror: DownloadMirror;
+  onMirrorChange: (mirror: DownloadMirror) => void;
   appearance: "light" | "dark";
   onToggleAppearance: () => void;
   onInstallRimeDict: (includeWanxiang: boolean) => Promise<void>;
@@ -95,16 +97,13 @@ const THEME_LABELS: Record<string, string> = {
   "minimal-light": "极简浅色",
 };
 
-function formatMb(bytes: number): string {
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-}
-
 export function OnboardingWizard({
   status,
   assets,
   models,
   theme,
   mirror,
+  onMirrorChange,
   appearance,
   onToggleAppearance,
   onInstallRimeDict,
@@ -118,7 +117,7 @@ export function OnboardingWizard({
 }: Props) {
   const [step, setStep] = useState<1 | 2 | 3>(1);
   const [aiChoice, setAiChoice] = useState<AiChoice>("managed");
-  const [selectedModelId, setSelectedModelId] = useState<string>("qwen3-1.7b-q4");
+  const [chosenModel, setChosenModel] = useState<string>();
   const [apiPresetId, setApiPresetId] = useState<string>("openrouter");
   const [apiKey, setApiKey] = useState<string>("");
   const [apiBaseUrl, setApiBaseUrl] = useState<string>(QUICK_API_PRESETS[0].base_url);
@@ -145,6 +144,9 @@ export function OnboardingWizard({
 
   const modelDl = models?.active_download;
   const modelDownloading = modelDl?.status === "downloading";
+  const selectedModelId = (modelDownloading ? modelDl.model_id : chosenModel)
+    ?? modelDl?.model_id ?? models?.models.find(m => m.entry.recommended)?.entry.id;
+  const downloadFailed = modelDl?.status === "failed" && modelDl.model_id === selectedModelId;
 
   const selectedModel = models?.models.find((m) => m.entry.id === selectedModelId);
   const currentPreset =
@@ -444,14 +446,14 @@ export function OnboardingWizard({
                       <div className="text-[12.5px] font-medium text-foreground">
                         ① 推理运行时 (llama-server)
                       </div>
-                      <div className="text-[11.5px] text-muted-foreground">
-                        {models?.server_bin_found
-                          ? `已就绪：${models.server_bin_path}`
-                          : "将自动从 llama.cpp 官方发布拉取（自动匹配 Vulkan/CPU）"}
-                      </div>
+                      {!models?.server_bin_found && (
+                        <div className="text-[11.5px] text-muted-foreground">
+                          从 llama.cpp 官方下载，自动匹配 Vulkan 或 CPU
+                        </div>
+                      )}
                     </div>
                     {models?.server_bin_found ? (
-                      <span className={`flex items-center gap-1 text-[12px] font-medium ${okText}`}>
+                      <span className={`flex shrink-0 items-center gap-1 text-[12px] font-medium ${okText}`}>
                         <CheckCircle2 className="h-3.5 w-3.5" />
                         已安装
                       </span>
@@ -466,24 +468,18 @@ export function OnboardingWizard({
                         ) : (
                           <Download className="h-3 w-3" />
                         )}
-                        一键安装运行时
+                        {runtimeTaskActive && activeTask.stage === "failed" ? "重试安装运行时" : "一键安装运行时"}
                       </Button>
                     )}
                   </div>
 
-                  {runtimeTaskActive && activeTask && (
+                  {runtimeTaskActive && !(activeTask.stage === "completed" && models?.server_bin_found) && (
                     <div className="rounded-lg border border-border/70 bg-muted/60 p-2.5 text-[11.5px] text-foreground">
-                      <div className="flex items-center justify-between">
-                        <span>{activeTask.message}</span>
-                        {activeTask.total_bytes > 0 && (
-                          <span className="font-mono text-muted-foreground">
-                            {formatMb(activeTask.downloaded_bytes)} /{" "}
-                            {formatMb(activeTask.total_bytes)}
-                          </span>
-                        )}
-                      </div>
+                      {activeTask.stage === "resolving" || activeTask.stage === "downloading" ? (
+                        <DownloadProgress label="运行时下载" message={activeTask.message} task={activeTask} />
+                      ) : <span>{activeTask.message}</span>}
                       {activeTask.error && (
-                        <div className={`mt-1 ${errText}`}>{activeTask.error}</div>
+                        <div role="alert" className={`mt-1 break-all ${errText}`}>{activeTask.error}</div>
                       )}
                     </div>
                   )}
@@ -491,15 +487,28 @@ export function OnboardingWizard({
                   <div className="border-t border-border/60 pt-3">
                     <div className="flex items-center justify-between gap-3">
                       <div>
-                        <div className="text-[12.5px] font-medium text-foreground">
-                          ② 选择本地小模型（镜像：{mirror === "hf_mirror" ? "hf-mirror 国内镜像" : "HuggingFace"}）
+                        <div className="flex items-center justify-between gap-2 text-[12.5px] font-medium text-foreground">
+                          ② 选择本地小模型
+                          <select
+                            aria-label="模型下载源"
+                            className="rounded-md border border-border bg-background px-1.5 py-1 text-[11.5px]"
+                            value={mirror}
+                            disabled={modelDownloading}
+                            onChange={e => onMirrorChange(e.target.value as DownloadMirror)}
+                          >
+                            <option value="hf_mirror">hf-mirror 国内镜像</option>
+                            <option value="hugging_face">Hugging Face</option>
+                            {mirror === "auto" && <option value="auto">自动</option>}
+                          </select>
                         </div>
                         <div className="mt-2 flex flex-wrap gap-2">
                           {(models?.models ?? []).map((m) => (
                             <button
                               key={m.entry.id}
                               type="button"
-                              onClick={() => setSelectedModelId(m.entry.id)}
+                              disabled={modelDownloading}
+                              aria-pressed={selectedModelId === m.entry.id}
+                              onClick={() => setChosenModel(m.entry.id)}
                               className={`rounded-lg border px-2.5 py-1.5 text-[11.5px] transition-colors ${
                                 selectedModelId === m.entry.id
                                   ? "border-primary bg-sidebar-row-selected font-medium text-foreground"
@@ -514,9 +523,21 @@ export function OnboardingWizard({
                       </div>
                     </div>
                     <div className="mt-3 flex items-center justify-between gap-2">
-                      <span className="text-[11.5px] text-muted-foreground">
-                        {selectedModel?.entry.description}
-                      </span>
+                      {modelDownloading ? (
+                        <DownloadProgress
+                          label="模型下载"
+                          message={modelDl.downloaded_bytes > 0 ? "正在下载模型" : "正在连接下载源"}
+                          task={modelDl}
+                        />
+                      ) : downloadFailed ? (
+                        <span role="alert" className={`break-all text-[11.5px] ${errText}`}>
+                          下载失败 · {modelDl.error || "请检查网络或切换下载源"}
+                        </span>
+                      ) : (
+                        <span className="text-[11.5px] text-muted-foreground">
+                          {selectedModel?.entry.description}
+                        </span>
+                      )}
                       {selectedModel?.installed ? (
                         <Button
                           size="xs"
@@ -527,35 +548,18 @@ export function OnboardingWizard({
                       ) : (
                         <Button
                           size="xs"
-                          disabled={modelDownloading}
-                          onClick={() => onDownloadModel(selectedModelId)}
+                          disabled={modelDownloading || !selectedModel}
+                          onClick={() => selectedModel && onDownloadModel(selectedModel.entry.id)}
                         >
                           {modelDownloading ? (
                             <Loader2 className="h-3 w-3 animate-spin" />
                           ) : (
                             <Download className="h-3 w-3" />
                           )}
-                          下载模型
+                          {modelDownloading ? "下载中" : downloadFailed ? "重试下载" : "下载模型"}
                         </Button>
                       )}
                     </div>
-                    {modelDownloading && modelDl && (
-                      <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-secondary">
-                        <div
-                          className="h-full bg-primary transition-all"
-                          style={{
-                            width: `${
-                              modelDl.total_bytes > 0
-                                ? Math.min(
-                                    100,
-                                    Math.round((modelDl.downloaded_bytes / modelDl.total_bytes) * 100)
-                                  )
-                                : 10
-                            }%`,
-                          }}
-                        />
-                      </div>
-                    )}
                   </div>
                 </div>
               )}

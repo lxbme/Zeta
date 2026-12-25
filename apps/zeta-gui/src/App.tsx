@@ -185,8 +185,8 @@ export function App() {
   const [savedWordsContent, setSavedWordsContent] = useState("");
   const [doctor, setDoctor] = useState<DoctorReport | null>(null);
   const [assets, setAssets] = useState<AssetStatusDto | null>(null);
-  const [showOnboarding, setShowOnboarding] = useState(false);
-  const [onboardingAutoChecked, setOnboardingAutoChecked] = useState(false);
+  const [showOnboarding, setShowOnboarding] = useState("__ZETA_ONBOARDING__" in window);
+  const onboardingAutoChecked = useRef(showOnboarding);
   const [mirror, setMirror] = useState<DownloadMirror>("hf_mirror");
 
   const [refreshing, setRefreshing] = useState(false);
@@ -217,8 +217,8 @@ export function App() {
       setModels(md);
       if (cfg) {
         setConfig(cfg);
-        if (!onboardingAutoChecked) {
-          setOnboardingAutoChecked(true);
+        if (!onboardingAutoChecked.current) {
+          onboardingAutoChecked.current = true;
           if (cfg.onboarding_completed === false) {
             setShowOnboarding(true);
           }
@@ -295,19 +295,43 @@ export function App() {
     void loadThemeAndLexicon();
   }, [refreshCore, loadThemeAndLexicon]);
 
+  const downloadingModel = models?.active_download?.status === "downloading"
+    ? models.active_download.model_id : undefined;
   useEffect(() => {
-    if (models?.active_download?.status !== "downloading" && models?.sidecar_state !== "starting") return;
+    if (!downloadingModel && models?.sidecar_state !== "starting") return;
     let cancelled = false;
-    const id = window.setInterval(() => {
-      void api.getModels().then((next) => {
-        if (!cancelled) setModels(next);
-      }).catch(() => {});
-    }, 900);
+    let timer: number;
+    let failures = 0;
+    const interrupted = (error: string) => {
+      setModels(current => current?.active_download?.status === "downloading"
+        ? { ...current, active_download: { ...current.active_download, status: "failed", error } }
+        : current);
+    };
+    const poll = async () => {
+      try {
+        const next = await api.getModels();
+        if (cancelled) return;
+        failures = 0;
+        if (downloadingModel && !next.active_download) {
+          interrupted("下载任务已中断，请重试。");
+          return;
+        }
+        setModels(next);
+        if (next.active_download?.status !== "downloading" && next.sidecar_state !== "starting") return;
+      } catch {
+        if (!cancelled && downloadingModel && ++failures >= 5) {
+          interrupted("无法获取下载进度，请检查输入服务连接。");
+          return;
+        }
+      }
+      if (!cancelled) timer = window.setTimeout(poll, 900);
+    };
+    timer = window.setTimeout(poll, 900);
     return () => {
       cancelled = true;
-      window.clearInterval(id);
+      window.clearTimeout(timer);
     };
-  }, [models?.active_download?.status, models?.sidecar_state]);
+  }, [downloadingModel, models?.sidecar_state]);
 
   useEffect(() => {
     const task = assets?.active_task;
@@ -498,13 +522,15 @@ export function App() {
   };
 
   const handleDownloadModel = async (modelId: string) => {
+    const task = { model_id: modelId, status: "downloading", downloaded_bytes: 0, total_bytes: 0 };
     try {
       await api.downloadModel(modelId, mirror);
-      const ov = await api.getModels();
-      setModels(ov);
-      flash(`开始下载 ${modelId}`);
+      // A transient failure on the first getModels must not prevent polling.
+      setModels(current => current && { ...current, active_download: task });
     } catch (e) {
-      flash(`下载失败: ${String(e)}`, "error");
+      setModels(current => current && {
+        ...current, active_download: { ...task, status: "failed", error: String(e) },
+      });
     }
   };
 
@@ -894,6 +920,7 @@ export function App() {
           models={models}
           theme={theme}
           mirror={mirror}
+          onMirrorChange={setMirror}
           appearance={panelTheme.appearance}
           onToggleAppearance={() =>
             setPanelTheme((prev) => ({
