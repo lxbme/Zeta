@@ -45,7 +45,14 @@ int zeta_rime_init(
 #endif
     }
 
-    api->setup(&traits);
+    // Runtime::acquire serializes opens. Older librime versions initialize
+    // glog in setup() and leave it active across finalize().
+    static Bool setup_done = False;
+    if (!setup_done) {
+        api->setup(&traits);
+        setup_done = True;
+    }
+    // Each new runtime still needs its own data and staging directories.
     api->initialize(&traits);
     // Use the deployed tables read-only. No maintenance or schema patching
     // may target the user's build directory from the private profile.
