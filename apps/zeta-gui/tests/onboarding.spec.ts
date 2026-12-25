@@ -1,10 +1,120 @@
 import { test, expect } from "@playwright/test";
 
-test("the wizard waits for activation, offers a retry and keeps the model optional", async ({ page }) => {
+test.beforeEach(async ({ page }) => {
   await page.route("http://zeta.test/**", route => {
     const path = new URL(route.request().url()).pathname;
     return route.fulfill({ path: path === "/" ? "dist/index.html" : `dist${path}` });
   });
+});
+
+test("setup opens onboarding once even when the saved setup is complete", async ({ page }) => {
+  await page.addInitScript(() => {
+    Object.assign(window, {
+      __ZETA_ONBOARDING__: true,
+      __TAURI_INTERNALS__: {
+        invoke: async (op: string) => {
+          if (op === "get_config") return { onboarding_completed: true };
+          if (op === "get_models") return { models: [], mirror: "hf_mirror" };
+          if (op === "get_status") return { pinyin_engine: "librime", active_sessions: 0 };
+          if (op === "get_stats" || op === "update_runtime_config") return {};
+          throw new Error(op);
+        },
+      },
+    });
+  });
+  await page.goto("http://zeta.test/");
+  const welcome = page.getByRole("heading", { name: "欢迎使用 Zeta 输入法" });
+  await expect(welcome).toBeVisible();
+  await page.getByRole("button", { name: "跳过引导" }).click();
+  await expect(welcome).toBeHidden();
+  await expect(page.getByText("librime · 0")).toBeVisible();
+});
+
+test("GGUF download shows connection, progress, failure and retry in the wizard", async ({ page }) => {
+  await page.goto("http://zeta.test/");
+  await page.getByTitle("首次引导向导").click();
+  await page.getByRole("button", { name: /2. AI/ }).click();
+  await page.evaluate(() => {
+    const entry = { id: "qwen3-1.7b-q4", display_name: "Qwen3 1.7B", size_mb: 1056 };
+    const task = { model_id: entry.id, status: "downloading", downloaded_bytes: 0, total_bytes: 0, error: "" };
+    let firstPoll = true;
+    Object.assign(window, {
+      task,
+      __TAURI_INTERNALS__: {
+        invoke: async (op: string, args: { modelId: string; mirror: string }) => {
+          if (op === "download_model" && args.modelId === entry.id) {
+            if (task.status === "failed" && args.mirror !== "hugging_face") throw new Error("wrong source");
+            task.status = "downloading";
+            task.error = "";
+            return "accepted";
+          }
+          if (op === "get_models") {
+            if (firstPoll) {
+              firstPoll = false;
+              throw new Error("transient IPC failure");
+            }
+            return {
+              active_download: { ...task },
+              models: [{ entry, installed: task.status === "completed" }],
+              server_bin_found: true,
+            };
+          }
+          throw new Error(op);
+        },
+      },
+    });
+  });
+  await page.getByRole("button", { name: "下载模型" }).click();
+  const bar = page.getByRole("progressbar", { name: "模型下载" });
+  await expect(bar).toBeVisible();
+  await expect(page.getByText("正在连接下载源")).toBeVisible();
+  await page.evaluate("Object.assign(window.task, { downloaded_bytes: 1048576, total_bytes: 4194304 })");
+  await expect(bar).toHaveAttribute("aria-valuenow", "25");
+  await expect(page.getByText(/1\.0 MB \/ 4\.0 MB/)).toBeVisible();
+  await page.evaluate("Object.assign(window.task, { status: 'failed', error: 'HTTP 404' })");
+  await expect(page.getByRole("alert")).toContainText("HTTP 404");
+  await expect(bar).toBeHidden();
+  await page.getByRole("combobox", { name: "模型下载源" }).selectOption("hugging_face");
+  await page.getByRole("button", { name: "重试下载" }).click();
+  await expect(page.getByRole("alert")).toBeHidden();
+  await page.evaluate("window.task.status = 'completed'");
+  await expect(page.getByRole("button", { name: "立即启用" })).toBeVisible();
+  await expect(bar).toBeHidden();
+});
+
+test("llama.cpp runtime progress survives an unknown size and a failed install", async ({ page }) => {
+  await page.goto("http://zeta.test/");
+  await page.getByTitle("首次引导向导").click();
+  await page.getByRole("button", { name: /2. AI/ }).click();
+  await page.evaluate(() => {
+    const task = { kind: "llama_runtime", stage: "resolving", message: "查询版本", downloaded_bytes: 0, total_bytes: 0 };
+    Object.assign(window, {
+      task,
+      __TAURI_INTERNALS__: {
+        invoke: async (op: string) => {
+          if (op === "install_llama_runtime") return "accepted";
+          if (op === "get_assets") return { active_task: { ...task } };
+          if (op === "get_models") return { models: [], server_bin_found: true };
+          throw new Error(op);
+        },
+      },
+    });
+  });
+  await page.getByRole("button", { name: "一键安装运行时" }).click();
+  const bar = page.getByRole("progressbar", { name: "运行时下载" });
+  await expect(bar).toBeVisible();
+  await expect(bar).not.toHaveAttribute("aria-valuenow");
+  await page.evaluate("Object.assign(window.task, { stage: 'downloading', downloaded_bytes: 50, total_bytes: 100 })");
+  await expect(bar).toHaveAttribute("aria-valuenow", "50");
+  await page.evaluate("Object.assign(window.task, { stage: 'failed', error: '连接超时' })");
+  await expect(page.getByRole("alert")).toContainText("连接超时");
+  await page.getByRole("button", { name: "重试安装运行时" }).click();
+  await page.evaluate("Object.assign(window.task, { stage: 'completed', error: null })");
+  await expect(page.getByText("已安装", { exact: true })).toBeVisible();
+  await expect(bar).toBeHidden();
+});
+
+test("the wizard waits for activation, offers a retry and keeps the model optional", async ({ page }) => {
   await page.goto("http://zeta.test/");
   await page.getByTitle("首次引导向导").click();
   await page.evaluate(() => {

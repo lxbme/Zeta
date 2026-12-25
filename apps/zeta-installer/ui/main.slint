@@ -2,7 +2,7 @@ import { AboutSlint, Palette, CheckBox, LineEdit } from "std-widgets.slint";
 export { Ink } from "controls.slint";
 import { Ink, Action, Keycap } from "controls.slint";
 
-enum Step { welcome, options, running, trial, failed, about }
+enum Step { welcome, options, running, completed, failed, about }
 
 component Heading inherits Text {
     font-size: 26px;
@@ -44,7 +44,7 @@ export component Setup inherits Window {
     in property <string> control-error;
     private property <string> status;
     callback install();
-    callback open-control();
+    callback open-control() -> bool;
     callback minimize();
     callback browse();
     pure callback valid-folder(string) -> bool;
@@ -52,7 +52,6 @@ export component Setup inherits Window {
     init => { Palette.color-scheme = ColorScheme.light; }
 
     public function home() {
-        try-input.text = "";
         step = Step.welcome;
         shortcuts.focus();
     }
@@ -89,8 +88,8 @@ export component Setup inherits Window {
     }
     public function finish() {
         progress = 100;
-        step = Step.trial;
-        trial.focus();
+        step = Step.completed;
+        done.focus();
     }
     public function fail(message: string) {
         status = message;
@@ -102,7 +101,7 @@ export component Setup inherits Window {
         key-pressed(e) => {
             if e.text == Key.Escape {
                 if root.running { return accept; }
-                if root.step == Step.welcome || root.step == Step.trial { root.close(); }
+                if root.step == Step.welcome || root.step == Step.completed { root.close(); }
                 else { root.home(); }
                 return accept;
             }
@@ -249,36 +248,24 @@ export component Setup inherits Window {
             }
         }
 
-        trial := Rectangle {
-            visible: root.step == Step.trial;
-            forward-focus: try-input;
-            release-key := Timer {
-                running: false;
-                interval: 85ms;
-                triggered => { self.running = false; }
-            }
+        Rectangle {
+            visible: root.step == Step.completed;
             Keycap {
-                x: 278px; y: 70px; width: 64px; height: 70px;
-                pressed: release-key.running;
+                x: 266px; y: 84px; width: 88px; height: 96px;
+                lifted: done.hovered;
+                pressed: done.pressed;
             }
-            Heading { y: 163px; height: 44px; text: "现在试试看"; font-size: 26px; }
-            Caption { y: 210px; height: 24px; text: "按 Win + 空格切换到 Zeta，输入 nihao"; }
-            try-input := LineEdit {
-                x: 124px; y: 257px; width: 372px; height: 47px;
-                accessible-label: "试打"; placeholder-text: "你好，Zeta";
-                font-size: 17px;
-                edited(_) => { release-key.running = !Ink.reduced-motion; }
+            Heading { y: 203px; height: 44px; text: "安装完成"; }
+            Caption {
+                y: 251px; height: 24px;
+                text: root.control-error == "" ? "点击完成，打开控制中心进行首次设置" : root.control-error;
+                color: root.control-error == "" ? Ink.muted : Ink.night ? #ffa499 : #aa353a;
             }
-            Action {
-                x: 191px; y: 339px; width: 238px; height: 46px;
-                label: "完成"; primary: true;
-                clicked => { root.close(); }
-            }
-            Action {
-                x: 202px; y: 396px; width: 216px; height: 33px;
-                label: "打开控制中心";
-                clicked => { root.open-control(); }
-                Caption { text: root.control-error == "" ? parent.label : root.control-error; font-size: 13px; }
+            done := Action {
+                x: 191px; y: 320px; width: 238px; height: 48px;
+                label: root.control-error == "" ? "完成" : "重试打开控制中心";
+                primary: true;
+                clicked => { if root.open-control() { root.close(); } }
             }
         }
 
@@ -300,9 +287,9 @@ export component Setup inherits Window {
                 Caption { text: "关于"; font-size: 12px; }
             }
         }
-        if root.running || root.step == Step.trial: Caption {
+        if root.running: Caption {
             x: 22px; y: 10px; height: 32px; horizontal-alignment: left;
-            text: root.running ? "Zeta 输入法" : "安装完成"; font-size: 12px;
+            text: "Zeta 输入法"; font-size: 12px;
         }
         if root.step == Step.options || root.step == Step.about: Action {
             x: 12px; y: 10px; width: 35px; height: 32px;

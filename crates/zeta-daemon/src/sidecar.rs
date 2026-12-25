@@ -45,7 +45,9 @@ impl ManagedLlamaSidecar {
             }),
             download: Mutex::new(None),
             http: Client::builder()
-                .timeout(Duration::from_secs(300))
+                // A large GGUF can legitimately take more than five minutes.
+                .connect_timeout(Duration::from_secs(20))
+                .read_timeout(Duration::from_secs(60))
                 .build()
                 .expect("reqwest client"),
             health: Client::builder()
@@ -306,7 +308,7 @@ impl ManagedLlamaSidecar {
             *guard = Some(DownloadProgressDto {
                 model_id: entry.id.clone(),
                 downloaded_bytes: 0,
-                total_bytes: entry.size_mb * 1024 * 1024,
+                total_bytes: 0,
                 status: "downloading".into(),
                 error: None,
             });
@@ -349,14 +351,18 @@ impl ManagedLlamaSidecar {
         if existing_len > 0 {
             req = req.header("Range", format!("bytes={existing_len}-"));
         }
-        let mut resp = req.send().await?.error_for_status()?;
+        let mut resp = req
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(reqwest::Error::without_url)?;
         let is_resumed = resp.status() == reqwest::StatusCode::PARTIAL_CONTENT;
-        let content_len = resp.content_length().unwrap_or(0);
-        let total = if is_resumed {
-            existing_len + content_len
-        } else {
-            content_len
-        };
+        let mut downloaded = if is_resumed { existing_len } else { 0 };
+        let total = resp.content_length().map_or(0, |len| downloaded + len);
+        if let Some(dp) = self.download.lock().await.as_mut() {
+            dp.downloaded_bytes = downloaded;
+            dp.total_bytes = total;
+        }
 
         let mut file = if is_resumed {
             tokio::fs::OpenOptions::new()
@@ -366,17 +372,12 @@ impl ManagedLlamaSidecar {
         } else {
             tokio::fs::File::create(part_path).await?
         };
-        let mut downloaded = if is_resumed { existing_len } else { 0 };
-
-        while let Some(chunk) = resp.chunk().await? {
+        while let Some(chunk) = resp.chunk().await.map_err(reqwest::Error::without_url)? {
             file.write_all(&chunk).await?;
             downloaded += chunk.len() as u64;
             let mut guard = self.download.lock().await;
             if let Some(ref mut dp) = *guard {
                 dp.downloaded_bytes = downloaded;
-                if total > 0 {
-                    dp.total_bytes = total;
-                }
             }
         }
         file.flush().await?;
@@ -414,6 +415,32 @@ fn pick_free_local_port() -> Option<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requests the first four bytes of each live GGUF on both download sources"]
+    async fn live_catalog_files_are_available_and_have_gguf_headers() {
+        let sc = ManagedLlamaSidecar::new();
+        for entry in builtin_model_catalog() {
+            for mirror in [DownloadMirror::HfMirror, DownloadMirror::HuggingFace] {
+                let url = entry.download_url(mirror);
+                let mut response = sc
+                    .http
+                    .get(&url)
+                    .header(reqwest::header::RANGE, "bytes=0-3")
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap();
+                let mut header = Vec::new();
+                while header.len() < 4 {
+                    let chunk = response.chunk().await.unwrap().expect("empty model");
+                    header.extend_from_slice(&chunk);
+                }
+                assert_eq!(&header[..4], b"GGUF", "{url}");
+            }
+        }
+    }
 
     #[cfg(unix)]
     #[tokio::test]

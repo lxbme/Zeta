@@ -125,3 +125,42 @@ fn prepare_window(ui: &Setup) {
     }
     ui.global::<Ink>().set_reduced_motion(motion == 0);
 }
+
+#[test]
+fn enter_after_install_retries_until_control_center_launches() {
+    use slint::platform::{
+        Key, Platform, WindowAdapter, WindowEvent,
+        software_renderer::{MinimalSoftwareWindow, RepaintBufferType},
+    };
+    use std::{cell::Cell, rc::Rc};
+
+    struct TestPlatform;
+    impl Platform for TestPlatform {
+        fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
+            Ok(MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer))
+        }
+    }
+
+    slint::platform::set_platform(Box::new(TestPlatform)).unwrap();
+    let setup = Setup::new().unwrap();
+    let calls = Rc::new(Cell::new(0));
+    setup.on_open_control({
+        let calls = calls.clone();
+        move || {
+            calls.set(calls.get() + 1);
+            calls.get() == 2
+        }
+    });
+    setup.show().unwrap();
+    setup.invoke_finish();
+    for attempt in 1..=2 {
+        setup.window().dispatch_event(WindowEvent::KeyPressed {
+            text: Key::Return.into(),
+        });
+        setup.window().dispatch_event(WindowEvent::KeyReleased {
+            text: Key::Return.into(),
+        });
+        assert_eq!(calls.get(), attempt);
+        assert_eq!(setup.window().is_visible(), attempt == 1);
+    }
+}

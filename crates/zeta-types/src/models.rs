@@ -41,16 +41,18 @@ impl Default for ManagedLocalConfig {
 
 /// Curated GGUF catalog for non-technical Windows / macOS / Linux users.
 pub fn builtin_model_catalog() -> Vec<ModelCatalogEntry> {
+    // Qwen's Qwen3 GGUF repos publish Q8_0. Keep the existing Q4_K_M
+    // filenames and model IDs, using the corresponding Unsloth quantizations.
     vec![
         ModelCatalogEntry {
             id: "qwen3-1.7b-q4".into(),
             display_name: "Qwen3 1.7B (Q4_K_M)".into(),
             filename: "Qwen3-1.7B-Q4_K_M.gguf".into(),
-            size_mb: 1110,
+            size_mb: 1056,
             min_ram_gb: 8,
             tier: "standard".into(),
             description: "推荐：Apple Silicon / 独显 / 现代核显，~20-35ms，中英混排极准".into(),
-            hf_repo: "Qwen/Qwen3-1.7B-GGUF".into(),
+            hf_repo: "unsloth/Qwen3-1.7B-GGUF".into(),
             hf_file: "Qwen3-1.7B-Q4_K_M.gguf".into(),
             recommended: true,
         },
@@ -58,11 +60,11 @@ pub fn builtin_model_catalog() -> Vec<ModelCatalogEntry> {
             id: "qwen3-0.6b-q4".into(),
             display_name: "Qwen3 0.6B (Q4_K_M)".into(),
             filename: "Qwen3-0.6B-Q4_K_M.gguf".into(),
-            size_mb: 462,
+            size_mb: 378,
             min_ram_gb: 4,
             tier: "lite".into(),
             description: "轻量：轻薄本 / 纯 CPU / 核显流畅运行，仅占 ~650MB 内存".into(),
-            hf_repo: "Qwen/Qwen3-0.6B-GGUF".into(),
+            hf_repo: "unsloth/Qwen3-0.6B-GGUF".into(),
             hf_file: "Qwen3-0.6B-Q4_K_M.gguf".into(),
             recommended: false,
         },
@@ -221,19 +223,31 @@ mod tests {
     }
 
     #[test]
-    fn catalog_builds_mirror_and_hf_urls() {
+    fn catalog_points_to_published_q4_files_on_both_sources() {
         let cat = builtin_model_catalog();
-        assert!(cat.len() >= 3);
-        let first = &cat[0];
-        assert!(
-            first
-                .download_url(DownloadMirror::HfMirror)
-                .starts_with("https://hf-mirror.com/")
-        );
-        assert!(
-            first
-                .download_url(DownloadMirror::HuggingFace)
-                .starts_with("https://huggingface.co/")
-        );
+        for (id, path) in [
+            (
+                "qwen3-1.7b-q4",
+                "unsloth/Qwen3-1.7B-GGUF/resolve/main/Qwen3-1.7B-Q4_K_M.gguf",
+            ),
+            (
+                "qwen3-0.6b-q4",
+                "unsloth/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q4_K_M.gguf",
+            ),
+            (
+                "qwen2.5-0.5b-q4",
+                "Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf",
+            ),
+        ] {
+            let model = cat.iter().find(|m| m.id == id).unwrap();
+            assert_eq!(
+                model.download_url(DownloadMirror::HfMirror),
+                format!("https://hf-mirror.com/{path}")
+            );
+            assert_eq!(
+                model.download_url(DownloadMirror::HuggingFace),
+                format!("https://huggingface.co/{path}")
+            );
+        }
     }
 }

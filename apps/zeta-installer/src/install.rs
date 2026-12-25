@@ -55,12 +55,23 @@ pub fn connect(ui: &Setup) {
     ui.on_open_control({
         let weak = ui.as_weak();
         move || {
-            if let Some(ui) = weak.upgrade() {
-                let host = Path::new(ui.get_folder().as_str()).join("zeta-host.exe");
-                if Command::new(host).arg("--control").spawn().is_err() {
-                    ui.set_control_error("无法启动控制中心".into());
-                }
+            let Some(ui) = weak.upgrade() else {
+                return false;
+            };
+            // The daemon and its dictionary were verified by Install::run.
+            // Launch directly so a missing GUI leaves the user a retry action.
+            let folder = ui.get_folder();
+            let dir = Path::new(folder.as_str());
+            if Command::new(dir.join("zeta-gui.exe"))
+                .current_dir(dir)
+                .arg("--onboarding")
+                .spawn()
+                .is_err()
+            {
+                ui.set_control_error("无法启动控制中心，请重试".into());
+                return false;
             }
+            true
         }
     });
     ui.on_install({

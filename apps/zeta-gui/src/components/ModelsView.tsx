@@ -2,6 +2,7 @@ import { assetTaskRunning } from "../assetTask";
 import { useEffect, useState } from "react";
 import { ChevronRight, ChevronsUpDown, Download, Loader2 } from "lucide-react";
 import { EndpointManager } from "./EndpointManager";
+import { DownloadProgress } from "./DownloadProgress";
 import type {
   AssetStatusDto,
   ConfigSummary,
@@ -385,15 +386,7 @@ export function ModelsView({
               const isDownloading =
                 activeDownload?.model_id === item.entry.id &&
                 activeDownload.status === "downloading";
-              const dlPct =
-                isDownloading && activeDownload.total_bytes > 0
-                  ? Math.min(
-                      100,
-                      Math.round(
-                        (activeDownload.downloaded_bytes / activeDownload.total_bytes) * 100
-                      )
-                    )
-                  : 0;
+              const failed = activeDownload?.model_id === item.entry.id && activeDownload.status === "failed";
               const sizeStr =
                 item.entry.size_mb >= 1000
                   ? `${(item.entry.size_mb / 1024).toFixed(2)} GB`
@@ -409,23 +402,19 @@ export function ModelsView({
                       {!item.active && item.installed && <Badge variant="secondary">已下载</Badge>}
                     </span>
                   }
-                  description={`${sizeStr} · ≥${item.entry.min_ram_gb} GB RAM`}
+                  description={failed ? (
+                    <span role="alert" className="break-all text-destructive">
+                      下载失败 · {activeDownload.error || "请检查网络或切换下载源"}
+                    </span>
+                  ) : `${sizeStr} · ≥${item.entry.min_ram_gb} GB RAM`}
                 >
                   {isDownloading ? (
-                    <div className="w-36 space-y-1">
-                      <div className="flex items-center justify-between text-[11px] text-[#a1a1aa] tabular-nums">
-                        <span className="flex items-center gap-1">
-                          <Loader2 className="h-3 w-3 animate-spin" />
-                          下载中
-                        </span>
-                        <span className="font-mono">{dlPct}%</span>
-                      </div>
-                      <div className="h-1 w-full overflow-hidden rounded-full bg-white/[0.1]">
-                        <div
-                          className="h-full bg-[#3b82f6] transition-all"
-                          style={{ width: `${Math.max(dlPct, 3)}%` }}
-                        />
-                      </div>
+                    <div className="w-56">
+                      <DownloadProgress
+                        label="模型下载"
+                        message={activeDownload.downloaded_bytes > 0 ? "下载中" : "正在连接下载源"}
+                        task={activeDownload}
+                      />
                     </div>
                   ) : item.installed ? (
                     <Button
@@ -440,10 +429,11 @@ export function ModelsView({
                     <Button
                       size="xs"
                       variant={item.entry.recommended ? "default" : "outline"}
+                      disabled={activeDownload?.status === "downloading"}
                       onClick={() => onDownload(item.entry.id)}
                     >
                       <Download className="h-3 w-3" />
-                      下载
+                      {failed ? "重试下载" : "下载"}
                     </Button>
                   )}
                 </SettingsRow>
