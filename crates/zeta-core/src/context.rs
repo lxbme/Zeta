@@ -553,8 +553,8 @@ pub fn is_cjk(ch: char) -> bool {
 }
 
 /// Classifies `AppCategory` purely from window class and title (standalone, no editor plugin).
-/// Uses dot/hyphen/underscore token matching so short app names like `code` or `st` never
-/// falsely match unrelated apps such as `com.t3tools.T3Code` or `telegram-desktop`.
+/// Windows reports executable names. Desktop IDs on other platforms may instead
+/// contain a vendor prefix, e.g. `dev.zed.Zed`.
 pub fn classify_window(win: &WindowInfo, cfg: &ContextConfig) -> AppCategory {
     let class_l = win.app_class.to_ascii_lowercase();
     let title_l = win.app_title.to_ascii_lowercase();
@@ -566,7 +566,14 @@ pub fn classify_window(win: &WindowInfo, cfg: &ContextConfig) -> AppCategory {
     let matches_any = |patterns: &[String]| -> bool {
         patterns.iter().any(|pat| {
             let p = pat.to_ascii_lowercase();
-            if p.contains('-') || p.contains('_') || p.contains('.') {
+            if let Some(stem) = class_l.strip_suffix(".exe") {
+                // Match "Code.exe" and "Code - Insiders.exe", but not "T3 Code (Beta).exe".
+                class_l == p
+                    || stem == p
+                    || stem
+                        .strip_prefix(&p)
+                        .is_some_and(|suffix| !p.is_empty() && suffix.starts_with([' ', '-', '_']))
+            } else if p.contains('-') || p.contains('_') || p.contains('.') {
                 class_l == p || class_l.contains(&p)
             } else {
                 class_l == p || class_tokens.iter().any(|t| *t == p)
@@ -1049,6 +1056,41 @@ mod tests {
                 &cfg
             ),
             AppCategory::Terminal
+        );
+    }
+
+    #[test]
+    fn windows_executable_names_do_not_match_embedded_editor_or_terminal_names() {
+        let mut cfg = ContextConfig::default();
+        let classify = |name: &str, cfg: &ContextConfig| {
+            classify_window(
+                &WindowInfo {
+                    app_class: name.into(),
+                    app_title: String::new(),
+                },
+                cfg,
+            )
+        };
+        for name in [
+            "T3 Code (Beta).exe",
+            "T3 Code.exe",
+            "Chat-Cursor.exe",
+            "My.St.exe",
+        ] {
+            assert_eq!(classify(name, &cfg), AppCategory::ChatWriting, "{name}");
+        }
+        for name in [
+            "Code.exe",
+            "CODE - Insiders.EXE",
+            "code-oss.exe",
+            "Cursor.exe",
+        ] {
+            assert_eq!(classify(name, &cfg), AppCategory::CodeEditor, "{name}");
+        }
+        cfg.editor_apps.push("T3 Code (Beta)".into());
+        assert_eq!(
+            classify("T3 Code (Beta).exe", &cfg),
+            AppCategory::CodeEditor
         );
     }
 
