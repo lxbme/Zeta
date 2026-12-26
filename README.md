@@ -158,9 +158,7 @@ See [docs/architecture.md](docs/architecture.md) for the full IPC protocol, cont
 
 ### Windows x64
 
-Zeta 0.3.0 requires the [Microsoft Visual C++ v14 Redistributable (x64)](https://aka.ms/vc14/vc_redist.x64.exe). If Windows reports that `VCRUNTIME140.dll` is missing, install the runtime and reopen Zeta Setup.
-
-Download [`Zeta-Setup.exe`](https://github.com/lxbme/Zeta/releases/latest/download/Zeta-Setup.exe) and run it. When installation finishes, open Control Center to complete setup. Press `Win+Space` to select Zeta.
+Download [`Zeta-Setup.exe`](https://github.com/lxbme/Zeta/releases/latest/download/Zeta-Setup.exe) and run it. The installer works offline and requires no separate Visual C++ runtime installation. When installation finishes, open Control Center to complete setup. Press `Win+Space` to select Zeta.
 
 ### Linux Wayland
 
@@ -195,16 +193,16 @@ curl -fsSL https://zetatype.com/install.sh | bash -s -- --uninstall
 
 #### Option 2: Manual Linux Release Tarball
 
-Download the latest `v0.3.0` tarballs from [GitHub Releases](https://github.com/lxbme/Zeta/releases):
+Download the latest `v0.3.1` tarballs from [GitHub Releases](https://github.com/lxbme/Zeta/releases):
 
 ```bash
 # 1. Core IME (installs to ~/.local by default; pass --prefix /usr/local for system-wide)
-tar -xzf zeta-v0.3.0-linux-x86_64.tar.gz
-./zeta-v0.3.0-linux-x86_64/install.sh
+tar -xzf zeta-v0.3.1-linux-x86_64.tar.gz
+./zeta-v0.3.1-linux-x86_64/install.sh
 
 # 2. Optional: Desktop Control Center GUI
-tar -xzf zeta-gui-v0.3.0-linux-x86_64.tar.gz
-./zeta-gui-v0.3.0-linux-x86_64/install.sh
+tar -xzf zeta-gui-v0.3.1-linux-x86_64.tar.gz
+./zeta-gui-v0.3.1-linux-x86_64/install.sh
 ```
 
 > **Runtime dependencies**: `librime`, `libxkbcommon`, `wayland`, `cairo`, `pango` (plus `webkit2gtk-4.1` and `gtk3` if installing `zeta-gui`). To uninstall later, run `./uninstall.sh` from the extracted tarball (your `~/.config/zeta` and user data are preserved).
