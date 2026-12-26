@@ -29,7 +29,7 @@ int zeta_rime_init(
     traits.user_data_dir = user_data_dir;
     traits.distribution_name = "Zeta";
     traits.distribution_code_name = "zeta-ime";
-    traits.distribution_version = "0.2.2";
+    traits.distribution_version = "0.3.0";
     traits.app_name = "rime.zeta";
     traits.min_log_level = 2; /* ERROR only to keep CLI/daemon stdout clean */
 
