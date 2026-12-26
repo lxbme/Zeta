@@ -158,6 +158,8 @@ Zeta 将实时 Wayland 按键处理（**Input Plane 输入面**）与配置热�
 
 ### Windows x64
 
+Zeta 0.3.0 需要 [微软 Visual C++ v14 运行库（x64）](https://aka.ms/vc14/vc_redist.x64.exe)。如果 Windows 提示缺少 `VCRUNTIME140.dll`，请先安装运行库，再重新打开 Zeta 安装程序。
+
 下载并运行 [`Zeta-Setup.exe`](https://github.com/lxbme/Zeta/releases/latest/download/Zeta-Setup.exe)。安装完成后，打开控制中心进行首次设置。按 `Win+Space` 即可切换到 Zeta。
 
 ### Linux Wayland

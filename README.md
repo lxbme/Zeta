@@ -158,6 +158,8 @@ See [docs/architecture.md](docs/architecture.md) for the full IPC protocol, cont
 
 ### Windows x64
 
+Zeta 0.3.0 requires the [Microsoft Visual C++ v14 Redistributable (x64)](https://aka.ms/vc14/vc_redist.x64.exe). If Windows reports that `VCRUNTIME140.dll` is missing, install the runtime and reopen Zeta Setup.
+
 Download [`Zeta-Setup.exe`](https://github.com/lxbme/Zeta/releases/latest/download/Zeta-Setup.exe) and run it. When installation finishes, open Control Center to complete setup. Press `Win+Space` to select Zeta.
 
 ### Linux Wayland
