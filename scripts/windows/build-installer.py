@@ -7,6 +7,7 @@ import argparse
 import hashlib
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -28,6 +29,16 @@ RIME_HASH = "a10f0adabbe4aff889ce9555f9ebea9857d2ce565e25246efe9c9d878d3cbad7"
 def sha256(path):
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def check_runtime(path):
+    # Check the linked files, including third-party DLLs and --prebuilt inputs.
+    tool = ["dumpbin", "/nologo", "/dependents"] if os.name == "nt" else ["objdump", "-p"]
+    imports = subprocess.check_output([*tool, path])
+    runtime = re.search(rb"\b(?:vcruntime|msvcp|msvcr|concrt|vcomp|vccorlib)\d\w*\.dll\b", imports, re.I)
+    if runtime:
+        raise ValueError(f"{path.name} requires {runtime.group().decode()}. Rebuild with a static CRT.")
+    print(f"Checked {path.name}: no Visual C++ runtime imports")
 
 
 def fetch(url, digest, local=None):
@@ -83,6 +94,9 @@ def main():
         os.environ["CARGO_TARGET_DIR"] = str(Path(os.environ["CARGO_TARGET_DIR"]).resolve())
     ice = fetch(f"https://codeload.github.com/iDvel/rime-ice/zip/{ICE}", ICE_HASH, args.ice)
     build = ["cargo", "build", "--locked", "--release", "--target", args.target]
+    if args.target.endswith("-msvc"):
+        # Apply to all three workspaces, without changing host build tools or GNU builds.
+        build += ["--config", f'target.{args.target}.rustflags=["-C", "target-feature=+crt-static"]']
     release = Path(args.target) / "release"
     setup_build = Path(os.environ.get("SETUP_BUILD", INSTALLER / "target")).resolve()
     setup_env = {**os.environ, "CARGO_TARGET_DIR": str(setup_build)}
@@ -109,6 +123,9 @@ def main():
         if (gui / "WebView2Loader.dll").exists():
             shutil.copyfile(gui / "WebView2Loader.dll", stage / "WebView2Loader.dll")
         shutil.copyfile(rime / "lib/rime.dll", stage / "rime.dll")
+        for binary in stage.rglob("*"):
+            if binary.suffix.lower() in {".exe", ".dll"}:
+                check_runtime(binary)
         shutil.copyfile(ROOT / "LICENSE", stage / "LICENSE")
         stage_ice(ice, stage / "rime-data")
 
@@ -119,10 +136,14 @@ def main():
         subprocess.run([*compiler, "--quiet", f"--define=Version={version}",
                         f"--define=Stage={win(stage)}", f"--define=TsfId={sha256(stage / 'tsf/zeta_tsf.dll')}",
                         f"--output-dir={win(tmp)}", win(INSTALLER / "setup.iss")], check=True)
-        setup_env["ZETA_SETUP_PAYLOAD"] = str(Path(tmp) / "Zeta-Deploy.exe")
+        payload = Path(tmp) / "Zeta-Deploy.exe"
+        check_runtime(payload)
+        setup_env["ZETA_SETUP_PAYLOAD"] = str(payload)
         subprocess.run([*build, "--bin", "zeta-setup"], cwd=INSTALLER, env=setup_env, check=True)
+        setup = setup_build / release / "zeta-setup.exe"
+        check_runtime(setup)
         exe = OUT / "Zeta-Setup.exe"
-        shutil.copyfile(setup_build / release / "zeta-setup.exe", exe)
+        shutil.copyfile(setup, exe)
         print(f"{sha256(exe)}  {exe}")
 
 
