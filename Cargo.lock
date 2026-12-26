@@ -3074,7 +3074,7 @@ dependencies = [
 
 [[package]]
 name = "zeta-asr"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "futures-util",
@@ -3089,7 +3089,7 @@ dependencies = [
 
 [[package]]
 name = "zeta-assets"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "flate2",
@@ -3107,7 +3107,7 @@ dependencies = [
 
 [[package]]
 name = "zeta-capsule"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "cairo-rs",
@@ -3121,7 +3121,7 @@ dependencies = [
 
 [[package]]
 name = "zeta-cli"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -3138,7 +3138,7 @@ dependencies = [
 
 [[package]]
 name = "zeta-client"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3150,7 +3150,7 @@ dependencies = [
 
 [[package]]
 name = "zeta-core"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "rusqlite",
@@ -3163,7 +3163,7 @@ dependencies = [
 
 [[package]]
 name = "zeta-daemon"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -3189,14 +3189,14 @@ dependencies = [
 
 [[package]]
 name = "zeta-frontend"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "zeta-types",
 ]
 
 [[package]]
 name = "zeta-linux"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "libc",
  "serde_json",
@@ -3210,7 +3210,7 @@ dependencies = [
 
 [[package]]
 name = "zeta-llm"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "regex",
@@ -3225,7 +3225,7 @@ dependencies = [
 
 [[package]]
 name = "zeta-personal"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "getrandom 0.4.3",
  "rpds",
@@ -3238,7 +3238,7 @@ dependencies = [
 
 [[package]]
 name = "zeta-platform"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "tokio",
  "zeta-types",
@@ -3246,7 +3246,7 @@ dependencies = [
 
 [[package]]
 name = "zeta-protocol"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3257,7 +3257,7 @@ dependencies = [
 
 [[package]]
 name = "zeta-rime"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "cc",
@@ -3270,7 +3270,7 @@ dependencies = [
 
 [[package]]
 name = "zeta-tsf"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "embed-resource",
  "windows",
@@ -3283,7 +3283,7 @@ dependencies = [
 
 [[package]]
 name = "zeta-types"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "dirs",
@@ -3297,7 +3297,7 @@ dependencies = [
 
 [[package]]
 name = "zeta-wayland"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "cairo-rs",
@@ -3322,7 +3322,7 @@ dependencies = [
 
 [[package]]
 name = "zeta-windows"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "tokio",
  "windows",

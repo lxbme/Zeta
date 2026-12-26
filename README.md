@@ -6,7 +6,7 @@
 
 **Stop switching languages. Write code, comments, and Chinese in one continuous flow.**
 
-An LLM-powered, offline-first bilingual Chinese/English IME built for developers on Linux Wayland.
+An LLM-powered, offline-first bilingual Chinese/English IME built for developers on Linux Wayland and Windows x64.
 
 <p>
   <a href="https://zetatype.com/">Website</a> ·
@@ -25,6 +25,7 @@ An LLM-powered, offline-first bilingual Chinese/English IME built for developers
     <img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT License" />
   </a>
   <img src="https://img.shields.io/badge/platform-Linux%20Wayland-orange.svg" alt="Linux Wayland" />
+  <img src="https://img.shields.io/badge/platform-Windows%20x64-blue.svg" alt="Windows x64" />
   <img src="https://img.shields.io/badge/rust-2024%20edition-DEA584.svg" alt="Rust 2024" />
 </p>
 
@@ -148,19 +149,25 @@ See [docs/architecture.md](docs/architecture.md) for the full IPC protocol, cont
 | **Other wlroots compositors** | ✅ Supported | Auto-fallback via `zwlr_foreign_toplevel_manager_v1` |
 | **KDE Plasma / GNOME Wayland** | 🟡 Experimental | Input method protocol support varies; dedicated window trackers deferred |
 | **X11 / XWayland-only apps** | ❌ Not supported | Pure native Wayland (`zwp_input_method_v2`) by design |
-| **Windows (TSF)** | 🗓️ Planned | CI covers the Rust core and named pipe IPC. Native input is next. |
-| **macOS (InputMethodKit)** | 🗓️ Planned | ARM64 builds and tests are planned alongside Windows development. |
+| **Windows x64 (TSF)** | Available | The offline installer includes the native input method, Rime Ice and Control Center. |
+| **macOS (InputMethodKit)** | 🗓️ Planned | CI tests shared components on macOS. Native input is planned. |
 
 ---
 
 ## Quick Start
 
-Zeta is split into two lightweight components so headless/minimal users never pull in WebKit:
+### Windows x64
+
+Download [`Zeta-Setup.exe`](https://github.com/lxbme/Zeta/releases/latest/download/Zeta-Setup.exe) and run it. When installation finishes, open Control Center to complete setup. Press `Win+Space` to select Zeta.
+
+### Linux Wayland
+
+On Linux, Zeta is split into two lightweight components so headless/minimal users never pull in WebKit:
 
 - **`zeta-ime`** *(core, zero WebKit deps)*: `zeta-daemon`, `zeta-wayland`, `zeta-cli`, systemd user units, example configs.
 - **`zeta-ime-gui`** *(optional)*: Tauri v2 Desktop Control Center (`zeta-gui`), `.desktop` launcher, icons.
 
-### Option 1: One-Line Installer (Recommended)
+#### Option 1: One-Line Installer (Recommended)
 
 Automatically verifies system dependencies, downloads the latest `linux-x86_64` release with SHA-256 verification, initializes config, fetches Chinese dictionaries (`rime-ice` + `wanxiang`), and enables systemd user services:
 
@@ -184,23 +191,23 @@ curl -fsSL https://zetatype.com/install.sh | bash -s -- --uninstall
 
 > **Optional local AI**: launch `zeta-gui` for the 3-step Onboarding Wizard, pass `--with-llm` to `install.sh`, or run the `zeta-cli models` commands below.
 
-### Option 2: Manual Linux Release Tarball
+#### Option 2: Manual Linux Release Tarball
 
-Download the latest `v0.2.2` tarballs from [GitHub Releases](https://github.com/lxbme/Zeta/releases):
+Download the latest `v0.3.0` tarballs from [GitHub Releases](https://github.com/lxbme/Zeta/releases):
 
 ```bash
 # 1. Core IME (installs to ~/.local by default; pass --prefix /usr/local for system-wide)
-tar -xzf zeta-v0.2.2-linux-x86_64.tar.gz
-./zeta-v0.2.2-linux-x86_64/install.sh
+tar -xzf zeta-v0.3.0-linux-x86_64.tar.gz
+./zeta-v0.3.0-linux-x86_64/install.sh
 
 # 2. Optional: Desktop Control Center GUI
-tar -xzf zeta-gui-v0.2.2-linux-x86_64.tar.gz
-./zeta-gui-v0.2.2-linux-x86_64/install.sh
+tar -xzf zeta-gui-v0.3.0-linux-x86_64.tar.gz
+./zeta-gui-v0.3.0-linux-x86_64/install.sh
 ```
 
 > **Runtime dependencies**: `librime`, `libxkbcommon`, `wayland`, `cairo`, `pango` (plus `webkit2gtk-4.1` and `gtk3` if installing `zeta-gui`). To uninstall later, run `./uninstall.sh` from the extracted tarball (your `~/.config/zeta` and user data are preserved).
 
-### Option 3: Arch Linux (`makepkg` Split Packages)
+#### Option 3: Arch Linux (`makepkg` Split Packages)
 
 Split PKGBUILDs are maintained in [packaging/arch/](packaging/arch/) for both prebuilt binaries (`zeta-ime-bin` / `zeta-ime-gui-bin`) and source builds (`zeta-ime` / `zeta-ime-gui`):
 
@@ -217,7 +224,7 @@ makepkg -p PKGBUILD-bin -si
 makepkg -si
 ```
 
-### Manual Enable & First-Run Setup (for Option 2 / 3)
+#### Manual Enable & First-Run Setup (for Option 2 / 3)
 
 1. **Stop competing Wayland IMEs** (`fcitx5` / `ibus`) so `zeta-wayland` can claim `zwp_input_method_v2`.
 2. **Initialize config and start systemd user services**:
@@ -353,7 +360,7 @@ In `stream_replace` mode, type `nihao` and press Space in an empty chat draft. C
 
 - ✅ **Phase 1–2**: Cross-platform Rust core, `librime` + `rime-ice` + `wanxiang`, Stream-and-Replace mode, L2/L3 hybrid pipeline, privacy guardrails, 56-case regression suite.
 - ✅ **Phase 3.1–3.3 (Linux)** — Pure Rust `zeta-wayland` frontend, fractional-scale themeable capsule, Waybar tray, multi-WM window trackers (Hyprland / Sway / Niri / wlroots), managed `llama-server` sidecar, Tauri v2 Control Center & onboarding wizard, split packaging & automated releases.
-- 🗓️ **Phase 3.4 (Next)** — Build the native Windows TSF input method and Direct2D candidate panel. Add macOS ARM64 builds and tests to GitHub Actions in parallel.
+- **Phase 3.4 (Windows)** — Zeta 0.3.0 ships the native TSF input method, candidate panel and offline installer. CI also tests shared components on macOS.
 - 🗓️ **Phase 4** — Once Windows input is stable, build the native macOS input method with Swift and `InputMethodKit`, reusing the Rust core and Control Center.
 
 Full milestone breakdown in [docs/roadmap.md](docs/roadmap.md).

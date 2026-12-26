@@ -6,7 +6,7 @@
 
 **告别反复切输入法。写代码、写注释、聊技术，一口气连续输入。**
 
-面向开发者的 AI 驱动、离线优先中英双语自动切换输入法（Linux Wayland 原生实现）。
+面向开发者的 AI 驱动、离线优先中英双语自动切换输入法，支持 Linux Wayland 和 Windows x64。
 
 <p>
   <a href="https://zetatype.com/">官网</a> ·
@@ -25,6 +25,7 @@
     <img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT License" />
   </a>
   <img src="https://img.shields.io/badge/platform-Linux%20Wayland-orange.svg" alt="Linux Wayland" />
+  <img src="https://img.shields.io/badge/platform-Windows%20x64-blue.svg" alt="Windows x64" />
   <img src="https://img.shields.io/badge/rust-2024%20edition-DEA584.svg" alt="Rust 2024" />
 </p>
 
@@ -148,19 +149,25 @@ Zeta 将实时 Wayland 按键处理（**Input Plane 输入面**）与配置热�
 | **其他 wlroots 合成器** | ✅ 支持 | 自动回退至 `zwlr_foreign_toplevel_manager_v1` |
 | **KDE Plasma / GNOME Wayland** | 🟡 实验性 | 依赖合成器输入法协议支持度，专属窗口追踪器待后续适配 |
 | **X11 / 纯 XWayland 应用** | ❌ 不支持 | 架构设计为纯原生 Wayland（`zwp_input_method_v2`） |
-| **Windows（TSF）** | 🗓️ 规划中 | Rust 核心与命名管道通信已通过 Windows CI 验证，下一步开发原生输入法。 |
-| **macOS（InputMethodKit）** | 🗓️ 规划中 | 计划在开发 Windows 版的同时，加入 macOS ARM64 构建与测试。 |
+| **Windows x64（TSF）** | 已发布 | 离线安装包内含原生输入法、雾凇拼音和控制中心。 |
+| **macOS（InputMethodKit）** | 🗓️ 规划中 | CI 已在 macOS 上测试共享组件，原生输入法仍在规划中。 |
 
 ---
 
 ## 快速开始
 
-Zeta 采用核心与 GUI 拆包设计，极简终端用户无需安装 WebKit 依赖：
+### Windows x64
+
+下载并运行 [`Zeta-Setup.exe`](https://github.com/lxbme/Zeta/releases/latest/download/Zeta-Setup.exe)。安装完成后，打开控制中心进行首次设置。按 `Win+Space` 即可切换到 Zeta。
+
+### Linux Wayland
+
+Linux 版将核心与 GUI 分开打包，极简终端用户无需安装 WebKit 依赖：
 
 - **`zeta-ime`** *（核心包，零 WebKit 依赖）*：`zeta-daemon`、`zeta-wayland`、`zeta-cli`、systemd 用户服务与示例配置。
 - **`zeta-ime-gui`** *（可选包）*：Tauri v2 桌面控制中心（`zeta-gui`）、桌面入口与图标。
 
-### 方式一：一键在线安装（推荐）
+#### 方式一：一键在线安装（推荐）
 
 自动完成依赖检测、拉取最新 `linux-x86_64` 预编译包并校验 SHA-256、初始化配置、下载雾凇拼音与万象词库，以及启用 systemd 用户服务：
 
@@ -184,23 +191,23 @@ curl -fsSL https://zetatype.com/install.sh | bash -s -- --uninstall
 
 > **可选本地 AI**：装完后直接打开 `zeta-gui` 跟随 3 步向导配置，或在安装时传入 `--with-llm`，也可按下方 CLI 命令按需启用。
 
-### 方式二：手动下载 Linux 预编译发布包
+#### 方式二：手动下载 Linux 预编译发布包
 
-从 [GitHub Releases](https://github.com/lxbme/Zeta/releases) 下载最新 `v0.2.2` 压缩包：
+从 [GitHub Releases](https://github.com/lxbme/Zeta/releases) 下载最新 `v0.3.0` 压缩包：
 
 ```bash
 # 1. 安装核心输入法（默认安装到 ~/.local；传入 --prefix /usr/local 可全局安装）
-tar -xzf zeta-v0.2.2-linux-x86_64.tar.gz
-./zeta-v0.2.2-linux-x86_64/install.sh
+tar -xzf zeta-v0.3.0-linux-x86_64.tar.gz
+./zeta-v0.3.0-linux-x86_64/install.sh
 
 # 2. 可选：安装桌面控制中心 GUI
-tar -xzf zeta-gui-v0.2.2-linux-x86_64.tar.gz
-./zeta-gui-v0.2.2-linux-x86_64/install.sh
+tar -xzf zeta-gui-v0.3.0-linux-x86_64.tar.gz
+./zeta-gui-v0.3.0-linux-x86_64/install.sh
 ```
 
 > **运行依赖**：`librime`、`libxkbcommon`、`wayland`、`cairo`、`pango`（若安装 `zeta-gui`，还需 `webkit2gtk-4.1` 与 `gtk3`）。如需卸载，在解压目录执行 `./uninstall.sh`（会保留 `~/.config/zeta` 与用户数据）。
 
-### 方式三：Arch Linux（本地 `makepkg` 拆包安装）
+#### 方式三：Arch Linux（本地 `makepkg` 拆包安装）
 
 仓库 [packaging/arch/](packaging/arch/) 已内置预编译包（`zeta-ime-bin` / `zeta-ime-gui-bin`）与源码包（`zeta-ime` / `zeta-ime-gui`）两套 PKGBUILD：
 
@@ -217,7 +224,7 @@ makepkg -p PKGBUILD-bin -si
 makepkg -si
 ```
 
-### 手动启用与首次配置（适用于方式二 / 三）
+#### 手动启用与首次配置（适用于方式二 / 三）
 
 1. **停止其他 Wayland 输入法**（如 `fcitx5` / `ibus`），确保 `zeta-wayland` 独占 `zwp_input_method_v2`。
 2. **初始化配置并启动 systemd 用户服务**：
@@ -353,7 +360,7 @@ ps -C qq -o args= | grep -oE -- '--ozone-platform=[^ ]+' | sort -u
 
 - ✅ **Phase 1–2**：跨平台 Rust 核心引擎、`librime` + 雾凇拼音 + 万象 N-gram、流式替换模式、L2/L3 混合管线、隐私护栏、56 组回归基准测试。
 - ✅ **Phase 3.1–3.3（Linux 产品化）** 已完成纯 Rust `zeta-wayland` 原生前端、分数缩放主题化悬浮胶囊、Waybar 托盘、多合成器窗口追踪（Hyprland / Sway / Niri / wlroots）、托管 `llama-server`、Tauri v2 控制中心与开箱向导、拆包与自动发布。
-- 🗓️ **Phase 3.4（下一阶段）** 优先开发 Windows 原生 TSF 输入法和 Direct2D 候选窗，同步在 GitHub Actions 中加入 macOS ARM64 构建与自动化测试。
+- **Phase 3.4（Windows）** Zeta 0.3.0 已提供原生 TSF 输入法、候选窗和离线安装包。CI 也已在 macOS 上测试共享组件。
 - 🗓️ **Phase 4** 待 Windows 端输入稳定后，使用 Swift 和 `InputMethodKit` 开发 macOS 原生输入法，复用 Rust 核心和控制中心。
 
 完整里程碑记录见 [docs/roadmap.md](docs/roadmap.md)。
