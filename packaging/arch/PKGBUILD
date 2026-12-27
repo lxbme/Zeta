@@ -1,7 +1,7 @@
 # Maintainer: lxbme <18108274905@163.com>
 pkgbase=zeta-ime
 pkgname=('zeta-ime' 'zeta-ime-gui')
-pkgver=0.3.1
+pkgver=0.3.2
 pkgrel=1
 arch=('x86_64' 'aarch64')
 url="https://github.com/lxbme/Zeta"
@@ -21,7 +21,7 @@ makedepends=(
   'gtk3'
 )
 source=("${pkgbase}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
-sha256sums=('e45f408b30330f7600b5cfa3c068412872f955256d59e7d50bb7fb9ce4ec2b03')
+sha256sums=('9e110e1f97bf9e1dfefd306c2dda76be57025b945605c7a5039a83565ee95db6')
 
 prepare() {
   cd "Zeta-${pkgver}"
@@ -105,14 +105,9 @@ package_zeta-ime-gui() {
   install -Dm755 apps/zeta-gui/src-tauri/target/release/zeta-gui "${pkgdir}/usr/bin/zeta-gui"
   install -Dm644 packaging/desktop/dev.zeta.ime.desktop \
     "${pkgdir}/usr/share/applications/dev.zeta.ime.desktop"
-  local size icon
+  local size
   for size in 32 128 256; do
-    icon="brand/launcher/desktop/dark/zeta-${size}.png"
-    # The pinned 0.3.1 source archive predates the shared brand directory.
-    if [[ ! -d brand/launcher ]]; then
-      icon="apps/zeta-gui/src-tauri/icons/${size}x${size}.png"
-      if [[ $size == 256 ]]; then icon=apps/zeta-gui/src-tauri/icons/icon.png; fi
-    fi
-    install -Dm644 "$icon" "${pkgdir}/usr/share/icons/hicolor/${size}x${size}/apps/zeta.png"
+    install -Dm644 "brand/launcher/desktop/dark/zeta-${size}.png" \
+      "${pkgdir}/usr/share/icons/hicolor/${size}x${size}/apps/zeta.png"
   done
 }
