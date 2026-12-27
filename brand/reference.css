@@ -1,0 +1,170 @@
+* { box-sizing: border-box }
+:root {
+  --line: #dedede;
+  --muted: #616161;
+  --mono: "IBM Plex Mono", "PingFang SC", "Noto Sans CJK SC", monospace;
+  --space: clamp(54px, 7vw, 86px);
+  color-scheme: light;
+  font: 16px/1.6 "Instrument Sans", "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif;
+  color: #000;
+  background: #fff;
+}
+body { margin: auto; width: min(1120px, 90%) }
+body, h1, h2, h3, p, figure { margin-block: 0 }
+img { display: block; max-width: 100% }
+a, button { color: inherit; font: inherit; text-decoration: none; cursor: pointer; -webkit-tap-highlight-color: transparent }
+button { background: transparent; border: 0; padding: 0 }
+a:focus-visible, button:focus-visible { outline: 2px solid currentColor; outline-offset: 3px }
+a:hover { text-decoration: underline; text-underline-offset: .26em }
+h1, h2, h3, strong { font-weight: 550 }
+h2 { font-size: clamp(26px, 2.4vw, 34px); line-height: 1.36 }
+h3 { font-size: 21px }
+p { max-width: 44em; margin-top: 12px; color: #474747; line-height: 1.8; text-wrap: pretty }
+.note { font-size: 14px; color: var(--muted) }
+code, .code { font-family: var(--mono) }
+header, .heading, .brand, nav, .toolbar, .variants, #guide, .links, #pair figcaption, .rows>div, .bar, .tab, .miniatures>div>div, footer {
+  display: flex;
+  align-items: center;
+}
+header, footer, .toolbar, .rows>div, #pair figcaption { justify-content: space-between }
+header { min-height: 88px; border-bottom: 1px solid var(--line) }
+.brand { gap: 8px; font: 400 22.5px/1 "Zen Dots", sans-serif; letter-spacing: -.025em }
+.brand:hover { text-decoration: none }
+h1 { margin-left: 18px; padding-left: 18px; border-left: 1px solid #bbb; line-height: 1.25; font-size: 16px }
+nav { font-weight: 500; font-size: 15px; gap: clamp(16px, 2.3vw, 35px) }
+nav a, .variants button, #guide, .links a { display: inline-flex; align-items: center; min-height: 40px }
+section { scroll-margin-top: 20px }
+main>section+section, footer { border-top: 1px solid var(--line); margin-top: var(--space); padding-top: var(--space) }
+.toolbar { padding-block: clamp(20px, 3vw, 37px) 15px; font-size: 15px }
+.variants { gap: clamp(18px, 2vw, 30px) }
+.variants button, #guide { color: var(--muted) }
+.variants button[aria-pressed=true] { color: #000; font-weight: 600; box-shadow: inset 0 -2px }
+.variants button:hover, #guide:hover, #guide[aria-pressed=true] { color: #000 }
+#guide { gap: 8px }
+#guide[aria-pressed=true] svg { background: #000; color: #fff; outline: 3px solid black }
+.pair, .downloads { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)) }
+figure { margin: 0 }
+.positive { background: #fff; color: #000; box-shadow: inset 0 0 0 1px var(--line) }
+.negative { background: #000; color: #fff }
+#pair figure { position: relative; container-type: inline-size }
+#pair figcaption { position: absolute; bottom: 10px; inset-inline: clamp(16px,2vw,27px); font-size: 14px; line-height: 1 }
+.links { gap: 18px; font-weight: 550 }
+.links a::after, .proof::after {
+  content: "";
+  display: inline-block;
+  margin-left: 5px;
+  width: 15px;
+  height: 15px;
+  background: currentColor;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20' fill='none' stroke='black' stroke-width='1.6' stroke-linejoin='round' stroke-linecap='round'%3E%3Cpath d='M10 2v10m-4-4 4 4 4-4M3 13v4h14v-4'/%3E%3C/svg%3E") center/contain;
+}
+.links a[target="_blank"]::after, .proof[target="_blank"]::after {
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20' fill='none' stroke='black' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M5 15 15 5M6 5h9v9'/%3E%3C/svg%3E") center/contain;
+}
+.stage { display: grid; place-items: center; height: clamp(252px, 67cqw, 385px); padding-bottom: 26px; overflow: hidden }
+.art { position: relative; width: 62cqw; --x: 6.66667% }
+.art img { width: 100% }
+[data-form=mark] .art { width: 30cqw; --x: 25% }
+[data-form=stacked] .art { width: 32cqw; --x: 12.5% }
+[data-form=wordmark] .art { width: 51cqw; --x: 6.9444% }
+.guides .art { outline: 1px dashed #888 }
+.guides .art::after { content: ""; position: absolute; top: 50%; left: 50%; transform: translate(-50%,-50%); width: 100%; height: 100%; padding: var(--x); box-sizing: content-box; border: 1px solid #999 }
+#usage { min-height: 1.8em; margin-top: 16px }
+.spread { display: grid; grid-template-columns: 4fr 6fr; gap: 8%; align-items: center }
+.rows { margin-top: 22px }
+.rows>div { min-height: 47px; border-top: 1px solid var(--line); font-size: 15px; gap: 8px }
+.rows strong { font-weight: 480 }
+.rows .links { flex-shrink: 0 }
+.windows, .paper { background: #ededed }
+.windows { display: grid; justify-items: center; padding: 9% 10%; gap: 22px }
+.browser { --page: white; width: 100%; background: #e2e2e2; padding-top: 8px; border-radius: 12px; box-shadow: 0 6px 14px -5px #0002, 0 0 0 1px #0001; overflow: hidden; color: black }
+.tab { margin-left: 10px; gap: 9px; padding: 7px 12px; border-radius: 7px 7px 0 0; max-width: 186px; background: var(--page); font-size: 12px }
+.tab span { margin-left: auto; font: 17px/1 sans-serif }
+.bar { background: var(--page); padding: 19px 24px; gap: 22px; font-size: 14px }
+.bar img { margin-right: auto }
+.reverse { color: white; background: #242424; --page: black }
+.launches { margin-top: 32px }
+.desk { --page: white; display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); padding: 14% 6% 12%; background: #ededed; text-align: center }
+.desk.reverse { background: #222; --page: black }
+.icon { width: 61%; aspect-ratio: 1; margin: auto; filter: drop-shadow(0 2px 1px #0002) drop-shadow(0 6px 7px #0001) }
+.icon img { width: 100% }
+.ios, .android { width: 59%; position: relative; background: var(--page); overflow: hidden; box-shadow: 0 2px 3px #0002, 0 6px 12px #0001; filter: none; border-radius: 23% }
+.android { border-radius: 50% }
+.android img { position: absolute; width: 150%; max-width: none; inset: -25% }
+.desk figcaption { font-weight: 510; font-size: 14px; line-height: 1.4; margin-top: 16px }
+.miniatures>div { padding: 5% 9% }
+.miniatures>div>div { font-size: 14px; gap: clamp(6px,2vw,28px) }
+.miniatures>div>div+div { margin-top: 14px }
+.miniatures a { display: flex; min-height: 40px; align-items: center }
+.miniatures>div img[src*="desktop"] { filter: drop-shadow(0 0 1px #0006) }
+.miniatures>.negative img[src*="desktop"] { filter: drop-shadow(0 0 1px #fff9) }
+.downloads { gap: 8%; margin-top: 40px }
+#launcher>.note { overflow-wrap: anywhere; margin-top: 22px }
+
+#plates { margin-block: 16px 20px }
+.proof { display: inline-flex; align-items: center; font-weight: 550 }
+.paper { position: relative; aspect-ratio: 1.08; background: linear-gradient(130deg,#ddd,#eee); overflow: hidden }
+.card, .sticker {
+  display: grid;
+  place-items: center;
+  position: absolute;
+  box-shadow: 0 1px #0002, 2px 4px 5px #0001, 4px 12px 18px -6px #0002, 17px 24px 48px -12px #0002;
+}
+.card { width: 68%; aspect-ratio: 90/54; left: 10%; top: 15%; background: #030303; transform: rotate(-10deg) }
+.card img { width: 44.444%; transform: translateY(4.375%) }
+.sticker { width: 34%; aspect-ratio: 1; bottom: 11%; right: 12%; background: white; transform: rotate(10deg) }
+.sticker img { width: 57.143% }
+.specimens { margin-top: 28px }
+.specimens>div { display: grid; grid-template-columns: 1fr 5fr 2fr; align-items: center; min-height: 104px; border-top: 1px solid var(--line) }
+.specimens>div>:last-child { text-align: right; color: var(--muted); font-size: 15px }
+.specimens b { font-size: clamp(28px,4vw,44px); line-height: 1.4; font-weight: 520 }
+.specimens .zen { font-family: "Zen Dots", sans-serif; letter-spacing: -.025em; font-weight: 400 }
+.specimens .en { letter-spacing: -.025em }
+.specimens .code { font-size: clamp(22px,3.6vw,36px); font-weight: 400 }
+#media { margin-top: 44px }
+footer { padding: 34px 0 50px }
+@media (max-width: 920px) {
+  .spread { grid-template-columns: 1fr 1.14fr; gap: 5% }
+  .windows { padding: 8% 6% }
+  .bar { padding: 16px; gap: 14px }
+  .paper { aspect-ratio: .82 }
+  .card { top: 23%; width: 74% }
+  .sticker { bottom: 17%; width: 41% }
+  .miniatures>div { padding: 22px 12px }
+  .miniatures>div>div { gap: 13px; justify-content: center }
+  .links { gap: 13px }
+  .specimens>div { grid-template-columns: 1fr 4fr 1.8fr }
+}
+@media (max-width: 760px) {
+  header { display: block; padding-top: 23px }
+  nav { margin-block: 11px 7px; justify-content: space-between; font-size: 14px; gap: 4px }
+  .pair, .spread, .downloads { grid-template-columns: minmax(0,1fr) }
+  .spread, .downloads { gap: 30px }
+  .stage { height: clamp(206px, 60cqw, 286px) }
+  .art { max-width: 335px }
+  [data-form=stacked] .art, [data-form=mark] .art { max-width: 170px }
+  #pair figcaption { bottom: 5px; font-size: 13px }
+  .toolbar { padding: 12px 0 }
+  .windows { padding: 8% }
+  .launches { margin-top: 25px }
+  .desk { padding: 10% 5% 9% }
+  .desk figcaption { margin-top: 11px; font-size: 13px }
+  .miniatures>div { padding: 18px 16px }
+  .miniatures>div>div { gap: clamp(8px, 3.3vw, 26px) }
+  .miniatures>div>div+div { margin-top: 6px }
+  .paper { aspect-ratio: 1.08 }
+  .card { width: 68%; top: 15% }
+  .sticker { width: 34%; bottom: 11% }
+  .specimens>div { display: flex; flex-wrap: wrap; justify-content: space-between; padding: 19px 0; row-gap: 14px }
+  .specimens>div>:last-child { font-size: 14px }
+  .specimens b { order: 3; width: 100% }
+}
+@media (max-width: 395px) {
+  .miniatures>div>div { gap: 8px; font-size: 13px }
+  .miniatures>div { padding: 18px 4px }
+  .bar { padding: 14px; gap: 12px; font-size: 13px }
+  .windows { padding: 22px 16px }
+  .variants { gap: 16px }
+  .links { gap: 12px }
+  nav { font-size: 13px }
+}

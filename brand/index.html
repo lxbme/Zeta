@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Zeta 品牌资源</title>
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="fonts/font.css">
+  <link rel="stylesheet" href="reference.css">
+  <script src="reference.js" defer></script>
+</head>
+<body id="top">
+  <header>
+    <div class="heading">
+      <a class="brand" href="#top"><img src="mark.svg" width="27" height="27" alt="">Zeta</a>
+      <h1>品牌资源</h1>
+    </div>
+    <nav aria-label="品牌资源">
+      <a href="#identity">标志</a><a href="#web">网站</a><a href="#launcher">启动图标</a><a href="#print">印刷</a><a href="#type">字体与媒体</a>
+    </nav>
+  </header>
+  <main>
+    <section id="identity" aria-label="黑白标志">
+      <div class="toolbar">
+        <div class="variants" role="group" aria-label="标志版式">
+          <button data-form="lockup" aria-pressed="true">横版</button>
+          <button data-form="stacked" aria-pressed="false">竖版</button>
+          <button data-form="mark" aria-pressed="false">图形</button>
+          <button data-form="wordmark" aria-pressed="false">字标</button>
+        </div>
+        <button id="guide" aria-pressed="false">
+          <svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.25"><path d="M3 0v16M13 0v16M0 3h16M0 13h16"/></svg>留白
+        </button>
+      </div>
+      <div id="pair" class="pair" data-form="lockup">
+        <figure class="positive" data-paint="ink">
+          <div class="stage"><div class="art"><img src="logos/lockup-ink.svg" alt="黑色横版标志"></div></div>
+          <figcaption>浅色背景<div class="links"><a download href="logos/lockup-ink.svg">SVG</a><a download href="logos/lockup-ink.png">PNG</a></div></figcaption>
+        </figure>
+        <figure class="negative" data-paint="white">
+          <div class="stage"><div class="art"><img src="logos/lockup-white.svg" alt="白色横版标志"></div></div>
+          <figcaption>深色背景<div class="links"><a download href="logos/lockup-white.svg">SVG</a><a download href="logos/lockup-white.png">PNG</a></div></figcaption>
+        </figure>
+      </div>
+      <p id="usage" class="note" role="status">横版适合网站导航，建议宽度至少 90 px。四周各留出图形高度的四分之一。</p>
+    </section>
+    <section id="web" class="spread">
+      <div class="copy">
+        <h2>网站</h2>
+        <p>导航栏用组合标志，标签页只保留图形。SVG 网站图标可跟随系统切换黑白。</p>
+        <div class="rows">
+          <div><strong>跟随系统</strong><div class="links"><a download href="favicon.svg">favicon.svg</a></div></div>
+          <div><strong>浅色背景</strong><div class="links"><a download href="web/light/favicon.png">PNG</a><a download href="web/light/favicon.ico">ICO</a></div></div>
+          <div><strong>深色背景</strong><div class="links"><a download href="web/dark/favicon.png">PNG</a><a download href="web/dark/favicon.ico">ICO</a></div></div>
+        </div>
+      </div>
+      <div class="windows" role="img" aria-label="网站浅色和深色导航栏，标签页按 16 像素显示">
+        <div class="browser">
+          <div class="tab"><img src="mark.svg" width="16" height="16" alt="">Zeta 输入法<span>×</span></div>
+          <div class="bar"><img src="logos/lockup-ink.svg" width="105" height="28" alt="Zeta"><span>文档</span><span>下载</span></div>
+        </div>
+        <div class="browser reverse">
+          <div class="tab"><img src="logos/mark-white.svg" width="16" height="16" alt="">Zeta 输入法<span>×</span></div>
+          <div class="bar"><img src="logos/lockup-white.svg" width="105" height="28" alt="Zeta"><span>文档</span><span>下载</span></div>
+        </div>
+      </div>
+    </section>
+    <section id="launcher">
+      <h2>启动图标</h2>
+      <p>浅色用白底黑标，深色用黑底白标。手机保留方形原稿，由系统裁切。电脑端的小图标放大图形，加粗收笔。</p>
+      <div class="pair launches">
+        <div class="desk">
+          <figure><div class="icon"><img src="launcher/desktop/light/launcher.svg" alt="桌面浅色图标"></div><figcaption>桌面</figcaption></figure>
+          <figure><div class="icon ios"><img src="launcher/mobile/light/zeta-light-1024.png" alt="浅色圆角裁切"></div><figcaption>iOS</figcaption></figure>
+          <figure><div class="icon android"><img src="launcher/mobile/light/android-foreground.svg" alt="浅色圆形裁切"></div><figcaption>Android</figcaption></figure>
+        </div>
+        <div class="desk reverse">
+          <figure><div class="icon"><img src="launcher/desktop/dark/launcher.svg" alt="桌面深色图标"></div><figcaption>桌面</figcaption></figure>
+          <figure><div class="icon ios"><img src="launcher/mobile/dark/zeta-dark-1024.png" alt="深色圆角裁切"></div><figcaption>iOS</figcaption></figure>
+          <figure><div class="icon android"><img src="launcher/mobile/dark/android-foreground.svg" alt="深色圆形裁切"></div><figcaption>Android</figcaption></figure>
+        </div>
+      </div>
+      <div class="pair miniatures" aria-label="实际大小的桌面图标与系统托盘图标"></div>
+      <div class="downloads">
+        <div><h3>电脑</h3><div id="desktop" class="rows"></div></div>
+        <div><h3>手机</h3><div id="mobile" class="rows"></div></div>
+      </div>
+      <p class="note">移动端为图标设计样张。图层源文件和 Android 自适应图标资源位于 <code>launcher/mobile/</code>。</p>
+    </section>
+    <section id="print" class="spread">
+      <div class="copy">
+        <h2>印刷</h2>
+        <p>标志已转曲。单黑只用黑版，反白在黑底上镂空。建议横版从 24 mm 起，独立图形从 8 mm 起。</p>
+        <div class="rows" id="plates"></div>
+        <a class="proof" download href="print/Zeta-A4.pdf">下载 A4 实尺寸校样</a>
+        <p class="note">按 100% 打印，核对 50 mm 刻度。卡片和贴纸四边各含 3 mm 出血。</p>
+      </div>
+      <div class="paper" role="img" aria-label="黑卡上的反白组合标志与白色方形贴纸">
+        <div class="card"><img src="logos/lockup-white.svg" alt=""></div>
+        <div class="sticker"><img src="mark.svg" alt=""></div>
+      </div>
+    </section>
+    <section id="type">
+      <h2>字体与媒体</h2>
+      <div class="specimens">
+        <div><span>字标</span><b class="zen">Zeta</b><a href="fonts/zen-dots-OFL.txt">Zen Dots</a></div>
+        <div><span>英文</span><b class="en" lang="en">Chinese and English</b><a href="fonts/instrument-sans-OFL.txt">Instrument Sans</a></div>
+        <div><span>中文</span><b class="zh">中英文混输</b><span>系统无衬线字体</span></div>
+        <div><span>代码</span><b class="code">println!("你好");</b><a href="fonts/ibm-plex-mono-OFL.txt">IBM Plex Mono</a></div>
+      </div>
+      <div id="media" class="rows"></div>
+    </section>
+  </main>
+  <footer><a class="brand" href="#top"><img src="mark.svg" width="27" height="27" alt="">Zeta</a><a href="https://zetatype.com/zh/">zetatype.com</a></footer>
+</body>
+</html>
