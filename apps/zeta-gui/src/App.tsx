@@ -690,7 +690,7 @@ export function App() {
             draggable={false}
           />
           <span className="shrink-0 rounded-md border border-sidebar-border bg-sidebar-control-surface/80 px-1.5 py-0.5 font-mono text-[10.5px] font-medium leading-none text-sidebar-muted-foreground tabular-nums">
-            v0.3.1
+            v0.3.2
           </span>
         </div>
 
