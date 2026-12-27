@@ -12,6 +12,21 @@ component Heading inherits Text {
     color: Ink.text;
 }
 
+component ProductName inherits HorizontalLayout {
+    in property <length> size: 26px;
+    alignment: center;
+    spacing: size * 0.35;
+    Image {
+        source: Ink.night ? @image-url("../../../brand/logos/wordmark-white.svg")
+                          : @image-url("../../../brand/logos/wordmark-ink.svg");
+        width: root.size * 3.6;
+        image-fit: contain;
+        accessible-role: image;
+        accessible-label: "Zeta";
+    }
+    Heading { text: "输入法"; font-size: root.size; }
+}
+
 component Caption inherits Text {
     font-size: 14px;
     color: Ink.muted;
@@ -24,7 +39,7 @@ export component Setup inherits Window {
     height: 454px;
     no-frame: true;
     title: "Zeta 输入法 · 安装";
-    icon: @image-url("assets/mark.svg");
+    icon: @image-url("../../../brand/launcher/desktop/dark/launcher.svg");
     default-font-size: 14px;
     background: Ink.paper;
     in property <string> version;
@@ -123,11 +138,7 @@ export component Setup inherits Window {
                 pressed: start.pressed || (root.running && root.progress < 4);
             }
 
-            if !root.running: HorizontalLayout {
-                height: 44px; y: 203px; spacing: 8px; alignment: center;
-                Heading { text: "Zeta"; font-family: "Segoe UI"; font-size: 31px; font-weight: 700; letter-spacing: -0.6px; }
-                Heading { text: "输入法"; }
-            }
+            if !root.running: ProductName { height: 44px; y: 203px; }
             if !root.running: Caption {
                 y: 251px; height: 24px;
                 text: "v" + root.version + "   ·   Windows x64";
@@ -271,7 +282,7 @@ export component Setup inherits Window {
 
         if root.step == Step.about: Rectangle {
             Keycap { x: 282px; y: 74px; width: 56px; height: 61px; }
-            Heading { y: 151px; height: 42px; text: "Zeta 输入法"; font-size: 24px; }
+            ProductName { y: 151px; height: 42px; size: 24px; }
             Caption { y: 200px; height: 24px; text: "安装程序  v" + root.version; }
             Caption { y: 245px; height: 28px; text: "内含雾凇拼音，安装后即可离线输入。"; }
             AboutSlint { x: 170px; y: 306px; width: 280px; height: 114px; }
@@ -287,9 +298,9 @@ export component Setup inherits Window {
                 Caption { text: "关于"; font-size: 12px; }
             }
         }
-        if root.running: Caption {
-            x: 22px; y: 10px; height: 32px; horizontal-alignment: left;
-            text: "Zeta 输入法"; font-size: 12px;
+        if root.running: ProductName {
+            x: 22px; y: 10px; height: 32px;
+            alignment: start; size: 12px;
         }
         if root.step == Step.options || root.step == Step.about: Action {
             x: 12px; y: 10px; width: 35px; height: 32px;

@@ -677,7 +677,7 @@ pub fn spawn_waybar_tray(socket_path: PathBuf) -> Option<ZetaTrayHandle> {
     let thread_coordinator = coordinator.clone();
     let backend = KsniBackend {
         socket_path,
-        icons: vec![render_zeta_tray_icon(24), render_zeta_tray_icon(48)],
+        icons: tray_pixmaps(),
         quit_signal: quit_signal.clone(),
     };
 
@@ -698,75 +698,42 @@ pub fn spawn_waybar_tray(socket_path: PathBuf) -> Option<ZetaTrayHandle> {
     }
 }
 
-/// Renders a crisp anti-aliased Zeta 'Z' badge icon in SNI network-byte-order ARGB32.
-fn render_zeta_tray_icon(size: i32) -> Icon {
-    let mut data = vec![0u8; (size * size * 4) as usize];
-    let aa = 1.6 / (size as f64);
+// SNI doesn't expose the panel color or guarantee symbolic recoloring. The
+// compact desktop artwork stays legible on both light and dark panels.
+fn tray_pixmaps() -> Vec<Icon> {
+    [
+        include_bytes!("../../../brand/launcher/desktop/dark/zeta-16.png").as_slice(),
+        include_bytes!("../../../brand/launcher/desktop/dark/zeta-20.png").as_slice(),
+        include_bytes!("../../../brand/launcher/desktop/dark/zeta-24.png").as_slice(),
+        include_bytes!("../../../brand/launcher/desktop/dark/zeta-32.png").as_slice(),
+        include_bytes!("../../../brand/launcher/desktop/dark/zeta-48.png").as_slice(),
+    ]
+    .into_iter()
+    .filter_map(|png| {
+        decode_tray_icon(png)
+            .inspect_err(|error| tracing::warn!(%error, "invalid embedded tray icon"))
+            .ok()
+    })
+    .collect()
+}
 
-    let sdf_round_box = |px: f64, py: f64, bx: f64, by: f64, r: f64| -> f64 {
-        let qx = px.abs() - bx + r;
-        let qy = py.abs() - by + r;
-        qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
-    };
-
-    let dist_seg = |px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64| -> f64 {
-        let (vx, vy) = (bx - ax, by - ay);
-        let (wx, wy) = (px - ax, py - ay);
-        let t = ((wx * vx + wy * vy) / (vx * vx + vy * vy)).clamp(0.0, 1.0);
-        (px - (ax + t * vx)).hypot(py - (ay + t * vy))
-    };
-
-    for y in 0..size {
-        let ny = (y as f64 + 0.5) / (size as f64) * 2.0 - 1.0;
-        for x in 0..size {
-            let nx = (x as f64 + 0.5) / (size as f64) * 2.0 - 1.0;
-            let d_bg = sdf_round_box(nx, ny, 0.88, 0.88, 0.38);
-            let bg_a = (0.5 - d_bg / aa).clamp(0.0, 1.0);
-            if bg_a <= 0.0 {
-                continue;
-            }
-
-            // Crisp monochrome obsidian pill with subtle light rim (matches Waybar & shadcn/ui)
-            let mut r = 24.0;
-            let mut g = 24.0;
-            let mut b = 27.0;
-
-            let d_ring = (d_bg + 0.05).abs() - 0.032;
-            let ring_a = (0.5 - d_ring / aa).clamp(0.0, 1.0) * 0.55;
-            r = r * (1.0 - ring_a) + 212.0 * ring_a;
-            g = g * (1.0 - ring_a) + 212.0 * ring_a;
-            b = b * (1.0 - ring_a) + 216.0 * ring_a;
-
-            // Bold geometric 'Z' mark in crisp bright off-white -> sky-blue accent
-            let d1 = dist_seg(nx, ny, -0.38, -0.36, 0.38, -0.36);
-            let d2 = dist_seg(nx, ny, 0.38, -0.36, -0.38, 0.36);
-            let d3 = dist_seg(nx, ny, -0.38, 0.36, 0.38, 0.36);
-            let d_z = d1.min(d2).min(d3) - 0.125;
-            let z_a = (0.5 - d_z / aa).clamp(0.0, 1.0);
-            if z_a > 0.0 {
-                let tz = ((nx + 0.4) / 0.8).clamp(0.0, 1.0);
-                let zr = 250.0 * (1.0 - tz) + 147.0 * tz;
-                let zg = 250.0 * (1.0 - tz) + 197.0 * tz;
-                let zb = 252.0 * (1.0 - tz) + 253.0 * tz;
-                r = r * (1.0 - z_a) + zr * z_a;
-                g = g * (1.0 - z_a) + zg * z_a;
-                b = b * (1.0 - z_a) + zb * z_a;
-            }
-
-            let idx = ((y * size + x) * 4) as usize;
-            // SNI icon_pixmap uses big-endian ARGB32: [A, R, G, B]
-            data[idx] = (bg_a * 255.0).round().clamp(0.0, 255.0) as u8;
-            data[idx + 1] = r.round().clamp(0.0, 255.0) as u8;
-            data[idx + 2] = g.round().clamp(0.0, 255.0) as u8;
-            data[idx + 3] = b.round().clamp(0.0, 255.0) as u8;
-        }
+fn decode_tray_icon(png: &[u8]) -> anyhow::Result<Icon> {
+    let mut reader = png::Decoder::new(std::io::Cursor::new(png)).read_info()?;
+    anyhow::ensure!(reader.output_color_type() == (png::ColorType::Rgba, png::BitDepth::Eight));
+    let size = reader
+        .output_buffer_size()
+        .ok_or(png::DecodingError::LimitsExceeded)?;
+    let mut data = vec![0; size];
+    let info = reader.next_frame(&mut data)?;
+    // SNI requires network-order ARGB32, PNG supplies unpremultiplied RGBA.
+    for pixel in data.chunks_exact_mut(4) {
+        pixel.rotate_right(1);
     }
-
-    Icon {
-        width: size,
-        height: size,
+    Ok(Icon {
+        width: info.width as i32,
+        height: info.height as i32,
         data,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -774,6 +741,24 @@ mod tests {
     use super::*;
     use std::collections::VecDeque;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[test]
+    fn tray_artwork_has_transparent_corners_and_monochrome_argb_pixels() {
+        let icons = tray_pixmaps();
+        assert_eq!(
+            icons.iter().map(|i| i.width).collect::<Vec<_>>(),
+            [16, 20, 24, 32, 48]
+        );
+        for icon in icons {
+            assert_eq!(icon.width, icon.height);
+            assert_eq!(icon.data.len(), (icon.width * icon.height * 4) as usize);
+            assert_eq!(icon.data[0], 0);
+            let mut pixels = icon.data.chunks_exact(4);
+            assert!(pixels.clone().any(|p| p == [255, 0, 0, 0]));
+            assert!(pixels.clone().any(|p| p == [255, 255, 255, 255]));
+            assert!(pixels.all(|p| p[1] == p[2] && p[2] == p[3]));
+        }
+    }
 
     const FAST_POLICY: SupervisorPolicy = SupervisorPolicy {
         initial_reconcile_delays: &[

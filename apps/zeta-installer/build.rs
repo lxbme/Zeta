@@ -12,7 +12,7 @@ fn main() {
     if std::env::var_os("CARGO_CFG_WINDOWS").is_some() {
         println!("cargo:rerun-if-changed=setup.rc");
         println!("cargo:rerun-if-changed=setup.manifest");
-        println!("cargo:rerun-if-changed=ui/assets/mark.ico");
+        println!("cargo:rerun-if-changed=../../brand/launcher/desktop/dark/zeta-dark.ico");
         embed_resource::compile("setup.rc", embed_resource::NONE)
             .manifest_required()
             .expect("embed Zeta application icon");

@@ -7,6 +7,34 @@ test.beforeEach(async ({ page }) => {
   });
 });
 
+test("the sidebar and welcome screen follow the panel theme", async ({ page }) => {
+  await page.goto("http://zeta.test/");
+  const logo = page.getByRole("img", { name: "Zeta", exact: true });
+  await expect(logo).toBeVisible();
+  await expect(page.locator('head link[rel="icon"]')).toHaveAttribute("type", "image/svg+xml");
+  await page.getByTitle("首次引导向导").click();
+  const mark = page.locator('img[alt=""]');
+  await expect(mark).toBeVisible();
+
+  async function checkArtwork(fill: string) {
+    for (const [image, box] of [[logo, "0 0 120 32"], [mark, "0 0 32 32"]] as const) {
+      const artwork = await image.evaluate(async (element: HTMLImageElement) => {
+        await element.decode();
+        const svg = await (await fetch(element.currentSrc)).text();
+        const root = new DOMParser().parseFromString(svg, "image/svg+xml").documentElement;
+        return { box: root.getAttribute("viewBox"), fill: root.getAttribute("fill") };
+      });
+      expect(artwork).toEqual({ box, fill });
+    }
+  }
+
+  await checkArtwork("#000000");
+  await page.getByTitle("切换到深色主题").click();
+  await checkArtwork("#FFFFFF");
+  await page.getByTitle("切换到浅色主题").click();
+  await checkArtwork("#000000");
+});
+
 test("setup opens onboarding once even when the saved setup is complete", async ({ page }) => {
   await page.addInitScript(() => {
     Object.assign(window, {

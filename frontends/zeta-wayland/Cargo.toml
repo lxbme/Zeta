@@ -20,6 +20,7 @@ wayland-protocols = { version = "0.32", features = ["client", "unstable", "stagi
 wayland-protocols-misc = { version = "0.3", features = ["client"] }
 xkbcommon = "0.8"
 ksni = { version = "0.3", features = ["blocking"] }
+png = "0.18"
 
 [dev-dependencies]
 cairo-rs = "0.20"

@@ -5,6 +5,11 @@ on:
     branches: [main]
     paths:
       - 'apps/zeta-installer/**'
+      - 'brand/launcher/desktop/dark/launcher.svg'
+      - 'brand/launcher/desktop/dark/zeta-dark.ico'
+      - 'brand/mark.svg'
+      - 'brand/logos/mark-white.svg'
+      - 'brand/logos/wordmark-*.svg'
       - 'scripts/windows/build-installer.py'
       - 'scripts/windows/test-installer.ps1'
       - '.github/workflows/windows.yml'

@@ -26,19 +26,14 @@ install -m755 packaging/tarball/install.sh   "${CORE_DIR}/install.sh"
 install -m755 packaging/tarball/uninstall.sh "${CORE_DIR}/uninstall.sh"
 
 # 2. GUI tarball (`zeta-ime-gui`)
-mkdir -p "${GUI_DIR}/bin" "${GUI_DIR}/share/applications" \
-  "${GUI_DIR}/share/icons/hicolor/32x32/apps" \
-  "${GUI_DIR}/share/icons/hicolor/128x128/apps" \
-  "${GUI_DIR}/share/icons/hicolor/256x256/apps"
+mkdir -p "${GUI_DIR}/bin" "${GUI_DIR}/share/applications"
 install -m755 apps/zeta-gui/src-tauri/target/release/zeta-gui "${GUI_DIR}/bin/zeta-gui"
 install -m644 packaging/desktop/dev.zeta.ime.desktop \
   "${GUI_DIR}/share/applications/dev.zeta.ime.desktop"
-install -m644 apps/zeta-gui/src-tauri/icons/32x32.png \
-  "${GUI_DIR}/share/icons/hicolor/32x32/apps/zeta.png"
-install -m644 apps/zeta-gui/src-tauri/icons/128x128.png \
-  "${GUI_DIR}/share/icons/hicolor/128x128/apps/zeta.png"
-install -m644 apps/zeta-gui/src-tauri/icons/icon.png \
-  "${GUI_DIR}/share/icons/hicolor/256x256/apps/zeta.png"
+for size in 32 128 256; do
+  install -Dm644 "brand/launcher/desktop/dark/zeta-${size}.png" \
+    "${GUI_DIR}/share/icons/hicolor/${size}x${size}/apps/zeta.png"
+done
 install -m755 packaging/tarball/install.sh   "${GUI_DIR}/install.sh"
 install -m755 packaging/tarball/uninstall.sh "${GUI_DIR}/uninstall.sh"
 

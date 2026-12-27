@@ -13,11 +13,12 @@ import {
   Loader2,
   Moon,
   Palette,
-  Sparkles,
   Sun,
   WifiOff,
   X,
 } from "lucide-react";
+import markInk from "../../../../brand/mark.svg";
+import markWhite from "../../../../brand/logos/mark-white.svg";
 import { THEME_PRESETS } from "../api";
 import type {
   AssetStatusDto,
@@ -221,9 +222,7 @@ export function OnboardingWizard({
         {/* Top Bar */}
         <div className="flex items-center justify-between border-b border-border/70 px-6 py-4">
           <div className="flex items-center gap-3">
-            <div className="flex h-8 w-8 items-center justify-center rounded-lg border border-border/70 bg-secondary text-primary">
-              <Sparkles className="h-4 w-4" />
-            </div>
+            <img src={isDark ? markWhite : markInk} width={32} height={32} alt="" draggable={false} />
             <div>
               <h2 className="text-[14.5px] font-semibold tracking-tight text-foreground">
                 欢迎使用 Zeta 输入法

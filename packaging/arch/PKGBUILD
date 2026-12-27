@@ -105,10 +105,14 @@ package_zeta-ime-gui() {
   install -Dm755 apps/zeta-gui/src-tauri/target/release/zeta-gui "${pkgdir}/usr/bin/zeta-gui"
   install -Dm644 packaging/desktop/dev.zeta.ime.desktop \
     "${pkgdir}/usr/share/applications/dev.zeta.ime.desktop"
-  install -Dm644 apps/zeta-gui/src-tauri/icons/32x32.png \
-    "${pkgdir}/usr/share/icons/hicolor/32x32/apps/zeta.png"
-  install -Dm644 apps/zeta-gui/src-tauri/icons/128x128.png \
-    "${pkgdir}/usr/share/icons/hicolor/128x128/apps/zeta.png"
-  install -Dm644 apps/zeta-gui/src-tauri/icons/icon.png \
-    "${pkgdir}/usr/share/icons/hicolor/256x256/apps/zeta.png"
+  local size icon
+  for size in 32 128 256; do
+    icon="brand/launcher/desktop/dark/zeta-${size}.png"
+    # The pinned 0.3.1 source archive predates the shared brand directory.
+    if [[ ! -d brand/launcher ]]; then
+      icon="apps/zeta-gui/src-tauri/icons/${size}x${size}.png"
+      if [[ $size == 256 ]]; then icon=apps/zeta-gui/src-tauri/icons/icon.png; fi
+    fi
+    install -Dm644 "$icon" "${pkgdir}/usr/share/icons/hicolor/${size}x${size}/apps/zeta.png"
+  done
 }
