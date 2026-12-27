@@ -1,0 +1,5 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <path android:fillColor="@color/zeta_foreground" android:pathData="M35.08 32.52L78.08 32.52C78.08 39.4 73.608 43.184 68.276 46.624L44.884 61.76C56.064 60.04 61.568 64.168 73.78 56.944C74.468 72.08 67.76 79.992 52.452 84.12L50.904 78.1C56.58 76.036 60.364 73.972 61.396 69.672C50.388 72.424 43.508 67.952 29.92 71.564L29.92 66.92C29.92 62.276 33.532 57.976 38.692 54.708L56.58 42.84L29.92 42.84Z"/>
+</vector>
