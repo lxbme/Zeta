@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="apps/zeta-gui/src-tauri/icons/icon.png" width="96" height="96" alt="Zeta Logo" />
+<img src="brand/launcher/desktop/dark/zeta-256.png" width="96" height="96" alt="Zeta Logo" />
 
 # Zeta
 

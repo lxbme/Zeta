@@ -4384,6 +4384,7 @@ dependencies = [
  "serde_json",
  "tauri",
  "tauri-build",
+ "winreg",
  "zeta-client",
  "zeta-types",
 ]

@@ -203,6 +203,22 @@ fn install_llama_runtime(backend: Option<RuntimeBackend>) -> Result<String, Stri
     control()?.install_llama_runtime(backend)
 }
 
+#[cfg(not(target_os = "linux"))]
+fn tray_icon() -> tauri::image::Image<'static> {
+    // Windows can use a dark taskbar independently of the app's theme.
+    #[cfg(windows)]
+    {
+        use winreg::{RegKey, enums::HKEY_CURRENT_USER};
+        let light = RegKey::predef(HKEY_CURRENT_USER)
+            .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
+            .and_then(|key| key.get_value::<u32, _>("SystemUsesLightTheme"));
+        if matches!(light, Ok(0)) {
+            return tauri::include_image!("../../../brand/launcher/tray/dark-32.png");
+        }
+    }
+    tauri::include_image!("../../../brand/launcher/tray/light-32.png")
+}
+
 fn main() {
     let mut builder = tauri::Builder::default();
     if std::env::args_os().skip(1).any(|arg| arg == "--onboarding") {
@@ -241,13 +257,10 @@ fn main() {
                     &[&show_i, &stream_i, &popup_i, &sem_i, &reload_i, &quit_i],
                 )?;
 
-                let mut tray = TrayIconBuilder::new()
+                let _ = TrayIconBuilder::with_id("zeta")
                     .menu(&menu)
-                    .tooltip("Zeta LLM 智能中英文输入法");
-                if let Some(icon) = app.default_window_icon() {
-                    tray = tray.icon(icon.clone());
-                }
-                let _ = tray
+                    .icon_templated(tray_icon())
+                    .tooltip("Zeta LLM 智能中英文输入法")
                     .on_menu_event(|app, event| match event.id.as_ref() {
                         "show" => {
                             if let Some(win) = app.get_webview_window("main") {
@@ -270,6 +283,17 @@ fn main() {
                         }
                     })
                     .build(app);
+                #[cfg(windows)]
+                if let Some(window) = app.get_webview_window("main") {
+                    let handle = app.handle().clone();
+                    window.on_window_event(move |event| {
+                        if matches!(event, tauri::WindowEvent::ThemeChanged(_))
+                            && let Some(tray) = handle.tray_by_id("zeta")
+                        {
+                            let _ = tray.set_icon(Some(tray_icon()));
+                        }
+                    });
+                }
             }
             let _ = app;
             Ok(())

@@ -29,10 +29,11 @@
     "active": true,
     "targets": "all",
     "icon": [
-      "icons/32x32.png",
-      "icons/128x128.png",
-      "icons/icon.ico",
-      "icons/icon.png"
+      "../../../brand/launcher/desktop/dark/zeta-256.png",
+      "../../../brand/launcher/desktop/dark/zeta-128.png",
+      "../../../brand/launcher/desktop/dark/zeta-32.png",
+      "../../../brand/launcher/desktop/dark/zeta-dark.ico",
+      "../../../brand/launcher/desktop/dark/zeta-dark.icns"
     ]
   }
 }

@@ -95,9 +95,9 @@ export component Keycap inherits Rectangle {
         border-color: Ink.paper;
         border-width: max(1px, root.width * 0.022);
         Image {
-            source: @image-url("assets/z.svg");
-            colorize: Ink.paper;
-            width: 100%; height: 100%;
+            source: Ink.night ? @image-url("../../../brand/mark.svg")
+                              : @image-url("../../../brand/logos/mark-white.svg");
+            width: 64%; height: self.width;
             accessible-role: none;
         }
     }

@@ -19,7 +19,8 @@ import {
   Sun,
   X,
 } from "lucide-react";
-import logoUrl from "./assets/logo.png";
+import lockupInk from "../../../brand/logos/lockup-ink.svg";
+import lockupWhite from "../../../brand/logos/lockup-white.svg";
 import { api, THEME_PRESETS } from "./api";
 import {
   applyT3Palette,
@@ -680,19 +681,14 @@ export function App() {
     <div className="relative flex h-screen w-screen overflow-hidden bg-background text-foreground select-none">
       {/* Spacious T3 Code Sidebar */}
       <aside className="flex w-[244px] shrink-0 flex-col border-r border-sidebar-border bg-sidebar">
-        {/* Top-Left Brand Header (Zeta bold + Type light + version badge) */}
         <div className="flex h-13 shrink-0 items-center justify-between gap-2 px-4">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <img
-              src={logoUrl}
-              alt="ZetaType"
-              className="size-6 shrink-0 rounded-[7px] ring-1 ring-sidebar-border/80"
-            />
-            <span className="flex items-baseline text-[15px] leading-none tracking-[-0.02em] text-sidebar-foreground">
-              <span className="font-semibold">Zeta</span>
-              <span className="font-light text-sidebar-foreground/80">Type</span>
-            </span>
-          </div>
+          <img
+            src={panelTheme.appearance === "dark" ? lockupWhite : lockupInk}
+            width={105}
+            height={28}
+            alt="Zeta"
+            draggable={false}
+          />
           <span className="shrink-0 rounded-md border border-sidebar-border bg-sidebar-control-surface/80 px-1.5 py-0.5 font-mono text-[10.5px] font-medium leading-none text-sidebar-muted-foreground tabular-nums">
             v0.3.1
           </span>
