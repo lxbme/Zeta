@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/zeta-personal",
     "crates/zeta-types",
+    "crates/zeta-theme",
     "crates/zeta-frontend",
     "crates/zeta-platform",
     "crates/zeta-assets",

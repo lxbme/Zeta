@@ -7,7 +7,7 @@ const WAVE: f64 = (BARS * 4 - 2) as f64;
 pub(super) trait DrawPart {
     fn layout(&self, cr: &Context, theme: &ThemeConfig, reference: bool) -> Layout;
     fn width(&self, cr: &Context, theme: &ThemeConfig) -> f64;
-    fn draw(&self, cr: &Context, theme: &ThemeConfig, x: f64, cy: f64) -> Result<f64>;
+    fn draw(&self, cr: &Context, theme: &ThemeConfig, x: f64, cy: f64, v1: bool) -> Result<()>;
 }
 impl DrawPart for Part {
     fn layout(&self, cr: &Context, theme: &ThemeConfig, reference: bool) -> Layout {
@@ -33,7 +33,7 @@ impl DrawPart for Part {
         }
     }
 
-    fn draw(&self, cr: &Context, theme: &ThemeConfig, x: f64, cy: f64) -> Result<f64> {
+    fn draw(&self, cr: &Context, theme: &ThemeConfig, x: f64, cy: f64, v1: bool) -> Result<()> {
         let width = self.width(cr, theme);
         cr.save()?;
         round_stroke(cr);
@@ -53,7 +53,9 @@ impl DrawPart for Part {
                 cr.arc(x + 8.0, cy, 6.0, angle, angle + PI * 1.55);
                 cr.stroke()?;
             }
-            Self::Destination(local) => draw_destination(cr, theme, x, cy, *local)?,
+            Self::Destination(local) => {
+                draw_destination(cr, tint(theme.text_rgba(), 0.75, v1), x, cy, *local)?
+            }
             Self::Timer(..) | Self::Preview(_) => {
                 let layout = self.layout(cr, theme, false);
                 let color = match self {
@@ -71,14 +73,14 @@ impl DrawPart for Part {
             }
         }
         cr.restore()?;
-        Ok(width)
+        Ok(())
     }
 }
 
-fn draw_destination(cr: &Context, theme: &ThemeConfig, x: f64, cy: f64, local: bool) -> Result<()> {
+fn draw_destination(cr: &Context, color: Rgba, x: f64, cy: f64, local: bool) -> Result<()> {
     cr.save()?;
     cr.translate(x, cy - 8.0);
-    set_rgba(cr, with_alpha(theme.text_rgba(), 0.75));
+    set_rgba(cr, color);
     cr.set_line_width(1.25);
     if local {
         draw_rounded_rect(cr, 2.5, 3.0, 11.0, 8.0, 1.2);

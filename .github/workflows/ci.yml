@@ -40,7 +40,9 @@ jobs:
           cargo test -p zeta-client --all-features
 
       - name: Run workspace unit tests
-        run: cargo test --workspace
+        run: |
+          cargo test --workspace
+          cargo test --locked -p zeta-theme --features library
 
       - name: Verify no-rime feature builds (cross-platform fallback)
         run: |
@@ -86,6 +88,7 @@ jobs:
       - name: Test the Windows frontend and build the TSF COM server
         run: |
           cargo test --locked -p zeta-capsule -p zeta-tsf -p zeta-windows
+          cargo test --locked -p zeta-theme --features library
           cargo build --locked -p zeta-tsf
 
       - name: Build the Windows daemon and CLI with librime

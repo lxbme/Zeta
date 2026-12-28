@@ -1621,6 +1621,7 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
             // async tasks or clear staged semantic suggestions/hints.
             if keysym::is_modifier(keyval) {
                 return DaemonResponse::Action {
+                    picker_layout: None,
                     collection: None,
                     learning_token: None,
                     chromium_client: false,
@@ -1655,7 +1656,7 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
                 (rt.config.clone(), rt.lexicon.clone(), rt.llm.clone())
             };
 
-            let (action, chromium_client, learning_token, collection) = {
+            let (action, chromium_client, learning_token, collection, picker_layout) = {
                 let mut sessions = state.sessions.lock().await;
                 let entry = sessions
                     .entry(session_id.clone())
@@ -1681,6 +1682,7 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
                     entry.engine.set_password_field(true);
                     state.telemetry.record_password_bypass();
                     return DaemonResponse::Action {
+                        picker_layout: None,
                         collection: None,
                         learning_token: None,
                         chromium_client: false,
@@ -1983,11 +1985,24 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<DaemonState>) -> Daemo
                     }
                 }
 
-                let chromium_client = platform::is_chromium_client(&entry.engine.ctx.window.app_class);
-                (action, chromium_client, learning_token, collection)
+                let chromium_client =
+                    platform::is_chromium_client(&entry.engine.ctx.window.app_class);
+                (
+                    action,
+                    chromium_client,
+                    learning_token,
+                    collection,
+                    entry.engine.picker_layout(),
+                )
             };
 
-            DaemonResponse::Action { action, chromium_client, learning_token, collection }
+            DaemonResponse::Action {
+                action,
+                chromium_client,
+                learning_token,
+                collection,
+                picker_layout,
+            }
         }
     }
 }

@@ -29,6 +29,7 @@ struct Connection {
 pub struct Host {
     pub generation: Cell<u64>,
     pub editor: RefCell<Option<Editor>>,
+    pub theme: RefCell<zeta_theme::live::LiveTheme>,
     pub id: Cell<u32>,
     pub serial: Cell<u64>,
 }

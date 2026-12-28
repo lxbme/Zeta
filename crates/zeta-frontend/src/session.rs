@@ -163,7 +163,8 @@ impl Session {
             return Effect::forward(Panel::Hide);
         };
         self.virtual_backspace = reply.virtual_backspace;
-        let grid = layout == TabPickerLayout::Grid;
+        // Older daemons do not report the active picker layout.
+        let grid = reply.picker_layout.unwrap_or(layout) == TabPickerLayout::Grid;
         match reply.action {
             EngineAction::PassThrough {
                 llm_trigger,

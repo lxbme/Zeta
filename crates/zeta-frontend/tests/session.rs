@@ -21,6 +21,7 @@ fn key(logical: LogicalKey) -> Keystroke {
 
 fn answer(action: EngineAction) -> Option<KeyReply> {
     Some(KeyReply {
+        picker_layout: None,
         action,
         learning_token: Some("t".into()),
         collection: None,
@@ -115,8 +116,17 @@ fn candidate_heading_stays_out_of_the_editor_and_commit_keeps_the_receipt() {
         llm_trigger: None,
         hint: Some("第2/3页".into()),
     };
-    let effect = session.key(key(LogicalKey::Tab), TabPickerLayout::Grid, |_| {
-        answer(action)
+    let fallback = session.key(key(LogicalKey::Tab), TabPickerLayout::Grid, |_| {
+        answer(action.clone())
+    });
+    assert!(matches!(
+        fallback.panel,
+        Panel::Show(PopupContent::Candidates { grid: true, .. }, _)
+    ));
+    let effect = session.key(key(LogicalKey::Tab), TabPickerLayout::Bar, |_| {
+        let mut reply = answer(action)?;
+        reply.picker_layout = Some(TabPickerLayout::Grid);
+        Some(reply)
     });
     assert!(matches!(effect.edit, Edit::None));
     assert!(

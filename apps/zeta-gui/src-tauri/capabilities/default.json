@@ -3,5 +3,5 @@
   "identifier": "default",
   "description": "Default capability for Zeta Control Center",
   "windows": ["main"],
-  "permissions": ["core:default"]
+  "permissions": ["core:default", "core:window:allow-destroy"]
 }

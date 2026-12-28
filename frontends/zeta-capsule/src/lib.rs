@@ -12,6 +12,10 @@ mod backend;
 #[cfg(windows)]
 pub use backend::Surface;
 use backend::{Context, Layout, Weight, baseline, ink, make_layout, round_stroke, show_layout};
+mod layout;
+use layout::{CELL_PAD, NUMBER_GAP, cell_width};
+mod theme;
+pub use theme::{ThemeFrame, render_theme, render_theme_with_row_limit, scene_for, style_for};
 mod voice;
 
 #[derive(Clone, Copy, Default)]
@@ -85,8 +89,12 @@ fn set_rgba(cr: &Context, c: Rgba) {
     cr.set_source_rgba(c.r, c.g, c.b, c.a);
 }
 
-fn with_alpha(c: Rgba, alpha: f64) -> Rgba {
-    Rgba { a: alpha, ..c }
+// Legacy decoration tints replace alpha. V1 keeps the configured opacity.
+fn tint(c: Rgba, opacity: f64, v1: bool) -> Rgba {
+    Rgba {
+        a: if v1 { c.a * opacity } else { opacity },
+        ..c
+    }
 }
 
 fn is_light_bg(c: Rgba) -> bool {
@@ -120,10 +128,17 @@ fn draw_optically_centered(cr: &Context, layout: &Layout, x: f64, cy: f64) {
 }
 
 /// Draws an SF-Symbol-inspired crisp vector icon inside a uniform `20x20` optical squircle slot.
-fn draw_icon_badge(cr: &Context, x: f64, center_y: f64, icon: BadgeIcon, color: Rgba, light: bool) {
+fn draw_icon_badge(
+    cr: &Context,
+    x: f64,
+    center_y: f64,
+    icon: BadgeIcon,
+    color: Rgba,
+    background: Rgba,
+) {
     let top = center_y - ICON_BOX / 2.0;
     draw_rounded_rect(cr, x, top, ICON_BOX, ICON_BOX, 5.5);
-    set_rgba(cr, with_alpha(color, if light { 0.13 } else { 0.18 }));
+    set_rgba(cr, background);
     cr.fill().ok();
 
     let cx = x + ICON_BOX / 2.0;
@@ -201,7 +216,7 @@ fn draw_icon_badge(cr: &Context, x: f64, center_y: f64, icon: BadgeIcon, color: 
 
 /// Draws a sleek SF-Symbol-style right arrow (`→`) centered vertically on `center_y`.
 fn draw_vector_arrow(cr: &Context, x: f64, center_y: f64, color: Rgba) {
-    set_rgba(cr, with_alpha(color, 0.85));
+    set_rgba(cr, color);
     cr.set_line_width(1.35);
     round_stroke(cr);
     let x1 = x + 1.5;
@@ -242,51 +257,55 @@ fn parse_page_fraction(label: Option<&str>) -> (usize, usize) {
     (1, 1)
 }
 
-fn measure_keycap(cr: &Context, theme: &ThemeConfig, label: &str) -> f64 {
+fn measure_keycap(cr: &Context, theme: &ThemeConfig, label: &str) -> (Layout, f64) {
     let pt = (theme.badge_font_size - 0.5).max(9.5);
     let lay = backend::key_layout(cr, &theme.font_family, pt, label);
     let (tw, _) = lay.pixel_size();
     let pad_x = if label.chars().count() == 1 { 6.0 } else { 6.5 };
-    (tw as f64 + pad_x * 2.0).max(20.0)
+    (lay, (tw as f64 + pad_x * 2.0).max(20.0))
 }
 
-/// Draws a uniform-height (`KEYCAP_H = 20px`) macOS keyboard shortcut cap.
-fn draw_keycap(cr: &Context, theme: &ThemeConfig, x: f64, center_y: f64, label: &str) -> f64 {
-    let pt = (theme.badge_font_size - 0.5).max(9.5);
-    let lay = backend::key_layout(cr, &theme.font_family, pt, label);
+fn draw_keycap(
+    cr: &Context,
+    theme: &ThemeConfig,
+    x: f64,
+    center_y: f64,
+    lay: &Layout,
+    kw: f64,
+    v1: bool,
+) {
     let (tw, th) = lay.pixel_size();
-    let pad_x = if label.chars().count() == 1 { 6.0 } else { 6.5 };
-    let kw = (tw as f64 + pad_x * 2.0).max(20.0);
-    let top = center_y - KEYCAP_H / 2.0;
-
-    draw_rounded_rect(cr, x, top, kw, KEYCAP_H, 5.0);
+    let height = if v1 {
+        KEYCAP_H.max(f64::from(ink(lay).height) + 4.)
+    } else {
+        KEYCAP_H
+    };
+    let top = center_y - height / 2.0;
+    draw_rounded_rect(cr, x, top, kw, height, 5.0);
     set_rgba(cr, theme.keycap_bg_rgba());
     cr.fill_preserve().ok();
     set_rgba(cr, theme.keycap_border_rgba());
     cr.set_line_width(0.8);
     cr.stroke().ok();
 
-    set_rgba(cr, with_alpha(theme.text_rgba(), 0.85));
+    set_rgba(cr, tint(theme.text_rgba(), 0.85, v1));
     cr.move_to(x + (kw - tw as f64) / 2.0, center_y - th as f64 / 2.0 - 0.4);
-    show_layout(cr, &lay);
-    kw
+    show_layout(cr, lay);
 }
 
 /// Draws the 1:1 macOS Native IME panel: clean luminous surface, soft floating shadow, hairline border.
 fn draw_macos_panel(
     cr: &Context,
-    px: f64,
-    py: f64,
-    pw: f64,
-    ph: f64,
+    [px, py, pw, ph]: [f64; 4],
     theme: &ThemeConfig,
     content: &PopupContent,
+    radius: f64,
+    v1: bool,
 ) -> Result<()> {
     let accent = match content {
         PopupContent::Segments { accent, .. } => *accent,
         _ => AccentKind::Normal,
     };
-    let radius = theme.border_radius.clamp(0.0, 20.0);
     let bg = theme.bg_rgba();
     let light = is_light_bg(bg);
 
@@ -315,20 +334,28 @@ fn draw_macos_panel(
     set_rgba(cr, bg);
     cr.fill()?;
 
-    // 3. Delicate outer hairline border (subtle light-gray in macOS light; soft rim in dark)
-    let bw = theme.border_width.clamp(0.75, 1.25);
-    let border_col = match accent {
-        AccentKind::Semantic => with_alpha(theme.semantic_rgba(), 0.50),
-        AccentKind::Privacy => with_alpha(theme.privacy_rgba(), 0.50),
-        AccentKind::Normal => theme.border_rgba(),
+    // Keep the full V1 border within the measured panel.
+    let bw = if v1 {
+        theme.border_width
+    } else {
+        theme.border_width.clamp(0.75, 1.25)
     };
+    if bw == 0. {
+        return Ok(());
+    }
+    let border_col = match accent {
+        AccentKind::Semantic if !v1 => tint(theme.semantic_rgba(), 0.50, v1),
+        AccentKind::Privacy => tint(theme.privacy_rgba(), 0.50, v1),
+        _ => theme.border_rgba(),
+    };
+    let inset = if v1 { bw / 2. } else { 0.5 };
     draw_rounded_rect(
         cr,
-        px + 0.5,
-        py + 0.5,
-        pw - 1.0,
-        ph - 1.0,
-        (radius - 0.5).max(0.0),
+        px + inset,
+        py + inset,
+        pw - 2. * inset,
+        ph - 2. * inset,
+        (radius - inset).max(0.0),
     );
     set_rgba(cr, border_col);
     cr.set_line_width(bw);
@@ -344,6 +371,23 @@ pub fn render_capsule_argb(
     content: &PopupContent,
     scale_120: u32,
 ) -> Result<(i32, i32, i32, i32, Vec<u8>)> {
+    let frame = render_bare(theme, content, scale_120, zeta_theme::Layout::Legacy, None)?;
+    Ok((
+        frame.width,
+        frame.height,
+        frame.pixel_width,
+        frame.pixel_height,
+        frame.pixels,
+    ))
+}
+
+fn render_bare(
+    theme: &ThemeConfig,
+    content: &PopupContent,
+    scale_120: u32,
+    mode: zeta_theme::Layout,
+    row_limit: Option<i32>,
+) -> Result<ThemeFrame> {
     let expanded;
     let content = if let PopupContent::Voice(voice) = content {
         expanded = voice.segments();
@@ -365,24 +409,57 @@ pub fn render_capsule_argb(
     let ref_h = ref_lay.pixel_size().1 as f64;
     let ref_baseline = baseline(&ref_lay);
 
-    // Exact 1:1 macOS concentric ratios:
-    // outer radius R_outer = theme.border_radius (default 11px), uniform inset = 4px -> inner pill R_inner = 7px!
-    // Smaller custom radii scale smoothly down to 0px instead of being clamped to 8px.
-    let inset = theme.padding_y.clamp(3.5, 6.0);
-    let outer_radius = theme.border_radius.clamp(0.0, 20.0);
+    let (pad_x, pad_top, base_pad_bottom) = if theme.shadow {
+        (SHADOW_PAD_X, SHADOW_PAD_TOP, SHADOW_PAD_BOTTOM)
+    } else {
+        (FLAT_PAD, FLAT_PAD, FLAT_PAD)
+    };
+
+    let mut spacing = layout::Spacing::new(theme, mode, pad_x);
+    let v1 = spacing.v1;
+    if v1
+        && matches!(content, PopupContent::Candidates { grid: false, .. })
+        && let Some(width) = row_limit
+    {
+        spacing.limit = spacing.limit.min(f64::from(width.max(300)) - 2. * pad_x);
+    }
+    let faded = |c, alpha| tint(c, alpha, v1);
+    let clip_inset = if v1 {
+        theme.border_width
+    } else {
+        theme.border_width.clamp(0.75, 2.)
+    };
+    let inset = spacing.y;
+    let outer_radius = if v1 {
+        theme.border_radius
+    } else {
+        theme.border_radius.clamp(0.0, 20.0)
+    };
     let inner_radius = if outer_radius <= 0.0 {
         0.0
     } else {
         (outer_radius - inset).max((outer_radius * 0.5).min(5.0))
     };
-
-    // Exact macOS pill height (~28px inside ~36px outer bar -> 28/36 = 0.78 ratio!)
-    let pill_h = (ref_h + 6.0).max(28.0).round();
-    let seg_gap = theme.item_gap.clamp(5.0, 12.0);
-    let cell_pad_x = 9.0;
-    let cell_num_gap = 5.0;
-    let cell_gap = 3.0;
-    let gutter = inset + cell_pad_x;
+    let text_height = if v1 && theme.badge_font_size > theme.font_size {
+        let badge = make_layout(
+            &mcr,
+            &theme.font_family,
+            theme.badge_font_size,
+            Weight::Normal,
+            "8",
+        );
+        ref_h.max(f64::from(badge.pixel_size().1))
+    } else {
+        ref_h
+    };
+    let pill_h = (text_height + 6.0).max(28.0).round();
+    let row_height = |gap: f64| {
+        if v1 {
+            (text_height + 2.0 * inset + gap).ceil()
+        } else {
+            (ref_h + 10.0).max(32.0).round()
+        }
+    };
 
     // Measure once and draw the same layouts. A common number slot keeps
     // the text column aligned even when the font has proportional digits.
@@ -392,6 +469,8 @@ pub fn render_capsule_argb(
     let mut index_w = 0.0_f64;
     let mut cols = 1;
     let mut min_col_w = 64.0;
+    let mut row_window = layout::Window::default();
+    let mut line = layout::Segments::default();
     if let PopupContent::Candidates {
         composition,
         candidates,
@@ -423,143 +502,95 @@ pub fn render_capsule_argb(
                     // The last page may have only one or two entries. Keep
                     // their positions instead of stretching them across the row.
                     cols = 3;
-                    min_col_w = (2.0 * gutter
+                    min_col_w = (2.0 * spacing.gutter(true)
                         + index_w
-                        + cell_num_gap
+                        + NUMBER_GAP
                         + layout("汉汉汉", theme.font_size).pixel_size().0 as f64)
                         .ceil();
                 }
             }
         }
     }
-    let cell_width =
-        |text: &Layout, pad: f64| pad * 2.0 + index_w + cell_num_gap + text.pixel_size().0 as f64;
-
     let (panel_w, panel_h) = match content {
         PopupContent::Voice(_) => unreachable!("expanded into segments"),
         PopupContent::Hidden => {
-            return Ok((1, 1, 1, 1, vec![0; 4]));
+            return Ok(ThemeFrame {
+                width: 1,
+                height: 1,
+                pixel_width: 1,
+                pixel_height: 1,
+                pixels: vec![0; 4],
+                panel: [0; 4],
+                bare: [0, 0, 1, 1],
+                bare_pixels: [0, 0, 1, 1],
+            });
         }
         PopupContent::Segments { icon, segments, .. } => {
-            let visible = visible_segments(segments, theme.show_shortcut_hints);
-            let starts_with_pill =
-                icon.is_none() && matches!(visible.first(), Some(CapsuleSegment::Pill { .. }));
-            let ends_with_pill = matches!(visible.last(), Some(CapsuleSegment::Pill { .. }));
-            let split_pad_x = 11.0;
-            let left_pad = if starts_with_pill { 0.0 } else { inset + 5.0 };
-            let right_pad = if starts_with_pill {
-                if ends_with_pill { 0.0 } else { split_pad_x }
-            } else {
-                inset + 5.0
-            };
-            let mut inner_w = 0.0;
-            let mut has_prev = false;
-            let mut prev_was_pill = false;
-            if icon.is_some() {
-                inner_w += ICON_BOX;
-                has_prev = true;
-            }
-            for seg in &visible {
-                if has_prev {
-                    inner_w += if prev_was_pill { split_pad_x } else { seg_gap };
-                }
-                has_prev = true;
-                prev_was_pill = matches!(seg, CapsuleSegment::Pill { .. });
-                match seg {
-                    CapsuleSegment::Pill { text, .. } => {
-                        let lay = make_layout(
-                            &mcr,
-                            &theme.font_family,
-                            theme.font_size,
-                            Weight::Medium,
-                            text,
-                        );
-                        inner_w += split_pad_x * 2.0 + lay.pixel_size().0 as f64;
-                    }
-                    CapsuleSegment::Text { text, bold, .. } => {
-                        let w_wt = if *bold {
-                            Weight::Medium
-                        } else {
-                            Weight::Normal
-                        };
-                        let lay =
-                            make_layout(&mcr, &theme.font_family, theme.font_size, w_wt, text);
-                        inner_w += lay.pixel_size().0 as f64;
-                    }
-                    CapsuleSegment::Voice(part) => inner_w += part.width(&mcr, theme),
-                    CapsuleSegment::Arrow { .. } => {
-                        inner_w += ARROW_W;
-                    }
-                    CapsuleSegment::Keycap(lbl) => {
-                        inner_w += measure_keycap(&mcr, theme, lbl);
-                    }
-                    CapsuleSegment::Divider => {
-                        inner_w += DIVIDER_W;
-                    }
-                }
-            }
-            let min_w = inset * 2.0 + pill_h;
-            let pw = (left_pad + inner_w + right_pad).clamp(min_w, 2400.0).ceil();
-            let ph = (inset * 2.0 + pill_h).ceil();
-            (pw, ph)
+            let pw = line.measure(&mcr, theme, segments, icon.is_some(), spacing, pill_h);
+            (pw, (inset * 2.0 + pill_h).ceil())
         }
         PopupContent::Candidates {
             candidates,
+            selected_index,
             page_label,
             show_page_keys,
             grid,
             ..
         } => {
+            let mut row = layout::Row {
+                candidates,
+                cells: &mut cells,
+                selected: *selected_index,
+                index_width: index_w,
+                pager_width: 0.,
+            };
             if *grid {
-                // 3×3 nine-grid (`九宫格`) for StreamReplace Tab candidate picker
+                layout::fit_grid(&mcr, theme, &mut spacing, row, cols, &mut min_col_w);
                 let rows = candidates.len().div_ceil(cols).max(1);
-                let row_h = (ref_h + 10.0).max(32.0).round();
+                let row_h = row_height(spacing.cell_gap());
                 let col_w = cells
                     .iter()
-                    .map(|(_, text)| cell_width(text, gutter))
+                    .map(|(_, text)| cell_width(text, index_w, spacing.gutter(true)))
                     .fold(min_col_w, f64::max)
                     .ceil();
-                let pw = (col_w * cols as f64).clamp(96.0, 2400.0).ceil();
-                let ph = (row_h * rows as f64).ceil();
-                (pw, ph)
+                let pw = (col_w * cols as f64).clamp(96.0, spacing.limit).ceil();
+                (pw, (row_h * rows as f64).ceil())
             } else {
-                // 1:1 macOS Native Horizontal Candidate Bar:
-                // Starts directly at `inset` (4px) so candidate #1's blue pill nests concentrically!
-                let mut inner_w = cells
-                    .iter()
-                    .map(|(_, text)| cell_width(text, cell_pad_x))
-                    .sum::<f64>()
-                    + cell_gap * cells.len().saturating_sub(1) as f64;
-                // Only render the functional multi-page indicator (`‹ 1/3 ›`) when there are >1 pages;
-                // on single-page bars keep clean symmetric concentric inset with zero dead icons.
                 let (_, total_pages) = parse_page_fraction(page_label.as_deref());
                 let show_pager = heading_page.is_none() && (*show_page_keys || total_pages > 1);
                 if show_pager {
-                    let lbl = page_label.as_deref().unwrap_or("1/2");
-                    let p_lay = make_layout(
+                    let label = page_label.as_deref().unwrap_or("1/2");
+                    let page = make_layout(
                         &mcr,
                         &theme.font_family,
                         theme.badge_font_size,
                         Weight::Normal,
-                        lbl,
+                        label,
                     );
-                    let pager_lead = if candidates.is_empty() { 0.0 } else { 5.0 };
-                    inner_w += pager_lead
+                    let lead = if candidates.is_empty() { 0. } else { 5. };
+                    row.pager_width = lead
                         + DIVIDER_W
                         + 5.0
-                        + CHEVRON_W
-                        + 2.0
-                        + p_lay.pixel_size().0 as f64
-                        + 2.0
-                        + CHEVRON_W
-                        + 4.0;
+                        + 2. * (CHEVRON_W + 2.)
+                        + f64::from(page.pixel_size().0)
+                        + 4.;
                 }
-                let pw = (inset * 2.0 + inner_w).clamp(90.0, 2400.0).ceil();
-                let ph = (inset * 2.0 + pill_h).ceil();
-                (pw, ph)
+                row_window = row.fit(&mcr, theme, &mut spacing);
+                let width =
+                    row.width(spacing) + row_window.extra(row.cells.len(), candidates.len());
+                (
+                    width.clamp(90., spacing.limit).ceil(),
+                    (inset * 2. + pill_h).ceil(),
+                )
             }
         }
     };
+    let gutter = spacing.gutter(matches!(
+        content,
+        PopupContent::Candidates { grid: true, .. }
+    ));
+    let cell_gap = spacing.cell_gap();
+    let row_h = row_height(cell_gap);
 
     let has_floating_dots = heading_page.is_none()
         && matches!(
@@ -571,11 +602,6 @@ pub fn render_capsule_argb(
                 ..
             } if *show_page_keys || parse_page_fraction(page_label.as_deref()).1 > 1
         );
-    let (pad_x, pad_top, base_pad_bottom) = if theme.shadow {
-        (SHADOW_PAD_X, SHADOW_PAD_TOP, SHADOW_PAD_BOTTOM)
-    } else {
-        (FLAT_PAD, FLAT_PAD, FLAT_PAD)
-    };
     let pad_bottom = if has_floating_dots {
         if theme.shadow {
             base_pad_bottom.max(17.0)
@@ -588,16 +614,35 @@ pub fn render_capsule_argb(
     // Manual composition is local to this popup. Keep the editor unchanged
     // while moving through words, characters and pages.
     let heading_h = if heading.is_some() {
-        (ref_h + 9.0).ceil()
+        if v1 {
+            (text_height + 2. * inset).ceil()
+        } else {
+            (ref_h + 9.0).ceil()
+        }
     } else {
         0.0
     };
-    let panel_w = heading.as_ref().map_or(panel_w, |lay| {
+    let panel_w = heading.as_mut().map_or(panel_w, |lay| {
         // Reserve both digits even on page one, so crossing 9 -> 10
         // cannot change the width of the panel.
         let page_space = heading_page
             .as_ref()
             .map_or(0.0, |(_, width)| width + 2.0 * CHEVRON_W + 24.0);
+        if v1
+            && let PopupContent::Candidates {
+                composition: Some(text),
+                ..
+            } = content
+        {
+            layout::fit_text(
+                &mcr,
+                theme,
+                text,
+                Weight::Normal,
+                lay,
+                spacing.limit - 2.0 * gutter - page_space,
+            );
+        }
         panel_w.max((lay.pixel_size().0 as f64 + 2.0 * gutter + page_space).ceil())
     });
     let logical_w = (panel_w + pad_x * 2.0).ceil() as i32;
@@ -612,7 +657,14 @@ pub fn render_capsule_argb(
         let py = pad_top;
         let light = is_light_bg(theme.bg_rgba());
 
-        draw_macos_panel(&cr, px, py, panel_w, panel_h + heading_h, theme, content)?;
+        draw_macos_panel(
+            &cr,
+            [px, py, panel_w, panel_h + heading_h],
+            theme,
+            content,
+            outer_radius,
+            v1,
+        )?;
         if let Some(lay) = heading {
             let cy = py + heading_h / 2.0;
             set_rgba(&cr, theme.text_rgba());
@@ -627,7 +679,7 @@ pub fn render_capsule_argb(
                 draw_optically_centered(&cr, page, label_x, cy);
                 draw_page_chevron(&cr, x, cy, true, color);
             }
-            set_rgba(&cr, with_alpha(theme.muted_rgba(), 0.24));
+            set_rgba(&cr, faded(theme.muted_rgba(), 0.24));
             cr.rectangle(px + 1.0, py + heading_h - 1.0, panel_w - 2.0, 1.0);
             cr.fill()?;
         }
@@ -640,61 +692,35 @@ pub fn render_capsule_argb(
         match content {
             PopupContent::Hidden => {}
             PopupContent::Voice(_) => unreachable!("expanded into segments"),
-            PopupContent::Segments {
-                icon,
-                accent,
-                segments,
-            } => {
-                let visible = visible_segments(segments, theme.show_shortcut_hints);
-                let starts_with_pill =
-                    icon.is_none() && matches!(visible.first(), Some(CapsuleSegment::Pill { .. }));
-                let ends_with_pill = matches!(visible.last(), Some(CapsuleSegment::Pill { .. }));
-                let split_pad_x = 11.0;
-                let left_pad = if starts_with_pill { 0.0 } else { inset + 5.0 };
-                let mut x = px + left_pad;
-                let mut has_prev = false;
-                let mut prev_was_pill = false;
-
+            PopupContent::Segments { icon, accent, .. } => {
                 if let Some(badge_icon) = icon {
+                    let color = accent_rgba(theme, *accent);
                     draw_icon_badge(
                         &cr,
-                        x,
+                        px + line.left_pad,
                         row_cy,
                         *badge_icon,
-                        accent_rgba(theme, *accent),
-                        light,
+                        color,
+                        faded(color, if light { 0.13 } else { 0.18 }),
                     );
-                    x += ICON_BOX;
-                    has_prev = true;
                 }
-
-                for seg in &visible {
-                    if has_prev {
-                        x += if prev_was_pill { split_pad_x } else { seg_gap };
-                    }
-                    has_prev = true;
-                    prev_was_pill = matches!(seg, CapsuleSegment::Pill { .. });
-                    match seg {
+                let split_pad_x = line.split_pad;
+                for item in &line.items {
+                    let x = px + item.x;
+                    match item.kind {
                         CapsuleSegment::Pill {
-                            text,
-                            accent: pill_acc,
+                            accent: pill_acc, ..
                         } => {
-                            let lay = make_layout(
-                                &cr,
-                                &theme.font_family,
-                                theme.font_size,
-                                Weight::Medium,
-                                text,
-                            );
+                            let lay = item.label.as_ref().expect("measured pill");
                             let tw = lay.pixel_size().0 as f64;
                             let pill_w = split_pad_x * 2.0 + tw;
-                            let fill_w = if starts_with_pill && ends_with_pill {
+                            let fill_w = if line.starts_with_pill && line.ends_with_pill {
                                 panel_w
                             } else {
                                 pill_w
                             };
                             let acc = accent_rgba(theme, *pill_acc);
-                            let clip_inset = theme.border_width.clamp(0.5, 2.0).max(0.75);
+
                             cr.save()?;
                             draw_rounded_rect(
                                 &cr,
@@ -706,30 +732,22 @@ pub fn render_capsule_argb(
                             );
                             cr.clip();
                             cr.rectangle(x, py, fill_w, panel_h);
-                            set_rgba(&cr, with_alpha(acc, if light { 0.14 } else { 0.22 }));
+                            set_rgba(&cr, faded(acc, if light { 0.14 } else { 0.22 }));
                             cr.fill()?;
                             cr.restore()?;
                             set_rgba(&cr, acc);
-                            draw_text_on_baseline(&cr, &lay, x + split_pad_x, baseline_y);
-                            x += pill_w;
+                            draw_text_on_baseline(&cr, lay, x + split_pad_x, baseline_y);
                         }
                         CapsuleSegment::Text {
-                            text,
                             muted,
-                            bold,
                             strike,
                             accent: txt_acc,
+                            ..
                         } => {
-                            let w_wt = if *bold {
-                                Weight::Medium
-                            } else {
-                                Weight::Normal
-                            };
-                            let lay =
-                                make_layout(&cr, &theme.font_family, theme.font_size, w_wt, text);
+                            let lay = item.label.as_ref().expect("measured text");
                             let tw = lay.pixel_size().0 as f64;
                             let effective_muted =
-                                *muted && (theme.show_shortcut_hints || !starts_with_pill);
+                                *muted && (theme.show_shortcut_hints || !line.starts_with_pill);
                             let col = if let Some(acc) = txt_acc {
                                 accent_rgba(theme, *acc)
                             } else if effective_muted {
@@ -738,32 +756,43 @@ pub fn render_capsule_argb(
                                 theme.text_rgba()
                             };
                             set_rgba(&cr, col);
-                            draw_text_on_baseline(&cr, &lay, x, baseline_y);
+                            draw_text_on_baseline(&cr, lay, x, baseline_y);
                             if *strike {
-                                set_rgba(&cr, with_alpha(theme.muted_rgba(), 0.55));
+                                set_rgba(&cr, faded(theme.muted_rgba(), 0.55));
                                 cr.set_line_width(1.0);
                                 cr.move_to(x, row_cy + 0.5);
                                 cr.line_to(x + tw, row_cy + 0.5);
                                 cr.stroke()?;
                             }
-                            x += tw;
                         }
-                        CapsuleSegment::Voice(part) => x += part.draw(&cr, theme, x, row_cy)?,
+                        CapsuleSegment::Voice(part) => {
+                            part.draw(&cr, theme, x, row_cy, v1)?;
+                        }
                         CapsuleSegment::Arrow { accent: arr_acc } => {
-                            draw_vector_arrow(&cr, x, row_cy, accent_rgba(theme, *arr_acc));
-                            x += ARROW_W;
+                            draw_vector_arrow(
+                                &cr,
+                                x,
+                                row_cy,
+                                faded(accent_rgba(theme, *arr_acc), 0.85),
+                            );
                         }
-                        CapsuleSegment::Keycap(lbl) => {
-                            let kw = draw_keycap(&cr, theme, x, row_cy, lbl);
-                            x += kw;
+                        CapsuleSegment::Keycap(_) => {
+                            draw_keycap(
+                                &cr,
+                                theme,
+                                x,
+                                row_cy,
+                                item.label.as_ref().expect("measured keycap"),
+                                item.width,
+                                v1,
+                            );
                         }
                         CapsuleSegment::Divider => {
-                            set_rgba(&cr, with_alpha(theme.border_rgba(), 0.95));
+                            set_rgba(&cr, faded(theme.border_rgba(), 0.95));
                             cr.set_line_width(DIVIDER_W);
                             cr.move_to(x + 0.5, row_cy - 7.0);
                             cr.line_to(x + 0.5, row_cy + 7.0);
                             cr.stroke()?;
-                            x += DIVIDER_W;
                         }
                     }
                 }
@@ -780,11 +809,10 @@ pub fn render_capsule_argb(
                 let show_pager = heading_page.is_none() && (*show_page_keys || total_pages > 1);
                 if *grid {
                     let rows = candidates.len().div_ceil(cols).max(1);
-                    let row_h = (ref_h + 10.0).max(32.0).round();
                     let col_w = panel_w / (cols as f64);
                     let grid_h = row_h * (rows as f64);
-                    let clip_inset = theme.border_width.clamp(0.5, 2.0).max(0.75);
-                    let cell_inset = 3.0;
+
+                    let cell_inset = spacing.grid_inset();
                     let cell_radius = if outer_radius <= 0.0 {
                         0.0
                     } else {
@@ -804,7 +832,7 @@ pub fn render_capsule_argb(
                     cr.clip();
 
                     // Crisp 1px interior grid dividers
-                    set_rgba(&cr, with_alpha(theme.border_rgba(), 0.45));
+                    set_rgba(&cr, faded(theme.border_rgba(), 0.45));
                     cr.set_line_width(1.0);
                     for c in 1..cols {
                         let lx = (px + (c as f64) * col_w).round() + 0.5;
@@ -848,7 +876,7 @@ pub fn render_capsule_argb(
                         let cell_baseline_y = cell_cy - ref_h / 2.0 + ref_baseline - 0.8;
 
                         let num_col = if selected {
-                            with_alpha(theme.accent_text_rgba(), 0.88)
+                            faded(theme.accent_text_rgba(), 0.88)
                         } else {
                             theme.muted_rgba()
                         };
@@ -864,7 +892,7 @@ pub fn render_capsule_argb(
                         draw_text_on_baseline(
                             &cr,
                             txt_lay,
-                            cell_x + gutter + index_w + cell_num_gap,
+                            cell_x + gutter + index_w + NUMBER_GAP,
                             cell_baseline_y,
                         );
                     }
@@ -874,21 +902,26 @@ pub fn render_capsule_argb(
                         let dot_cy = py + panel_h + if theme.shadow { 9.5 } else { 7.0 };
                         draw_floating_page_dots(
                             &cr,
-                            theme,
-                            px,
-                            panel_w,
+                            theme.accent_rgba(),
+                            faded(theme.muted_rgba(), if light { 0.45 } else { 0.50 }),
+                            px + panel_w / 2.,
                             dot_cy,
                             cur_page,
                             total_pages,
                         )?;
                     }
                 } else {
-                    // Exact concentric starting x = px + inset (matches top/bottom inset = 4px!)
-                    let mut x = px + inset;
-
+                    let mut x = px + spacing.x;
+                    if row_window.first > 0
+                        && let Some(dots) = &row_window.dots
+                    {
+                        set_rgba(&cr, theme.muted_rgba());
+                        draw_text_on_baseline(&cr, dots, x, baseline_y);
+                        x += f64::from(dots.pixel_size().0);
+                    }
                     for (idx, (num_lay, txt_lay)) in cells.iter().enumerate() {
-                        let selected = idx == *selected_index;
-                        let cell_w = cell_width(txt_lay, cell_pad_x);
+                        let selected = idx + row_window.first == *selected_index;
+                        let cell_w = cell_width(txt_lay, index_w, CELL_PAD);
 
                         if selected {
                             draw_rounded_rect(&cr, x, py + inset, cell_w, pill_h, inner_radius);
@@ -897,12 +930,12 @@ pub fn render_capsule_argb(
                         }
 
                         let num_col = if selected {
-                            with_alpha(theme.accent_text_rgba(), 0.88)
+                            faded(theme.accent_text_rgba(), 0.88)
                         } else {
                             theme.muted_rgba()
                         };
                         set_rgba(&cr, num_col);
-                        draw_optically_centered(&cr, num_lay, x + cell_pad_x, row_cy);
+                        draw_optically_centered(&cr, num_lay, x + CELL_PAD, row_cy);
 
                         let txt_col = if selected {
                             theme.accent_text_rgba()
@@ -913,11 +946,19 @@ pub fn render_capsule_argb(
                         draw_text_on_baseline(
                             &cr,
                             txt_lay,
-                            x + cell_pad_x + index_w + cell_num_gap,
+                            x + CELL_PAD + index_w + NUMBER_GAP,
                             baseline_y,
                         );
 
                         x += cell_w + cell_gap;
+                    }
+
+                    if row_window.first + cells.len() < candidates.len()
+                        && let Some(dots) = &row_window.dots
+                    {
+                        set_rgba(&cr, theme.muted_rgba());
+                        draw_text_on_baseline(&cr, dots, x - cell_gap, baseline_y);
+                        x += f64::from(dots.pixel_size().0);
                     }
 
                     // Functional multi-page indicator (`‹ 1/3 ›`) ONLY when >1 page exists
@@ -927,7 +968,7 @@ pub fn render_capsule_argb(
                         } else {
                             x - cell_gap + 5.0
                         };
-                        set_rgba(&cr, with_alpha(theme.border_rgba(), 0.90));
+                        set_rgba(&cr, faded(theme.border_rgba(), 0.90));
                         cr.set_line_width(DIVIDER_W);
                         cr.move_to(px_cur + 0.5, row_cy - 6.5);
                         cr.line_to(px_cur + 0.5, row_cy + 6.5);
@@ -935,8 +976,8 @@ pub fn render_capsule_argb(
                         px_cur += DIVIDER_W + 5.0;
 
                         let prev_col =
-                            with_alpha(theme.muted_rgba(), if cur_page > 1 { 0.95 } else { 0.30 });
-                        let next_col = with_alpha(
+                            faded(theme.muted_rgba(), if cur_page > 1 { 0.95 } else { 0.30 });
+                        let next_col = faded(
                             theme.muted_rgba(),
                             if cur_page < total_pages { 0.95 } else { 0.30 },
                         );
@@ -952,15 +993,19 @@ pub fn render_capsule_argb(
                             lbl,
                         );
                         set_rgba(&cr, theme.muted_rgba());
-                        draw_text_on_baseline(&cr, &p_lay, px_cur, baseline_y);
+                        if v1 {
+                            draw_optically_centered(&cr, &p_lay, px_cur, row_cy);
+                        } else {
+                            draw_text_on_baseline(&cr, &p_lay, px_cur, baseline_y);
+                        }
                         px_cur += p_lay.pixel_size().0 as f64 + 2.0;
 
                         draw_page_chevron(&cr, px_cur, row_cy, true, next_col);
                         debug_assert!(
-                            px_cur + CHEVRON_W <= px + panel_w - inset + 0.5,
+                            px_cur + CHEVRON_W <= px + panel_w - spacing.x + 0.5,
                             "pager overflow: right={} > panel_inner_right={}",
                             px_cur + CHEVRON_W,
-                            px + panel_w - inset
+                            px + panel_w - spacing.x
                         );
                     }
                 }
@@ -968,40 +1013,48 @@ pub fn render_capsule_argb(
         }
     }
 
-    Ok((logical_w, logical_h, phys_w, phys_h, cr.pixels()?))
+    Ok(ThemeFrame {
+        width: logical_w,
+        height: logical_h,
+        pixel_width: phys_w,
+        pixel_height: phys_h,
+        pixels: cr.pixels()?,
+        panel: [
+            pad_x as i32,
+            pad_top as i32,
+            panel_w as i32,
+            (panel_h + heading_h) as i32,
+        ],
+        bare: [0, 0, logical_w, logical_h],
+        bare_pixels: [0, 0, phys_w, phys_h],
+    })
 }
 
 fn draw_floating_page_dots(
     cr: &Context,
-    theme: &ThemeConfig,
-    px: f64,
-    panel_w: f64,
+    active: Rgba,
+    muted: Rgba,
+    center_x: f64,
     dot_cy: f64,
     cur_page: usize,
     total_pages: usize,
 ) -> Result<()> {
-    let light = is_light_bg(theme.bg_rgba());
     let page_total = total_pages.max(2);
     let dot_count = page_total.clamp(2, 6);
     let active_dot = if page_total <= dot_count {
         cur_page.saturating_sub(1).min(dot_count - 1)
     } else {
-        (cur_page.saturating_sub(1) * dot_count / page_total).min(dot_count - 1)
+        (cur_page.saturating_sub(1).saturating_mul(dot_count) / page_total).min(dot_count - 1)
     };
     let dot_step = 9.0;
     let total_dots_span = dot_step * (dot_count.saturating_sub(1) as f64);
-    let start_cx = px + (panel_w - total_dots_span) / 2.0;
+    let start_cx = center_x - total_dots_span / 2.0;
 
     for i in 0..dot_count {
         let cx = start_cx + (i as f64) * dot_step;
         let is_active = i == active_dot;
         let r = if is_active { 2.4 } else { 1.9 };
-        let col = if is_active {
-            theme.accent_rgba()
-        } else {
-            with_alpha(theme.muted_rgba(), if light { 0.45 } else { 0.50 })
-        };
-        set_rgba(cr, col);
+        set_rgba(cr, if is_active { active } else { muted });
         cr.new_sub_path();
         cr.arc(cx, dot_cy, r, 0.0, 2.0 * PI);
         cr.fill()?;

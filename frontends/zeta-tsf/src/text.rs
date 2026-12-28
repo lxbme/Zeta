@@ -5,7 +5,10 @@ use std::{
     cell::{Cell, RefCell},
     mem::ManuallyDrop,
     rc::Rc,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 use windows::{
     Win32::{
@@ -26,7 +29,8 @@ use zeta_frontend::{
     popup::PopupContent,
     voice::Action,
 };
-use zeta_types::{ThemeConfig, input::Keystroke};
+use zeta_theme::Snapshot;
+use zeta_types::input::Keystroke;
 
 type Callback = Box<dyn FnOnce(u32) -> Result<()>>;
 #[implement(ITfEditSession, Agile = false)]
@@ -241,9 +245,7 @@ pub struct Editor {
     client: InputClient,
     composition: Option<ITfComposition>,
     ended: Rc<Cell<bool>>,
-    theme: ThemeConfig,
-    theme_changed: Option<std::time::SystemTime>,
-    check_theme_at: std::time::Instant,
+    theme: Arc<Snapshot>,
     popup: Option<crate::panel::Popup>,
     feed: crate::events::Feed,
     pending: Option<(Keystroke, String, Decision)>,
@@ -258,29 +260,7 @@ impl Drop for Editor {
 }
 
 impl Editor {
-    fn theme_modified() -> Option<std::time::SystemTime> {
-        std::fs::metadata(ThemeConfig::default_theme_path()?)
-            .ok()?
-            .modified()
-            .ok()
-    }
-
-    fn refresh_theme(&mut self) {
-        let now = std::time::Instant::now();
-        if self.check_theme_at > now {
-            return;
-        }
-        self.check_theme_at = now + std::time::Duration::from_millis(500);
-        let modified = Self::theme_modified();
-        if modified != self.theme_changed
-            && let Ok(theme) = ThemeConfig::load_or_default(None)
-        {
-            self.theme = theme;
-            self.theme_changed = modified;
-        }
-    }
-
-    fn new(context: &ITfContext) -> Result<Self> {
+    fn new(context: &ITfContext, theme: Arc<Snapshot>) -> Result<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let id = format!(
             "tsf-{}-{}",
@@ -301,9 +281,7 @@ impl Editor {
             session: Session::default(),
             composition: None,
             ended: Rc::default(),
-            theme_changed: Self::theme_modified(),
-            theme: ThemeConfig::load_or_default(None).unwrap_or_default(),
-            check_theme_at: std::time::Instant::now() + std::time::Duration::from_millis(500),
+            theme,
         })
     }
 
@@ -347,7 +325,7 @@ impl Editor {
         }
         let mut editor = match previous.take() {
             Some(e) if !e.ended.get() => e,
-            _ => Self::new(ctx)?,
+            _ => Self::new(ctx, host.current_theme())?,
         };
         let range = if let Some(comp) = &editor.composition {
             let range = unsafe { comp.GetRange()? };
@@ -377,7 +355,7 @@ impl Editor {
                 editor.client.reset();
                 editor.session.invalidate();
             }
-            editor.refresh_theme();
+            editor.theme = host.current_theme();
             editor.session.observe(&field);
             editor.session.context.observe(Some(before.clone()), true);
             if key.logical.is_input()
@@ -396,13 +374,14 @@ impl Editor {
                 return Ok(Some(editor));
             } else {
                 let mut connected = false;
-                let effect = editor
-                    .session
-                    .key(key, editor.theme.tab_picker_layout, |input| {
-                        let reply = editor.client.key(input);
-                        connected = reply.is_some();
-                        reply
-                    });
+                let effect =
+                    editor
+                        .session
+                        .key(key, editor.theme.doc.base.tab_picker_layout, |input| {
+                            let reply = editor.client.key(input);
+                            connected = reply.is_some();
+                            reply
+                        });
                 if !connected || host.generation.get() != generation {
                     editor.close(host.id.get());
                     return Ok(None);
@@ -466,7 +445,9 @@ impl Editor {
                 } else {
                     false
                 };
-                content.set_heading(menu.label(self.theme.show_shortcut_hints));
+                content.set_heading(
+                    menu.label(zeta_capsule::style_for(&self.theme, content).show_shortcut_hints),
+                );
                 crate::panel::present(
                     &mut self.popup,
                     Panel::Show(content.clone(), None),
@@ -578,13 +559,17 @@ impl Editor {
                 )
                 && let Some(menu) = Collection::new(offer, content)
             {
-                content.set_heading(menu.label(self.theme.show_shortcut_hints));
+                content.set_heading(
+                    menu.label(zeta_capsule::style_for(&self.theme, content).show_shortcut_hints),
+                );
                 self.collection = Some((menu, content.clone()));
             }
         }
         self.feed.expires = match &effect.panel {
-            Panel::Show(content, _) => zeta_capsule::hint_timeout(&self.theme, content)
-                .and_then(|d| std::time::Instant::now().checked_add(d)),
+            Panel::Show(content, _) => {
+                zeta_capsule::hint_timeout(&zeta_capsule::style_for(&self.theme, content), content)
+                    .and_then(|d| std::time::Instant::now().checked_add(d))
+            }
             Panel::Keep => self.feed.expires,
             Panel::Hide => None,
         };
@@ -616,18 +601,27 @@ impl Editor {
 }
 
 impl Host {
+    fn current_theme(&self) -> Arc<Snapshot> {
+        let mut live = self.theme.borrow_mut();
+        let _ = live.poll(); // A bad revision leaves the last valid snapshot in place.
+        live.snapshot.clone()
+    }
+
     pub fn tick(self: &Rc<Self>) {
         let mut slot = self.editor.borrow_mut();
         let Some(editor) = slot.as_mut() else { return };
         if editor.pending.is_some() {
             return;
         }
+        let theme = self.current_theme();
+        let changed = !Arc::ptr_eq(&theme, &editor.theme);
+        editor.theme = theme;
         let effect = match editor.feed.poll(&mut editor.session, &mut editor.client) {
             Ok(None)
                 if !editor
                     .popup
                     .as_ref()
-                    .is_some_and(crate::panel::Popup::needs_refresh) =>
+                    .is_some_and(|popup| changed || popup.needs_refresh()) =>
             {
                 return;
             }

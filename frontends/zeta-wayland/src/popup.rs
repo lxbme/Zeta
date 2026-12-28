@@ -2,13 +2,15 @@ use std::ffi::CString;
 use std::io::Write;
 use std::os::unix::io::{AsFd, FromRawFd, OwnedFd};
 use std::path::PathBuf;
-use std::time::{Instant, SystemTime};
+use std::time::Instant;
 
 use anyhow::Result;
 use wayland_client::QueueHandle;
 use wayland_client::protocol::wl_buffer::WlBuffer;
 use wayland_client::protocol::wl_compositor::WlCompositor;
 use wayland_client::protocol::wl_shm::{Format as ShmFormat, WlShm};
+use wayland_client::protocol::wl_subcompositor::WlSubcompositor;
+use wayland_client::protocol::wl_subsurface::WlSubsurface;
 use wayland_client::protocol::wl_surface::WlSurface;
 use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
 use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::WpFractionalScaleV1;
@@ -16,24 +18,32 @@ use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 use wayland_protocols_misc::zwp_input_method_v2::client::zwp_input_method_v2::ZwpInputMethodV2;
 use wayland_protocols_misc::zwp_input_method_v2::client::zwp_input_popup_surface_v2::ZwpInputPopupSurfaceV2;
-use zeta_capsule::{hint_timeout, render_capsule_argb};
+use zeta_capsule::{ThemeFrame, hint_timeout, render_theme_with_row_limit, style_for};
 pub use zeta_frontend::popup::PopupContent;
-use zeta_types::ThemeConfig;
+use zeta_theme::live::LiveTheme;
+#[cfg(test)]
+use {zeta_capsule::render_capsule_argb, zeta_types::ThemeConfig};
 /// Default scale numerator (over 120) before compositor reports `wp_fractional_scale_v1`.
 const DEFAULT_SCALE_120: u32 = 160; // 1.333x fallback, immediately replaced by PreferredScale
+
+fn half_output_width(pixels: i32, scale_120: u32) -> i32 {
+    (pixels.saturating_mul(60) / scale_120.clamp(120, 480) as i32).max(300)
+}
 
 /// Manages the native Wayland `zwp_input_popup_surface_v2` and renders Zeta's
 /// 1:1 macOS Native Pinyin IME floating panel with exact fractional-scale Cairo + Pango.
 pub struct PopupRenderer {
-    theme_path: Option<PathBuf>,
-    last_theme_mtime: Option<SystemTime>,
-    pub theme: ThemeConfig,
+    pub theme: LiveTheme,
     surface: Option<WlSurface>,
     popup: Option<ZwpInputPopupSurfaceV2>,
     viewport: Option<WpViewport>,
     fractional_scale: Option<WpFractionalScaleV1>,
     buffer: Option<WlBuffer>,
+    overflow: Option<Overflow>,
     last_logical_size: (i32, i32),
+    bar_width: i32,
+    flipped_output_px: Option<i32>,
+    pub output: Option<u32>,
     pub scale_120: u32,
     pub last_content: Option<PopupContent>,
     pub hide_deadline: Option<Instant>,
@@ -42,21 +52,18 @@ pub struct PopupRenderer {
 
 impl PopupRenderer {
     pub fn new(theme_path: Option<PathBuf>) -> Self {
-        let resolved = theme_path.or_else(ThemeConfig::default_theme_path);
-        let mtime = resolved
-            .as_deref()
-            .and_then(|p| std::fs::metadata(p).ok()?.modified().ok());
-        let theme = ThemeConfig::load_or_default(resolved.as_deref()).unwrap_or_default();
         Self {
-            theme_path: resolved,
-            last_theme_mtime: mtime,
-            theme,
+            theme: LiveTheme::new(theme_path, true),
             surface: None,
             popup: None,
             viewport: None,
             fractional_scale: None,
             buffer: None,
+            overflow: None,
             last_logical_size: (0, 0),
+            bar_width: 0,
+            flipped_output_px: None,
+            output: None,
             scale_120: DEFAULT_SCALE_120,
             last_content: None,
             hide_deadline: None,
@@ -64,33 +71,48 @@ impl PopupRenderer {
         }
     }
 
-    /// Hot-reloads `theme.toml` if its modification time changed.
-    pub fn maybe_reload_theme(&mut self) -> bool {
-        let cur_mtime = self
-            .theme_path
-            .as_deref()
-            .and_then(|p| std::fs::metadata(p).ok()?.modified().ok());
-        if cur_mtime != self.last_theme_mtime {
-            self.last_theme_mtime = cur_mtime;
-            match ThemeConfig::load_or_default(self.theme_path.as_deref()) {
-                Ok(t) => {
-                    tracing::info!(preset = %t.preset, font = %t.font_family, "hot-reloaded popup theme");
-                    self.theme = t;
-                    return true;
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, "ignoring malformed theme.toml");
-                }
-            }
-        }
-        false
-    }
-
     pub fn is_visible(&self) -> bool {
         self.visible
     }
 
+    pub fn owns(&self, surface: &WlSurface) -> bool {
+        self.surface.as_ref() == Some(surface)
+    }
+
+    pub fn fit_flipped_row(
+        &mut self,
+        popup: &ZwpInputPopupSurfaceV2,
+        x: i32,
+        output_px: i32,
+    ) -> bool {
+        if self.popup.as_ref() != Some(popup)
+            || self.theme.snapshot.doc.layout != zeta_theme::Layout::V1
+            || !matches!(
+                self.last_content,
+                Some(PopupContent::Candidates { grid: false, .. })
+            )
+            || x < self.bar_width - 1
+        {
+            return false;
+        }
+        // The compositor flipped the row entirely to the left of the caret.
+        // Wayland reports the caret in local coordinates, not screen space.
+        // A half-output row fits on at least one side. Pin it until dismissal
+        // to avoid a resize loop if the shorter row flips back to the right.
+        if self.bar_width <= half_output_width(output_px, self.scale_120)
+            || self.flipped_output_px == Some(output_px)
+        {
+            return false;
+        }
+        // PreferredScale can arrive after the caret rectangle. Keep the
+        // physical width so the next redraw uses the actual output scale.
+        self.flipped_output_px = Some(output_px);
+        true
+    }
+
     pub fn hide(&mut self) {
+        self.flipped_output_px = None;
+        self.output = None;
         self.hide_deadline = None;
         self.last_content = None;
         // Explicitly unmap and damage the surface BEFORE destroying objects so Hyprland
@@ -101,6 +123,7 @@ impl PopupRenderer {
             surf.damage_buffer(0, 0, i32::MAX, i32::MAX);
             surf.commit();
         }
+        self.overflow = None;
         if let Some(fs) = self.fractional_scale.take() {
             fs.destroy();
         }
@@ -125,6 +148,7 @@ impl PopupRenderer {
         &mut self,
         content: &PopupContent,
         compositor: &WlCompositor,
+        subcompositor: Option<&WlSubcompositor>,
         shm: &WlShm,
         im: &ZwpInputMethodV2,
         viewporter: Option<&WpViewporter>,
@@ -133,6 +157,8 @@ impl PopupRenderer {
     ) -> bool
     where
         D: wayland_client::Dispatch<WlSurface, ()>
+            + wayland_client::Dispatch<wayland_client::protocol::wl_region::WlRegion, ()>
+            + wayland_client::Dispatch<WlSubsurface, ()>
             + wayland_client::Dispatch<ZwpInputPopupSurfaceV2, ()>
             + wayland_client::Dispatch<WpViewport, ()>
             + wayland_client::Dispatch<WpFractionalScaleV1, ()>
@@ -144,8 +170,8 @@ impl PopupRenderer {
             self.hide();
             return false;
         }
-        self.hide_deadline =
-            hint_timeout(&self.theme, content).and_then(|d| Instant::now().checked_add(d));
+        self.hide_deadline = hint_timeout(&style_for(&self.theme.snapshot, content), content)
+            .and_then(|d| Instant::now().checked_add(d));
 
         let use_viewport = viewporter.is_some();
         let effective_scale_120 = if use_viewport {
@@ -154,9 +180,21 @@ impl PopupRenderer {
             ((self.scale_120 + 60) / 120).max(1) * 120
         };
 
-        let Ok((width_logical, height_logical, width_px, height_px, rgba_bytes)) =
-            render_capsule_argb(&self.theme, content, effective_scale_120)
-        else {
+        let row_limit = self
+            .flipped_output_px
+            .map(|px| half_output_width(px, effective_scale_120));
+        let Ok(frame) = render_theme_with_row_limit(
+            &self.theme.snapshot,
+            content,
+            effective_scale_120,
+            row_limit,
+        ) else {
+            return false;
+        };
+        let (width_logical, height_logical) = (frame.width, frame.height);
+        let [left, top, ..] = frame.bare;
+        let (bar, outside) = split_frame(frame);
+        let Ok(new_buf) = bar.buffer(shm, qh) else {
             return false;
         };
 
@@ -167,12 +205,19 @@ impl PopupRenderer {
                 || height_logical < self.last_logical_size.1)
         {
             let saved_deadline = self.hide_deadline;
+            let flipped = self.flipped_output_px;
             self.hide();
+            self.flipped_output_px = flipped;
             self.hide_deadline = saved_deadline;
         }
 
         if self.surface.is_none() || self.popup.is_none() {
             let surf = compositor.create_surface(qh, ());
+            // The IME is keyboard-driven. The enlarged transparent canvas must
+            // never steal pointer input from the application below.
+            let empty = compositor.create_region(qh, ());
+            surf.set_input_region(Some(&empty));
+            empty.destroy();
             let pop = im.get_input_popup_surface(&surf, qh, ());
             if let Some(vp_mgr) = viewporter {
                 self.viewport = Some(vp_mgr.get_viewport(&surf, qh, ()));
@@ -184,37 +229,146 @@ impl PopupRenderer {
             self.popup = Some(pop);
         }
 
-        let stride = width_px * 4;
-
-        let Ok(fd) = create_shm_fd(&rgba_bytes) else {
-            return false;
-        };
-        let pool = shm.create_pool(fd.as_fd(), rgba_bytes.len() as i32, qh, ());
-        let new_buf =
-            pool.create_buffer(0, width_px, height_px, stride, ShmFormat::Argb8888, qh, ());
-        pool.destroy();
-
-        if let Some(ref surf) = self.surface {
-            if let Some(ref vp) = self.viewport {
-                surf.set_buffer_scale(1);
-                vp.set_destination(width_logical, height_logical);
-            } else {
-                let int_scale = (effective_scale_120 / 120).max(1) as i32;
-                surf.set_buffer_scale(int_scale);
+        let parent = self.surface.as_ref().unwrap();
+        // The compositor positions the IME role using only the original bar.
+        // Children are synchronized by default, so the new position and both
+        // buffers become visible together on the final parent commit.
+        if let (Some(outside), Some(sub)) = (outside, subcompositor)
+            && let Ok(buf) = outside.buffer(shm, qh)
+        {
+            let overlay = self.overflow.get_or_insert_with(|| {
+                let surface = compositor.create_surface(qh, ());
+                let empty = compositor.create_region(qh, ());
+                surface.set_input_region(Some(&empty));
+                empty.destroy();
+                let role = sub.get_subsurface(&surface, parent, qh, ());
+                let viewport = viewporter.map(|v| v.get_viewport(&surface, qh, ()));
+                Overflow {
+                    surface,
+                    role,
+                    viewport,
+                    buffer: None,
+                }
+            });
+            overlay.role.set_position(-left, -top);
+            outside.commit(
+                &overlay.surface,
+                overlay.viewport.as_ref(),
+                &buf,
+                effective_scale_120,
+            );
+            if let Some(old) = overlay.buffer.replace(buf) {
+                old.destroy();
             }
-            surf.attach(Some(&new_buf), 0, 0);
-            // Full surface + buffer damage guarantees zero stale edge pixels when resizing
-            surf.damage(0, 0, i32::MAX, i32::MAX);
-            surf.damage_buffer(0, 0, i32::MAX, i32::MAX);
-            surf.commit();
+        } else {
+            self.overflow = None;
         }
+        bar.commit(
+            parent,
+            self.viewport.as_ref(),
+            &new_buf,
+            effective_scale_120,
+        );
         if let Some(old) = self.buffer.replace(new_buf) {
             old.destroy();
         }
         self.last_logical_size = (width_logical, height_logical);
+        self.bar_width = bar.logical.0;
         self.last_content = Some(content.clone());
         self.visible = true;
         true
+    }
+}
+
+struct Overflow {
+    surface: WlSurface,
+    role: WlSubsurface,
+    viewport: Option<WpViewport>,
+    buffer: Option<WlBuffer>,
+}
+
+impl Drop for Overflow {
+    fn drop(&mut self) {
+        self.role.destroy();
+        if let Some(vp) = &self.viewport {
+            vp.destroy();
+        }
+        self.surface.destroy();
+        if let Some(buf) = &self.buffer {
+            buf.destroy();
+        }
+    }
+}
+
+struct Plane {
+    logical: (i32, i32),
+    physical: (i32, i32),
+    pixels: Vec<u8>,
+}
+
+// Split *after* compositing. Foreground images can cross the panel edge,
+// but no pixel is blended twice, even with translucent artwork or shadows.
+// Keep the actual bar on the parent even without a subcompositor.
+fn split_frame(frame: ThemeFrame) -> (Plane, Option<Plane>) {
+    let [_, _, width, height] = frame.bare;
+    let mut whole = Plane {
+        logical: (frame.width, frame.height),
+        physical: (frame.pixel_width, frame.pixel_height),
+        pixels: frame.pixels,
+    };
+    if whole.logical == (width, height) {
+        return (whole, None);
+    }
+    let [x, y, w, h] = frame.bare_pixels;
+    let mut pixels = Vec::with_capacity((w * h * 4) as usize);
+    for row in y..y + h {
+        let start = ((row * frame.pixel_width + x) * 4) as usize;
+        let src = &mut whole.pixels[start..start + (w * 4) as usize];
+        pixels.extend_from_slice(src);
+        src.fill(0);
+    }
+    (
+        Plane {
+            logical: (width, height),
+            physical: (w, h),
+            pixels,
+        },
+        Some(whole),
+    )
+}
+
+impl Plane {
+    fn buffer<D>(&self, shm: &WlShm, qh: &QueueHandle<D>) -> Result<WlBuffer>
+    where
+        D: wayland_client::Dispatch<wayland_client::protocol::wl_shm_pool::WlShmPool, ()>
+            + wayland_client::Dispatch<WlBuffer, ()>
+            + 'static,
+    {
+        let (w, h) = self.physical;
+        let fd = create_shm_fd(&self.pixels)?;
+        let pool = shm.create_pool(fd.as_fd(), self.pixels.len() as i32, qh, ());
+        let buf = pool.create_buffer(0, w, h, w * 4, ShmFormat::Argb8888, qh, ());
+        pool.destroy();
+        Ok(buf)
+    }
+
+    fn commit(
+        &self,
+        surf: &WlSurface,
+        viewport: Option<&WpViewport>,
+        buf: &WlBuffer,
+        scale_120: u32,
+    ) {
+        if let Some(vp) = viewport {
+            surf.set_buffer_scale(1);
+            vp.set_destination(self.logical.0, self.logical.1);
+        } else {
+            surf.set_buffer_scale((scale_120 / 120).clamp(1, 4) as i32);
+        }
+        surf.attach(Some(buf), 0, 0);
+        surf.damage(0, 0, i32::MAX, i32::MAX);
+        surf.damage_buffer(0, 0, i32::MAX, i32::MAX);
+        surf.commit();
     }
 }
 
@@ -236,6 +390,45 @@ mod tests {
     use cairo::{Context, Format, ImageSurface};
     use zeta_frontend::popup::voice;
     use zeta_types::{Candidate, CandidateLang, CandidateSource};
+
+    #[test]
+    fn flipped_width_follows_the_reported_scale_after_the_first_frame() {
+        assert_eq!(half_output_width(1060, DEFAULT_SCALE_120), 397);
+        assert_eq!(half_output_width(1060, 120), 530);
+        assert_eq!(half_output_width(1590, 180), 530);
+    }
+
+    #[test]
+    fn the_bar_owns_its_pixels_even_when_a_portrait_crosses_the_edge() {
+        let pixels: Vec<_> = (0..6 * 4 * 4).collect();
+        let (bar, outside) = split_frame(ThemeFrame {
+            width: 4,
+            height: 3,
+            pixel_width: 6,
+            pixel_height: 4,
+            pixels: pixels.clone(),
+            bare: [1, 1, 2, 1],
+            panel: [1, 1, 2, 1],
+            bare_pixels: [1, 1, 3, 2],
+        });
+        assert_eq!(bar.logical, (2, 1));
+        assert_eq!(bar.physical, (3, 2));
+        let outside = outside.unwrap();
+        assert_eq!(outside.logical, (4, 3));
+        for y in 0..4 {
+            for x in 0..6 {
+                let i = (y * 6 + x) * 4;
+                let data = &outside.pixels[i..i + 4];
+                if (1..4).contains(&x) && (1..3).contains(&y) {
+                    let j = ((y - 1) * 3 + x - 1) * 4;
+                    assert_eq!(data, &[0; 4]);
+                    assert_eq!(&bar.pixels[j..j + 4], &pixels[i..i + 4]);
+                } else {
+                    assert_eq!(data, &pixels[i..i + 4]);
+                }
+            }
+        }
+    }
 
     #[test]
     #[ignore]

@@ -315,7 +315,10 @@ fn check_picker_collection(chromium_client: bool) {
     let registry = kb.ime.conn.display().get_registry(&kb.qh, ());
     kb.ime.compositor = Some(registry.bind(4, 5, &kb.qh, ()));
     kb.ime.shm = Some(registry.bind(5, 1, &kb.qh, ()));
-    kb.ime.popup.theme.show_shortcut_hints = true;
+    std::sync::Arc::make_mut(&mut kb.ime.popup.theme.snapshot)
+        .doc
+        .base
+        .show_shortcut_hints = true;
     kb.ime.pending.active = true;
     kb.ime.pending.ordinary_text = true;
     kb.ime.pending.has_surrounding = true;
@@ -367,6 +370,7 @@ fn check_picker_collection(chromium_client: bool) {
         assert!(matches!(
             request(DaemonResponse::Action {
                 action,
+                picker_layout: None,
                 collection: Some(collection),
                 learning_token: None,
                 chromium_client,

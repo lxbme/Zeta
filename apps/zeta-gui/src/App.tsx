@@ -35,7 +35,7 @@ import { PanelThemeView } from "./components/PanelThemeView";
 import { VoiceView } from "./components/VoiceView";
 import { QuickSetupView } from "./components/QuickSetupView";
 import { TelemetryDashboard } from "./components/TelemetryDashboard";
-import { ThemeView } from "./components/ThemeView";
+import { ThemeLibrary, type ThemeNavigation } from "./theme/ThemeLibrary";
 import { Button } from "./components/ui/button";
 import type {
   AssetInstallKind,
@@ -106,7 +106,7 @@ const NAV_ITEMS: NavItem[] = [
     group: "settings",
     label: "胶囊外观",
     title: "悬浮胶囊外观",
-    subtitle: "自定义候选条配色、字号、圆角并实时热更新",
+    subtitle: "主题库 立绘 候选条 场景 配色 字号 圆角 导入 导出",
     icon: Palette,
   },
   {
@@ -178,7 +178,8 @@ export function App() {
   const [stats, setStats] = useState<StatsSnapshot | null>(null);
   const [models, setModels] = useState<ModelsOverviewDto | null>(null);
   const [theme, setTheme] = useState<ThemeConfig>(THEME_PRESETS["catppuccin-mocha"]);
-  const [savedTheme, setSavedTheme] = useState<ThemeConfig>(THEME_PRESETS["catppuccin-mocha"]);
+  const [themeDirty, setThemeDirty] = useState(false);
+  const themeNavigation = useRef<ThemeNavigation>(null);
   const [memory, setMemory] = useState<MemoryEntryDto[]>([]);
   const [legacyUnavailable, setLegacyUnavailable] = useState(false);
   const [wordsPath, setWordsPath] = useState("");
@@ -192,7 +193,6 @@ export function App() {
 
   const [refreshing, setRefreshing] = useState(false);
   const [daemonError, setDaemonError] = useState<string | null>(null);
-  const [savingTheme, setSavingTheme] = useState(false);
   const [savingWords, setSavingWords] = useState(false);
   const [toast, setToast] = useState<{ msg: string; tone: "ok" | "error" } | null>(null);
 
@@ -246,7 +246,6 @@ export function App() {
         api.getDoctor(),
       ]);
       setTheme(th);
-      setSavedTheme(th);
       setLegacyUnavailable(mem === null);
       setMemory(mem ?? []);
       setWordsPath(wp);
@@ -567,16 +566,12 @@ export function App() {
   };
 
   const handleSaveTheme = async (next: ThemeConfig) => {
-    setSavingTheme(true);
     try {
       const saved = await api.updateTheme(next, true);
       setTheme(saved);
-      setSavedTheme(saved);
       flash("主题已保存并热生效");
     } catch (e) {
       flash(`保存失败: ${String(e)}`, "error");
-    } finally {
-      setSavingTheme(false);
     }
   };
 
@@ -627,7 +622,6 @@ export function App() {
     }
   };
 
-  const themeDirty = JSON.stringify(theme) !== JSON.stringify(savedTheme);
   const wordsDirty = wordsContent !== savedWordsContent;
   const activeNav = NAV_ITEMS.find((n) => n.key === nav)!;
   const q = navQuery.trim().toLowerCase();
@@ -651,7 +645,11 @@ export function App() {
         key={key}
         type="button"
         data-active={active}
-        onClick={() => setNav(key)}
+        onClick={() => {
+          if (key === nav) return;
+          if (themeNavigation.current) themeNavigation.current.leave(() => setNav(key));
+          else setNav(key);
+        }}
         className={`flex h-9 w-full items-center justify-between gap-2.5 rounded-lg px-3 py-2 text-left text-[13.5px] font-medium transition-colors cursor-pointer ${
           active
             ? "bg-sidebar-row-selected text-sidebar-foreground"
@@ -867,13 +865,11 @@ export function App() {
             />
           )}
           {nav === "theme" && (
-            <ThemeView
-              theme={theme}
-              dirty={themeDirty}
-              saving={savingTheme}
-              onChange={setTheme}
-              onSave={handleSaveTheme}
-              onRevert={() => setTheme(savedTheme)}
+            <ThemeLibrary
+              navigation={themeNavigation}
+              onApplied={setTheme}
+              onDirty={setThemeDirty}
+              notify={flash}
             />
           )}
           {nav === "panel-theme" && (

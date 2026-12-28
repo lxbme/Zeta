@@ -12,7 +12,7 @@ use windows::{
     core::*,
 };
 use zeta_frontend::{Panel, popup::PopupContent};
-use zeta_types::ThemeConfig;
+use zeta_theme::Snapshot;
 
 pub fn caret(ctx: &ITfContext, ec: u32, range: &ITfRange) -> Result<RECT> {
     unsafe {
@@ -68,6 +68,17 @@ fn place(caret: RECT, work: RECT, size: SIZE, gap: i32) -> POINT {
     }
 }
 
+fn place_frame(caret: RECT, work: RECT, bare_pixels: [i32; 4]) -> POINT {
+    // Only the original popup determines horizontal clamping and the choice
+    // of side. Let artwork extend past the work area at a monitor edge.
+    let [x, y, cx, cy] = bare_pixels;
+    let bar = place(caret, work, SIZE { cx, cy }, 0);
+    POINT {
+        x: bar.x - x,
+        y: bar.y - y,
+    }
+}
+
 #[derive(PartialEq)]
 struct View {
     bounds: RECT,
@@ -105,7 +116,7 @@ impl Drop for Popup {
 pub fn present(
     popup: &mut Option<Popup>,
     panel: Panel,
-    theme: &ThemeConfig,
+    theme: &Snapshot,
     ctx: &ITfContext,
     ec: u32,
     range: &ITfRange,
@@ -180,7 +191,7 @@ impl Popup {
 
     pub fn refresh(
         &mut self,
-        theme: &ThemeConfig,
+        theme: &Snapshot,
         ctx: &ITfContext,
         ec: u32,
         range: &ITfRange,
@@ -197,7 +208,7 @@ impl Popup {
         self.draw(theme, measured?)
     }
 
-    fn draw(&mut self, theme: &ThemeConfig, anchor: RECT) -> Result<()> {
+    fn draw(&mut self, theme: &Snapshot, anchor: RECT) -> Result<()> {
         self.view = View::current()?;
         unsafe {
             let scale = self.view.dpi as f32 / 96.;
@@ -212,20 +223,21 @@ impl Popup {
             .ok()?;
             let work = monitor.rcWork;
             let scale_120 = (scale * 120.).round() as u32;
-            let (_, _, cx, cy, bytes) =
-                zeta_capsule::render_capsule_argb(theme, &self.content, scale_120)
-                    .map_err(|_| E_FAIL)?;
-            let size = SIZE { cx, cy };
+            let frame =
+                zeta_capsule::render_theme(theme, &self.content, scale_120).map_err(|_| E_FAIL)?;
+            let size = SIZE {
+                cx: frame.pixel_width,
+                cy: frame.pixel_height,
+            };
             let mut surface = zeta_capsule::Surface::new(size)?;
-            surface.copy_from(&bytes)?;
+            surface.copy_from(&frame.pixels)?;
             let blend = BLENDFUNCTION {
                 BlendOp: AC_SRC_OVER as u8,
                 SourceConstantAlpha: 255,
                 AlphaFormat: AC_SRC_ALPHA as u8,
                 BlendFlags: 0,
             };
-            // The shared capsule already includes its transparent shadow margin.
-            let position = place(anchor, work, size, 0);
+            let position = place_frame(anchor, work, frame.bare_pixels);
             UpdateLayeredWindow(
                 self.hwnd,
                 None,
@@ -312,6 +324,28 @@ mod tests {
             assert!(popup.moved());
         }
         Ok(())
+    }
+
+    #[test]
+    fn art_offsets_cancel_on_both_sides_of_the_caret_and_at_the_screen_edge() {
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 1280,
+            bottom: 720,
+        };
+        for (left, top, expected) in [(168, 85, (168, 105)), (1210, 662, (880, 602))] {
+            let caret = RECT {
+                left,
+                right: left + 1,
+                top,
+                bottom: top + 20,
+            };
+            for (x, y) in [(0, 0), (35, 60), (125, 175)] {
+                let p = place_frame(caret, work, [x, y, 400, 60]);
+                assert_eq!((p.x + x, p.y + y), expected);
+            }
+        }
     }
 
     #[test]

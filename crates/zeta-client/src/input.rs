@@ -54,6 +54,7 @@ impl InputClient {
         };
         let DaemonResponse::Action {
             action,
+            picker_layout,
             learning_token,
             collection,
             chromium_client,
@@ -72,6 +73,7 @@ impl InputClient {
         };
         Some(KeyReply {
             action,
+            picker_layout,
             learning_token,
             collection,
             virtual_backspace: chromium_client,

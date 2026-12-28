@@ -535,6 +535,8 @@ pub enum DaemonResponse {
     Action {
         action: EngineAction,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        picker_layout: Option<zeta_types::TabPickerLayout>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         learning_token: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         collection: Option<CollectionOffer>,
@@ -643,7 +645,12 @@ mod tests {
         let action = r#"{"op":"action","action":{"type":"pass_through","mode_badge":""}}"#;
         assert!(matches!(
             serde_json::from_str::<DaemonResponse>(action).unwrap(),
-            DaemonResponse::Action { chromium_client: false, learning_token: None, .. }
+            DaemonResponse::Action {
+                chromium_client: false,
+                learning_token: None,
+                picker_layout: None,
+                ..
+            }
         ));
     }
 
