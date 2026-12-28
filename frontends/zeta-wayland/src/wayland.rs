@@ -1,7 +1,7 @@
 mod collection;
 mod learning;
 mod voice;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::os::unix::io::{AsFd, AsRawFd, OwnedFd};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -10,12 +10,15 @@ use wayland_client::protocol::wl_buffer::WlBuffer;
 use wayland_client::protocol::wl_callback::{self, WlCallback};
 use wayland_client::protocol::wl_compositor::WlCompositor;
 use wayland_client::protocol::wl_keyboard::KeyState;
+use wayland_client::protocol::wl_output::{self, WlOutput};
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
 use wayland_client::protocol::wl_seat::WlSeat;
 use wayland_client::protocol::wl_shm::WlShm;
 use wayland_client::protocol::wl_shm_pool::WlShmPool;
-use wayland_client::protocol::wl_surface::WlSurface;
-use wayland_client::{Connection, Dispatch, QueueHandle, WEnum, delegate_noop};
+use wayland_client::protocol::wl_subcompositor::WlSubcompositor;
+use wayland_client::protocol::wl_subsurface::WlSubsurface;
+use wayland_client::protocol::wl_surface::{self, WlSurface};
+use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum, delegate_noop};
 use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
 use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::{
     self, WpFractionalScaleV1,
@@ -78,6 +81,8 @@ pub struct WaylandImeState {
     // Bound Wayland globals
     pub seat: Option<WlSeat>,
     pub compositor: Option<WlCompositor>,
+    subcompositor: Option<WlSubcompositor>,
+    outputs: HashMap<u32, OutputInfo>,
     pub shm: Option<WlShm>,
     pub viewporter: Option<WpViewporter>,
     pub fractional_scale_mgr: Option<WpFractionalScaleManagerV1>,
@@ -132,6 +137,8 @@ impl WaylandImeState {
             should_exit: false,
             seat: None,
             compositor: None,
+            subcompositor: None,
+            outputs: HashMap::new(),
             shm: None,
             viewporter: None,
             fractional_scale_mgr: None,
@@ -386,6 +393,7 @@ impl WaylandImeState {
             let drawn = self.popup.show(
                 content,
                 comp,
+                self.subcompositor.as_ref(),
                 shm,
                 im,
                 self.viewporter.as_ref(),
@@ -410,10 +418,28 @@ impl WaylandImeState {
             "popup fractional scale updated"
         );
         self.popup.scale_120 = scale_120;
-        if self.popup.is_visible() {
-            if let Some(content) = self.popup.last_content.clone() {
-                self.draw_popup(&content, qh);
+        self.redraw_popup(qh);
+    }
+
+    pub fn refresh_popup_theme(&mut self, qh: &QueueHandle<Self>) {
+        match self.popup.theme.poll() {
+            Ok(true) => self.redraw_popup(qh),
+            Ok(false) => (),
+            Err(e) => tracing::warn!(error=%e,"retaining previous popup theme"),
+        }
+    }
+
+    fn redraw_popup(&mut self, qh: &QueueHandle<Self>) {
+        if self.popup.is_visible()
+            && let Some(mut content) = self.popup.last_content.clone()
+        {
+            if let Some(menu) = &self.collection {
+                let style = zeta_capsule::style_for(&self.popup.theme.snapshot, &content);
+                content.set_heading(menu.label(style.show_shortcut_hints));
             }
+            let deadline = self.popup.hide_deadline;
+            self.draw_popup(&content, qh);
+            self.popup.hide_deadline = deadline;
         }
     }
 
@@ -709,11 +735,11 @@ impl WaylandImeState {
             }
         }
         self.collection = None;
-        let effect = self
-            .session
-            .key(key, self.popup.theme.tab_picker_layout, |input| {
-                self.client.key(input)
-            });
+        let effect = self.session.key(
+            key,
+            self.popup.theme.snapshot.doc.base.tab_picker_layout,
+            |input| self.client.key(input),
+        );
         if matches!(effect.edit, Edit::Forward) {
             if matches!(effect.panel, Panel::Hide) {
                 self.hide_popup();
@@ -852,6 +878,21 @@ impl Dispatch<WlRegistry, ()> for WaylandImeState {
                     state.compositor =
                         Some(registry.bind::<WlCompositor, _, _>(name, version.min(5), qh, ()));
                 }
+                "wl_subcompositor" if state.subcompositor.is_none() => {
+                    state.subcompositor =
+                        Some(registry.bind::<WlSubcompositor, _, _>(name, 1, qh, ()));
+                }
+                "wl_output" => {
+                    let proxy = registry.bind::<WlOutput, _, _>(name, version.min(3), qh, name);
+                    state.outputs.insert(
+                        name,
+                        OutputInfo {
+                            proxy,
+                            size: (0, 0),
+                            rotated: false,
+                        },
+                    );
+                }
                 "wl_shm" if state.shm.is_none() => {
                     state.shm = Some(registry.bind::<WlShm, _, _>(name, 1, qh, ()));
                 }
@@ -872,6 +913,11 @@ impl Dispatch<WlRegistry, ()> for WaylandImeState {
                 }
                 _ => {}
             }
+        } else if let wl_registry::Event::GlobalRemove { name } = event
+            && let Some(info) = state.outputs.remove(&name)
+            && info.proxy.version() >= 3
+        {
+            info.proxy.release();
         }
     }
 }
@@ -1143,16 +1189,100 @@ impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for WaylandImeState {
     }
 }
 
-impl Dispatch<ZwpInputPopupSurfaceV2, ()> for WaylandImeState {
+struct OutputInfo {
+    proxy: WlOutput,
+    size: (i32, i32),
+    rotated: bool,
+}
+
+impl Dispatch<WlOutput, u32> for WaylandImeState {
     fn event(
-        _: &mut Self,
-        _: &ZwpInputPopupSurfaceV2,
-        _: zwp_input_popup_surface_v2::Event,
+        state: &mut Self,
+        _: &WlOutput,
+        event: wl_output::Event,
+        name: &u32,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let Some(output) = state.outputs.get_mut(name) else {
+            return;
+        };
+        match event {
+            wl_output::Event::Mode {
+                flags: WEnum::Value(flags),
+                width,
+                height,
+                ..
+            } if flags.contains(wl_output::Mode::Current) => output.size = (width, height),
+            wl_output::Event::Geometry {
+                transform: WEnum::Value(transform),
+                ..
+            } => {
+                use wl_output::Transform::*;
+                output.rotated = matches!(transform, _90 | _270 | Flipped90 | Flipped270);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<WlSurface, ()> for WaylandImeState {
+    fn event(
+        state: &mut Self,
+        surface: &WlSurface,
+        event: wl_surface::Event,
         _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        // Compositor handles cursor-rect positioning natively via input_popup_surface_v2.
+        if state.popup.owns(surface) {
+            match event {
+                wl_surface::Event::Enter { output } => {
+                    state.popup.output = output.data::<u32>().copied()
+                }
+                wl_surface::Event::Leave { output }
+                    if state.popup.output == output.data::<u32>().copied() =>
+                {
+                    state.popup.output = None
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl Dispatch<ZwpInputPopupSurfaceV2, ()> for WaylandImeState {
+    fn event(
+        state: &mut Self,
+        popup: &ZwpInputPopupSurfaceV2,
+        event: zwp_input_popup_surface_v2::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let zwp_input_popup_surface_v2::Event::TextInputRectangle { x, .. } = event {
+            let monitor = state
+                .popup
+                .output
+                .and_then(|name| state.outputs.get(&name))
+                .or_else(|| {
+                    if state.outputs.len() == 1 {
+                        state.outputs.values().next()
+                    } else {
+                        None
+                    }
+                });
+            if let Some(info) = monitor {
+                let width = if info.rotated {
+                    info.size.1
+                } else {
+                    info.size.0
+                };
+                if width > 0 && state.popup.fit_flipped_row(popup, x, width) {
+                    state.redraw_popup(qh);
+                }
+            }
+        }
     }
 }
 
@@ -1173,10 +1303,12 @@ impl Dispatch<WpFractionalScaleV1, ()> for WaylandImeState {
 
 delegate_noop!(WaylandImeState: ignore WlSeat);
 delegate_noop!(WaylandImeState: ignore WlCompositor);
+delegate_noop!(WaylandImeState: ignore WlSubcompositor);
+delegate_noop!(WaylandImeState: ignore WlSubsurface);
 delegate_noop!(WaylandImeState: ignore WlShm);
 delegate_noop!(WaylandImeState: ignore WlShmPool);
 delegate_noop!(WaylandImeState: ignore WlBuffer);
-delegate_noop!(WaylandImeState: ignore WlSurface);
+delegate_noop!(WaylandImeState: ignore wayland_client::protocol::wl_region::WlRegion);
 delegate_noop!(WaylandImeState: ignore WpViewporter);
 delegate_noop!(WaylandImeState: ignore WpViewport);
 delegate_noop!(WaylandImeState: ignore WpFractionalScaleManagerV1);

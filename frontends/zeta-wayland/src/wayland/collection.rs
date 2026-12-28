@@ -30,7 +30,9 @@ impl WaylandImeState {
 
     fn draw_candidates(&mut self, content: &mut PopupContent, qh: &QueueHandle<Self>) {
         if let Some(menu) = &self.collection {
-            content.set_heading(menu.label(self.popup.theme.show_shortcut_hints));
+            content.set_heading(menu.label(
+                zeta_capsule::style_for(&self.popup.theme.snapshot, content).show_shortcut_hints,
+            ));
         }
         // A rendering failure can leave an older menu visible.
         if !self.draw_popup(content, qh) {

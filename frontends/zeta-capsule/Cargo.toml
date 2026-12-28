@@ -5,7 +5,9 @@ edition.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+image = { version = "0.25", default-features = false }
 zeta-frontend = { path = "../../crates/zeta-frontend" }
+zeta-theme = { path = "../../crates/zeta-theme" }
 zeta-types = { path = "../../crates/zeta-types", features = ["config"] }
 
 [target.'cfg(not(windows))'.dependencies]

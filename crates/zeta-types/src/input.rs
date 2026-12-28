@@ -222,6 +222,7 @@ pub enum KeyInput<'a> {
 }
 
 pub struct KeyReply {
+    pub picker_layout: Option<crate::TabPickerLayout>,
     pub action: EngineAction,
     pub learning_token: Option<String>,
     pub collection: Option<CollectionOffer>,

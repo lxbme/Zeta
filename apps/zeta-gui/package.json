@@ -20,10 +20,12 @@
     "@tauri-apps/api": "^2.5.0",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
+    "fflate": "^0.8.4",
     "lucide-react": "^0.511.0",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
     "recharts": "^3.11.3",
+    "smol-toml": "^1.9.1",
     "tailwind-merge": "^3.7.3"
   },
   "devDependencies": {

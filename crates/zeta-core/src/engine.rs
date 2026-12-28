@@ -120,6 +120,7 @@ pub struct ZetaEngine {
     syllable_picker: Option<SyllablePicker>,
     /// When true (`TabPickerLayout::Grid`), `Up`/`Down` navigate by 3-column rows inside the Tab picker.
     tab_picker_grid: bool,
+    next_picker_grid: bool,
     manual_backspace_count: usize,
     recently_deleted: Option<DeletedCommit>,
     /// Session-lived (30m) correction cache so manual homophone fixes (`予以` -> `语义`)
@@ -193,6 +194,7 @@ impl ZetaEngine {
             stream_picker_cursor: 0,
             syllable_picker: None,
             tab_picker_grid: false,
+            next_picker_grid: false,
             manual_backspace_count: 0,
             recently_deleted: None,
             recent_corrections: HashMap::new(),
@@ -237,7 +239,20 @@ impl ZetaEngine {
     }
 
     pub fn set_tab_picker_grid(&mut self, grid: bool) {
-        self.tab_picker_grid = grid;
+        self.next_picker_grid = grid;
+        if !self.is_stream_picker_active() {
+            self.tab_picker_grid = grid;
+        }
+    }
+
+    /// Match the popup to the actual row stride even during theme reloads.
+    pub fn picker_layout(&self) -> Option<crate::TabPickerLayout> {
+        self.is_stream_picker_active()
+            .then_some(if self.tab_picker_grid {
+                crate::TabPickerLayout::Grid
+            } else {
+                crate::TabPickerLayout::Bar
+            })
     }
 
     pub fn set_password_field(&mut self, is_password: bool) {
@@ -369,6 +384,9 @@ impl ZetaEngine {
         event: &KeyEvent,
         surrounding_before: Option<&str>,
     ) -> EngineAction {
+        if !self.is_stream_picker_active() {
+            self.tab_picker_grid = self.next_picker_grid;
+        }
         self.manual.pending = None;
         // Hard L0 privacy bypass for OS/toolkit-flagged password input fields:
         // never buffer keystrokes, never trigger L1/L2/semantic LLM, never touch memory.
@@ -4235,6 +4253,26 @@ mod tests {
     }
 
     #[test]
+    fn reloading_theme_holds_the_current_picker_layout_until_next_open() {
+        let mut engine = writing_engine(InputMode::StreamReplace);
+        let tab = KeyEvent::special(keysym::TAB, KeyModifiers::none());
+        engine.set_tab_picker_grid(true);
+        type_str(&mut engine, "nihao ");
+        engine.process_key(&tab, None);
+        assert_eq!(engine.picker_layout(), Some(crate::TabPickerLayout::Grid));
+        engine.set_tab_picker_grid(false);
+        assert_eq!(engine.picker_layout(), Some(crate::TabPickerLayout::Grid));
+        engine.process_key(
+            &KeyEvent::special(keysym::SPACE, KeyModifiers::none()),
+            None,
+        );
+        assert_eq!(engine.picker_layout(), None);
+        type_str(&mut engine, "nihao ");
+        engine.process_key(&tab, None);
+        assert_eq!(engine.picker_layout(), Some(crate::TabPickerLayout::Bar));
+    }
+
+    #[test]
     fn stream_tab_picker_grid_navigation_handles_partial_rows_and_multipage() {
         let make_engine_with_alts = |count: usize| -> ZetaEngine {
             let mut engine = ZetaEngine::new(
@@ -4277,6 +4315,8 @@ mod tests {
         // Case 1: Single page with 5 items (row 0: [0, 1, 2], row 1: [3, 4]).
         // Pressing Down from col 2 (idx 2) must descend to row 1's last item (idx 4), not stall at 2.
         let mut e5 = make_engine_with_alts(5);
+        // A theme reload should only affect the next picker.
+        e5.set_tab_picker_grid(false);
         e5.stream_picker_cursor = 2;
         let _ = e5.handle_stream_picker_key(&down);
         assert_eq!(e5.stream_picker_cursor, 4);

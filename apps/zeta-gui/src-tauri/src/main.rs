@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod themes;
+
 #[cfg(not(target_os = "linux"))]
 use tauri::Manager;
 #[cfg(not(target_os = "linux"))]
@@ -316,6 +318,16 @@ fn main() {
             probe_voice,
             open_voice_key_page,
             get_theme,
+            themes::theme_catalog,
+            themes::theme_open,
+            themes::theme_save,
+            themes::theme_apply,
+            themes::theme_delete,
+            themes::theme_import,
+            themes::theme_export,
+            themes::theme_preview,
+            themes::theme_thumbnail,
+            themes::theme_image,
             update_theme,
             apply_theme_preset,
             personal,

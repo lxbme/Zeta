@@ -93,10 +93,10 @@ fn main() -> Result<()> {
         println!("  daemon socket:               {}", socket_path.display());
         println!(
             "  popup theme:                 preset={} font='{}' {}pt radius={}px",
-            state.popup.theme.preset,
-            state.popup.theme.font_family,
-            state.popup.theme.font_size,
-            state.popup.theme.border_radius
+            state.popup.theme.snapshot.doc.base.preset,
+            state.popup.theme.snapshot.doc.base.font_family,
+            state.popup.theme.snapshot.doc.base.font_size,
+            state.popup.theme.snapshot.doc.base.border_radius
         );
         if state.seat.is_none()
             || state.compositor.is_none()
@@ -128,7 +128,7 @@ fn main() -> Result<()> {
     tracing::info!(
         session = %session_id,
         socket = %socket_path.display(),
-        theme = %state.popup.theme.preset,
+        theme = %state.popup.theme.snapshot.doc.base.preset,
         "zeta-wayland active (zwp_input_method_v2 + zero-polling push)"
     );
 
@@ -228,7 +228,7 @@ fn main() -> Result<()> {
 
         if last_theme_check.elapsed() >= Duration::from_secs(2) {
             last_theme_check = Instant::now();
-            let _ = state.popup.maybe_reload_theme();
+            state.refresh_popup_theme(&qh);
         }
     }
 

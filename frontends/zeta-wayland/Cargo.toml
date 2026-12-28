@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 zeta-capsule = { path = "../zeta-capsule" }
+zeta-theme = { path = "../../crates/zeta-theme" }
 zeta-linux = { path = "../../platforms/linux" }
 zeta-frontend = { path = "../../crates/zeta-frontend" }
 anyhow.workspace = true
