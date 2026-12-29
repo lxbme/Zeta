@@ -517,7 +517,8 @@ impl ZetaEngine {
         // 1. Post-commit Undo & Flip shortcut (default: Alt+Backspace) — works in BOTH modes
         if self.preedit.is_empty() && self.undo_flip_combo.matches(event) {
             if !self.stream_word.is_empty() {
-                self.invalidate_manual_edit();
+                // The previous commit is no longer immediately before the cursor.
+                self.last_commit = None;
             }
             self.stream_word.clear();
             self.stream_picker_active = false;
@@ -808,28 +809,8 @@ impl ZetaEngine {
                 if !self.stream_word.is_empty() {
                     return self.finalize_stream_word_on_boundary(None, surrounding_before);
                 }
+                self.record_trailing_separator(' ');
                 self.ctx.observe_passthrough_char(' ');
-                // Keep `last_commit` in sync if the user pressed a single Space right after a commit
-                // (e.g. `make<Space>` -> `马克` -> `Alt+BS` -> `make` -> `<Space>` -> `Alt+BS`),
-                // otherwise clear stale `last_commit` so delete_before_chars can never be off by 1!
-                if let Some(ref mut last) = self.last_commit {
-                    if last.trailing_punct.is_none()
-                        && last.timestamp.elapsed()
-                            <= Duration::from_millis(self.config.shortcuts.undo_window_ms)
-                    {
-                        last.committed_text.push(' ');
-                        last.trailing_punct = Some(' ');
-                        if let Some(tok) = self.semantic_window.back_mut() {
-                            if tok.raw_input.eq_ignore_ascii_case(&last.raw_input)
-                                && tok.trailing_punct.is_none()
-                            {
-                                tok.trailing_punct = Some(' ');
-                            }
-                        }
-                    } else {
-                        self.last_commit = None;
-                    }
-                }
                 return EngineAction::PassThrough {
                     mode_badge: self.mode_badge(),
                     llm_trigger: None,
@@ -892,7 +873,8 @@ impl ZetaEngine {
 
         // Code-expression openers immediately following an identifier (e.g. `print(`, `arr[`, `foo.`, `std::`):
         // keep the identifier untouched as English and let `ctx` enter `InlineCodePassThrough`!
-        if !self.stream_word.is_empty() && is_code_expr_opener(ch, &self.stream_word, &self.candidates)
+        if !self.stream_word.is_empty()
+            && is_code_expr_opener(ch, &self.stream_word, &self.candidates, &self.lexicon)
         {
             self.clear_active_composition();
             self.last_commit = None;
@@ -1659,7 +1641,7 @@ impl ZetaEngine {
             // Phase 2.1 fix: code expression openers after an English/identifier preedit
             // (e.g. `print(` in chat mode!) commit raw ASCII + half-width `(` and seamlessly
             // transition `ctx` into `InlineCodePassThrough` so `"aaa")` never triggers Chinese!
-            if is_code_expr_opener(ch, &self.preedit, &self.candidates) {
+            if is_code_expr_opener(ch, &self.preedit, &self.candidates, &self.lexicon) {
                 let mut raw = self.preedit.clone();
                 raw.push(ch);
                 return self.commit_literal(raw, 0);
@@ -2597,6 +2579,27 @@ impl ZetaEngine {
         matched
     }
 
+    // A separator typed just after a commit is part of the suffix that
+    // Tab and Undo & Flip replace, just as when it committed the word.
+    fn record_trailing_separator(&mut self, ch: char) {
+        let Some(last) = &mut self.last_commit else { return };
+        if last.trailing_punct.is_some()
+            || last.timestamp.elapsed() > Duration::from_millis(self.config.shortcuts.undo_window_ms)
+            || !self.ctx.line_buf.current_line().ends_with(&last.committed_text)
+        {
+            self.last_commit = None;
+            return;
+        }
+        last.committed_text.push(ch);
+        last.trailing_punct = Some(ch);
+        if let Some(tok) = self.semantic_window.back_mut()
+            && tok.raw_input.eq_ignore_ascii_case(&last.raw_input)
+            && tok.trailing_punct.is_none()
+        {
+            tok.trailing_punct = Some(ch);
+        }
+    }
+
     fn handle_idle_punctuation(&mut self, ch: char) -> EngineAction {
         self.invalidate_manual_edit();
         // Escape hatch: deleting an auto-adapted full-width punctuation (`。`) and retyping `.`
@@ -2668,6 +2671,9 @@ impl ZetaEngine {
             };
         }
 
+        if ch == '/' {
+            self.record_trailing_separator(ch);
+        }
         if matches!(ch, '.' | ':' | '/' | '\\' | '_' | '-') {
             self.last_commit_was_chinese = false;
         }
@@ -2798,7 +2804,12 @@ fn slice_candidate_page(
 
 /// Checks if `ch` opens an inline code expression immediately after `word`
 /// (e.g. `print(`, `arr[`, `foo.`, `std:`, `path/`).
-fn is_code_expr_opener(ch: char, word: &str, candidates: &[Candidate]) -> bool {
+fn is_code_expr_opener(
+    ch: char,
+    word: &str,
+    candidates: &[Candidate],
+    lexicon: &EnglishLexicon,
+) -> bool {
     if matches!(ch, '@' | '+') {
         return true;
     }
@@ -2826,7 +2837,18 @@ fn is_code_expr_opener(ch: char, word: &str, candidates: &[Candidate]) -> bool {
             // `print(`, `foo(`, `arr[` -> identifier-like ASCII token followed by `(` / `[`
             top_is_english || word.contains('_') || word.bytes().any(|b| b.is_ascii_uppercase())
         }
-        '/' | '\\' => true,
+        // Only unambiguous full pinyin can commit on '/'. Rime has Chinese
+        // choices even for initials (src/), English (he/she) and bin/.
+        '/' => {
+            word.len() < 2
+                || word == "bin"
+                || lexicon.contains(word)
+                || !word
+                    .split('\'')
+                    .all(crate::lexicon::is_valid_full_pinyin_sequence)
+                || candidates.first().is_none_or(|c| c.lang != CandidateLang::Chinese)
+        }
+        '\\' => true,
         '"' => top_is_english,
         _ => false,
     }
@@ -2879,7 +2901,7 @@ fn is_context_mutating_chord(event: &KeyEvent) -> bool {
 }
 
 fn is_sentence_boundary_punct(ch: char) -> bool {
-    matches!(ch, ',' | '.' | '?' | '!' | ';' | ':')
+    matches!(ch, ',' | '.' | '?' | '!' | ';' | ':' | '/')
 }
 
 fn fullwidth_to_ascii_punct(ch: char) -> char {
@@ -2995,6 +3017,57 @@ mod tests {
     }
 
     #[test]
+    fn slash_after_committed_chinese_keeps_composing() {
+        for mode in [InputMode::StreamReplace, InputMode::PreeditPopup] {
+            let mut e = writing_engine(mode);
+            assert_eq!(
+                type_str(&mut e, "zhongwen /yingwen /ceshi."),
+                "中文/英文/测试。",
+                "{mode:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn slash_can_separate_uncommitted_pinyin_words() {
+        for mode in [InputMode::StreamReplace, InputMode::PreeditPopup] {
+            let mut e = writing_engine(mode);
+            assert_eq!(
+                type_str(&mut e, "zhongwen/yingwen "),
+                "中文/英文",
+                "{mode:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn slash_stays_with_the_word_during_undo() {
+        let undo = KeyEvent::special(
+            keysym::BACKSPACE,
+            KeyModifiers { alt: true, ..Default::default() },
+        );
+        for mode in [InputMode::StreamReplace, InputMode::PreeditPopup] {
+            let mut e = writing_engine(mode);
+            let field = type_str(&mut e, "nihao /");
+            assert!(matches!(
+                e.process_key(&undo, Some(&field)),
+                EngineAction::Commit { text, delete_before_chars: 3, .. } if text == "nihao/"
+            ));
+        }
+    }
+
+    #[test]
+    fn undo_does_not_replace_uncommitted_text_after_slash() {
+        let mut e = writing_engine(InputMode::StreamReplace);
+        let field = type_str(&mut e, "nihao/ceshi");
+        let undo = KeyEvent::special(
+            keysym::BACKSPACE,
+            KeyModifiers { alt: true, ..Default::default() },
+        );
+        assert!(matches!(e.process_key(&undo, Some(&field)), EngineAction::PassThrough { .. }));
+    }
+
+    #[test]
     fn literal_addresses_and_paths_end_at_whitespace() {
         for mode in [InputMode::StreamReplace, InputMode::PreeditPopup] {
             for address in [
@@ -3007,8 +3080,14 @@ mod tests {
                 "nihao.com",
                 "gmail.com/nihao?wo=dayin#nihao",
                 "http://nihao.cn/wo",
+                "/nihao",
                 "/home/wo/nihao.txt",
                 "../nihao/dayin",
+                "src/nihao",
+                "he/she",
+                "name/value",
+                "make/nihao",
+                "bin/nihao",
                 r"C:\Users\nihao\dayin.txt",
                 "wo+nihao@googlemail.com",
             ] {
