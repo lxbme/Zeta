@@ -23,7 +23,7 @@ for (const [name, saved, legacy, appearance] of [
     await expect(page.locator("#root")).toBeEmpty();
     expect(await page.evaluate(() => getComputedStyle(document.documentElement).colorScheme)).toBe(appearance);
     await expect(page.locator("body")).toHaveCSS("background-color",
-      appearance === "dark" ? "rgb(17, 17, 19)" : "rgb(255, 255, 255)");
+      appearance === "dark" ? "rgb(37, 37, 39)" : "rgb(247, 248, 250)");
   });
 }
 
@@ -78,8 +78,8 @@ test("a pending health check leaves settings and the lexicon usable", async ({ p
     });
   });
   await page.goto("http://zeta.test/");
-  await expect(page.getByText("librime · 1")).toBeVisible();
-  await expect(page.getByRole("button", { name: /词库与环境健康度/ })).toContainText("检测中");
+  await expect(page.getByRole("button", { name: "服务在线" })).toHaveAccessibleDescription(/librime · 1 个会话/);
+  await expect(page.getByRole("button", { name: "系统体检" })).toHaveAccessibleDescription(/检测中/);
   await page.getByRole("button", { name: "词库与记忆" }).click();
   await page.getByRole("tab", { name: /自定义热词/ }).click();
   await expect(page.locator("textarea")).toHaveValue("Zeta\n");
@@ -97,7 +97,7 @@ test("the dashboard and theme library load their scripts on first visit", async 
     if (request.resourceType() === "script") scripts.add(request.url());
   });
   await page.goto("http://zeta.test/");
-  await expect(page.getByText("键盘输入预设")).toBeVisible();
+  await expect(page.getByRole("heading", { name: "输入预设" })).toBeVisible();
   for (const [tab, content] of [["使用统计", "按键总数"], ["胶囊外观", "新建主题"]]) {
     const before = scripts.size;
     await page.getByRole("button", { name: tab, exact: true }).click();
@@ -108,7 +108,7 @@ test("the dashboard and theme library load their scripts on first visit", async 
 
 test("opening a lazy page keeps the current settings visible until it is ready", async ({ page }) => {
   await page.goto("http://zeta.test/");
-  const current = page.getByText("键盘输入预设");
+  const current = page.getByRole("heading", { name: "输入预设" });
   await expect(current).toBeVisible();
   let resume!: () => void;
   const pending = new Promise<void>(resolve => { resume = resolve; });

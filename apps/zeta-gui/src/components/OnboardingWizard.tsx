@@ -207,7 +207,7 @@ export function OnboardingWizard({
   const errText = isDark ? "text-red-400" : "text-red-600";
 
   return (
-    <div
+    <div role="dialog" aria-modal="true" aria-label="首次引导向导"
       className={`fixed inset-0 z-50 flex items-center justify-center p-4 backdrop-blur-sm transition-colors ${
         isDark ? "bg-black/75" : "bg-black/25"
       }`}

@@ -1,6 +1,6 @@
 /**
  * OKLCH surface derivation modeled on `pingdotgg/t3code` (`apps/web/src/themePalette.ts`).
- * Supports pure monochrome neutral (default crisp white / obsidian black) as well as
+ * Supports neutral surfaces as well as
  * soft accent-tinted palettes derived from Zeta's capsule accent color or preset hues.
  */
 
@@ -106,81 +106,13 @@ function relativeLuminance(rgb: Rgb): number {
   return 0.2126 * srgbToLinear(rgb.r) + 0.7152 * srgbToLinear(rgb.g) + 0.0722 * srgbToLinear(rgb.b);
 }
 
-function applyNeutralPalette(dark: boolean): void {
-  const root = document.documentElement.style;
-  if (!dark) {
-    root.setProperty("--background", "#ffffff");
-    root.setProperty("--foreground", "#141416");
-    root.setProperty("--card", "#fafafa");
-    root.setProperty("--card-foreground", "#141416");
-    root.setProperty("--popover", "#ffffff");
-    root.setProperty("--popover-foreground", "#141416");
-    root.setProperty("--primary", "#18181b");
-    root.setProperty("--primary-foreground", "#ffffff");
-    root.setProperty("--secondary", "#f2f2f4");
-    root.setProperty("--secondary-foreground", "#18181b");
-    root.setProperty("--muted", "#f4f4f6");
-    root.setProperty("--muted-foreground", "#66666e");
-    root.setProperty("--accent", "#ebebef");
-    root.setProperty("--accent-foreground", "#141416");
-    root.setProperty("--border", "#e2e2e6");
-    root.setProperty("--input", "#d4d4da");
-    root.setProperty("--ring", "#18181b");
-    root.setProperty("--sidebar", "#f5f5f7");
-    root.setProperty("--sidebar-foreground", "#141416");
-    root.setProperty("--sidebar-muted-foreground", "#5e5e66");
-    root.setProperty("--sidebar-control-surface", "#ebebef");
-    root.setProperty("--sidebar-row-hover", "#ececf0");
-    root.setProperty("--sidebar-row-active", "#e4e4e9");
-    root.setProperty("--sidebar-row-selected", "#e6e6eb");
-    root.setProperty("--sidebar-border", "#e5e5ea");
-    root.setProperty("--surface-subtle", "#f4f4f6");
-    root.setProperty("--surface-hover", "#ececf0");
-    root.setProperty("--surface-active", "#e6e6eb");
-    root.setProperty("--switch-off", "#d4d4da");
-  } else {
-    root.setProperty("--background", "#111113");
-    root.setProperty("--foreground", "#f1f1f3");
-    root.setProperty("--card", "#18181b");
-    root.setProperty("--card-foreground", "#f1f1f3");
-    root.setProperty("--popover", "#1d1d21");
-    root.setProperty("--popover-foreground", "#f1f1f3");
-    root.setProperty("--primary", "#f4f4f6");
-    root.setProperty("--primary-foreground", "#111113");
-    root.setProperty("--secondary", "#222226");
-    root.setProperty("--secondary-foreground", "#f1f1f3");
-    root.setProperty("--muted", "#1c1c20");
-    root.setProperty("--muted-foreground", "#9898a2");
-    root.setProperty("--accent", "#28282d");
-    root.setProperty("--accent-foreground", "#f4f4f6");
-    root.setProperty("--border", "#2c2c32");
-    root.setProperty("--input", "#3a3a42");
-    root.setProperty("--ring", "#d4d4d8");
-    root.setProperty("--sidebar", "#161618");
-    root.setProperty("--sidebar-foreground", "#f1f1f3");
-    root.setProperty("--sidebar-muted-foreground", "#9898a2");
-    root.setProperty("--sidebar-control-surface", "#222226");
-    root.setProperty("--sidebar-row-hover", "#202024");
-    root.setProperty("--sidebar-row-active", "#28282d");
-    root.setProperty("--sidebar-row-selected", "#2a2a30");
-    root.setProperty("--sidebar-border", "#27272c");
-    root.setProperty("--surface-subtle", "#1c1c20");
-    root.setProperty("--surface-hover", "#202024");
-    root.setProperty("--surface-active", "#2a2a30");
-    root.setProperty("--switch-off", "#3a3a42");
-  }
-}
-
 export function applyT3Palette(
   accentHex: string,
   appearance: "light" | "dark",
   tintMode: PanelTintMode = "neutral"
-): void {
+): (() => void) | undefined {
   const dark = appearance === "dark";
-  if (tintMode === "neutral") {
-    applyNeutralPalette(dark);
-    return;
-  }
+  if (tintMode === "neutral") return;
 
   const accentRgb = parseHexRgb(accentHex, { r: 80, g: 133, b: 251 });
   const accent = rgbToOklch(accentRgb);
@@ -238,33 +170,39 @@ export function applyT3Palette(
   const primaryFg = relativeLuminance(primaryRgb) > 0.36 ? "#141516" : "#ffffff";
 
   const root = document.documentElement.style;
-  root.setProperty("--background", toCss(canvas));
-  root.setProperty("--foreground", toCss(foreground));
-  root.setProperty("--card", toCss(card));
-  root.setProperty("--card-foreground", toCss(foreground));
-  root.setProperty("--popover", toCss(popover));
-  root.setProperty("--popover-foreground", toCss(foreground));
-  root.setProperty("--primary", toHex(primaryRgb));
-  root.setProperty("--primary-foreground", primaryFg);
-  root.setProperty("--secondary", toCss(secondary));
-  root.setProperty("--secondary-foreground", toCss(foreground));
-  root.setProperty("--muted", toCss(muted));
-  root.setProperty("--muted-foreground", toCss(mutedForeground));
-  root.setProperty("--accent", toCss(sidebarRowSelected));
-  root.setProperty("--accent-foreground", toCss(foreground));
-  root.setProperty("--border", toCss(border));
-  root.setProperty("--input", toCss(input));
-  root.setProperty("--ring", toHex(primaryRgb));
-  root.setProperty("--sidebar", toCss(sidebar));
-  root.setProperty("--sidebar-foreground", toCss(foreground));
-  root.setProperty("--sidebar-muted-foreground", toCss(sidebarMutedForeground));
-  root.setProperty("--sidebar-control-surface", toCss(sidebarControl));
-  root.setProperty("--sidebar-row-hover", toCss(sidebarRowHover));
-  root.setProperty("--sidebar-row-active", toCss(sidebarRowActive));
-  root.setProperty("--sidebar-row-selected", toCss(sidebarRowSelected));
-  root.setProperty("--sidebar-border", toCss(sidebarBorder));
-  root.setProperty("--surface-subtle", toCss(muted));
-  root.setProperty("--surface-hover", toCss(sidebarRowHover));
-  root.setProperty("--surface-active", toCss(sidebarRowSelected));
-  root.setProperty("--switch-off", toCss(input));
+  const overrides = {
+    "--background": toCss(canvas),
+    "--foreground": toCss(foreground),
+    "--card": toCss(card),
+    "--card-foreground": toCss(foreground),
+    "--popover": toCss(popover),
+    "--popover-foreground": toCss(foreground),
+    "--primary": toHex(primaryRgb),
+    "--primary-foreground": primaryFg,
+    "--secondary": toCss(secondary),
+    "--secondary-foreground": toCss(foreground),
+    "--muted": toCss(muted),
+    "--muted-foreground": toCss(mutedForeground),
+    "--accent": toCss(sidebarRowSelected),
+    "--accent-foreground": toCss(foreground),
+    "--border": toCss(border),
+    "--input": toCss(input),
+    "--ring": toHex(primaryRgb),
+    "--sidebar": toCss(sidebar),
+    "--sidebar-foreground": toCss(foreground),
+    "--sidebar-muted-foreground": toCss(sidebarMutedForeground),
+    "--sidebar-control-surface": toCss(sidebarControl),
+    "--sidebar-row-hover": toCss(sidebarRowHover),
+    "--sidebar-row-active": toCss(sidebarRowActive),
+    "--sidebar-row-selected": toCss(sidebarRowSelected),
+    "--sidebar-border": toCss(sidebarBorder),
+    "--surface-subtle": toCss(muted),
+    "--surface-hover": toCss(sidebarRowHover),
+    "--surface-active": toCss(sidebarRowSelected),
+    "--switch-off": toCss(input),
+  };
+  for (const [name, value] of Object.entries(overrides)) root.setProperty(name, value);
+  return () => {
+    for (const name of Object.keys(overrides)) root.removeProperty(name);
+  };
 }

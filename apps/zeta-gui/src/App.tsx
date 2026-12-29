@@ -1,26 +1,8 @@
 import { assetTaskRunning } from "./assetTask";
 import { lazy, Suspense, useCallback, useDeferredValue, useEffect, useLayoutEffect, useRef, useState } from "react";
-import {
-  Activity,
-  AlertCircle,
-  BookOpen,
-  CheckCircle2,
-  Cpu,
-  HeartPulse,
-  Mic,
-  Monitor,
-  Moon,
-  Palette,
-  RefreshCw,
-  RotateCcw,
-  Search,
-  SlidersHorizontal,
-  Sparkles,
-  Sun,
-  X,
-} from "lucide-react";
-import lockupInk from "../../../brand/logos/lockup-ink.svg";
-import lockupWhite from "../../../brand/logos/lockup-white.svg";
+import { AlertCircle, CheckCircle2, FileCog, RefreshCw, RotateCcw } from "lucide-react";
+import { PanelSidebar, pageTitle, type NavKey } from "./components/PanelSidebar";
+import "./control-center.css";
 import { api, THEME_PRESETS } from "./api";
 import {
   applyT3Palette,
@@ -32,6 +14,7 @@ import { OnboardingWizard } from "./components/OnboardingWizard";
 import { PanelThemeView } from "./components/PanelThemeView";
 import { QuickSetupView } from "./components/QuickSetupView";
 import type { ThemeNavigation } from "./theme/ThemeLibrary";
+import { PanelSurface } from "./components/ui/PanelSurface";
 import { Button } from "./components/ui/button";
 import type {
   AssetInstallKind,
@@ -40,7 +23,6 @@ import type {
   DaemonStatus,
   DoctorReport,
   DownloadMirror,
-  InputMode,
   LlmProfileUpsert,
   LocalBackendMode,
   MemoryEntryDto,
@@ -48,7 +30,6 @@ import type {
   ProfileProbeResult,
   RuntimeBackend,
   RuntimeConfigPatch,
-  SemanticApplyMode,
   StatsSnapshot,
   ThemeConfig,
 } from "./types";
@@ -60,92 +41,6 @@ const TelemetryDashboard = lazy(() =>
   import("./components/TelemetryDashboard").then(m => ({ default: m.TelemetryDashboard }))
 );
 const ThemeLibrary = lazy(() => import("./theme/ThemeLibrary").then(m => ({ default: m.ThemeLibrary })));
-
-type NavKey =
-  | "setup"
-  | "voice"
-  | "models"
-  | "theme"
-  | "panel-theme"
-  | "memory"
-  | "telemetry"
-  | "diagnostics";
-
-interface NavItem {
-  key: NavKey;
-  group: "settings" | "monitor";
-  label: string;
-  title: string;
-  subtitle: string;
-  icon: typeof Activity;
-}
-
-const NAV_ITEMS: NavItem[] = [
-  {
-    key: "setup",
-    group: "settings",
-    label: "常规与输入",
-    title: "常规与输入",
-    subtitle: "输入方式、语境纠错与常用快捷键",
-    icon: SlidersHorizontal,
-  },
-  {
-    key: "voice",
-    group: "settings",
-    label: "语音输入",
-    title: "语音输入",
-    subtitle: "录音快捷键 阿里云百炼 Qwen 豆包语音 OpenRouter 本地识别",
-    icon: Mic,
-  },
-  {
-    key: "models",
-    group: "settings",
-    label: "AI 模型",
-    title: "AI 模型与推理引擎",
-    subtitle: "模型节点 Endpoint API Key L2 实时选词 L3 语境纠错",
-    icon: Cpu,
-  },
-  {
-    key: "theme",
-    group: "settings",
-    label: "胶囊外观",
-    title: "悬浮胶囊外观",
-    subtitle: "主题库 立绘 候选条 场景 配色 字号 圆角 导入 导出",
-    icon: Palette,
-  },
-  {
-    key: "panel-theme",
-    group: "settings",
-    label: "面板主题",
-    title: "控制面板主题",
-    subtitle: "设置控制中心明暗模式与表面着色风格",
-    icon: Monitor,
-  },
-  {
-    key: "memory",
-    group: "settings",
-    label: "词库与记忆",
-    title: "词库与纠错记忆",
-    subtitle: "分别管理个人词库、纠错偏好与自定义热词",
-    icon: BookOpen,
-  },
-  {
-    key: "telemetry",
-    group: "monitor",
-    label: "使用统计",
-    title: "使用统计与性能",
-    subtitle: "本地零明文统计 · 按键路由、响应延迟、语义采纳率与配额",
-    icon: Activity,
-  },
-  {
-    key: "diagnostics",
-    group: "monitor",
-    label: "系统体检",
-    title: "系统体检",
-    subtitle: "检查拼音引擎、语言模型与窗口感知状态",
-    icon: HeartPulse,
-  },
-];
 
 export function App() {
   const [panelTheme, setPanelTheme] = useState<PanelThemeSettings>(() => {
@@ -175,8 +70,6 @@ export function App() {
   const [targetNav, setNav] = useState<NavKey>("setup");
   // Keep the current page painted until the requested module is ready.
   const nav = useDeferredValue(targetNav);
-  const [navQuery, setNavQuery] = useState("");
-  const searchInputRef = useRef<HTMLInputElement>(null);
   const [status, setStatus] = useState<DaemonStatus | null>(null);
   const [config, setConfig] = useState<ConfigSummary | null>(null);
   const [stats, setStats] = useState<StatsSnapshot | null>(null);
@@ -285,32 +178,13 @@ export function App() {
       panelTheme.tintMode === "custom"
         ? panelTheme.customTintColor
         : theme.accent_color || "#5085fb";
-    applyT3Palette(tintSource, panelTheme.appearance, panelTheme.tintMode);
     try {
       window.localStorage.setItem("zeta-gui-panel-theme", JSON.stringify(panelTheme));
     } catch {
       // Ignore storage errors in restricted contexts
     }
+    return applyT3Palette(tintSource, panelTheme.appearance, panelTheme.tintMode);
   }, [panelTheme, theme.accent_color]);
-
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.isComposing) return;
-      if (event.key !== "/" || event.metaKey || event.ctrlKey || event.altKey) return;
-      const target = event.target as HTMLElement | null;
-      if (
-        target &&
-        (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable)
-      ) {
-        return;
-      }
-      event.preventDefault();
-      searchInputRef.current?.focus();
-      searchInputRef.current?.select();
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
 
   useEffect(() => {
     void refreshCore();
@@ -449,66 +323,6 @@ export function App() {
     }
   };
 
-  const handleModeChange = async (mode: InputMode) => {
-    try {
-      await api.updateRuntimeConfig({ input_mode: mode }, true);
-      await refreshCore();
-      flash(mode === "stream_replace" ? "已切换为流式替换" : "已切换为传统弹窗");
-    } catch (e) {
-      flash(`切换失败: ${String(e)}`, "error");
-    }
-  };
-
-  const handleSemanticChange = async (mode: "off" | SemanticApplyMode) => {
-    try {
-      if (mode === "off") {
-        await api.updateRuntimeConfig({ semantic_enabled: false }, true);
-      } else {
-        await api.updateRuntimeConfig(
-          { semantic_enabled: true, semantic_apply_mode: mode },
-          true
-        );
-      }
-      await refreshCore();
-      flash("语境纠错策略已更新");
-    } catch (e) {
-      flash(`更新失败: ${String(e)}`, "error");
-    }
-  };
-
-  const handleSemanticProfileChange = async (profile: string) => {
-    try {
-      await api.updateRuntimeConfig({ semantic_profile: profile }, true);
-      await refreshCore();
-      flash(`已切换语境模型：${profile}`);
-    } catch (e) {
-      flash(`切换失败: ${String(e)}`, "error");
-    }
-  };
-
-  const handleApplyPresetBundle = async (
-    inputMode: InputMode,
-    semanticMode: "off" | SemanticApplyMode,
-    label: string
-  ) => {
-    try {
-      await api.updateRuntimeConfig(
-        semanticMode === "off"
-          ? { input_mode: inputMode, semantic_enabled: false }
-          : {
-              input_mode: inputMode,
-              semantic_enabled: true,
-              semantic_apply_mode: semanticMode,
-            },
-        true
-      );
-      await refreshCore();
-      flash(`已应用「${label}」预设`);
-    } catch (e) {
-      flash(`应用失败: ${String(e)}`, "error");
-    }
-  };
-
   const handleResetStats = async () => {
     try {
       await api.resetStats();
@@ -636,198 +450,44 @@ export function App() {
 
   const connecting = !status && !daemonError;
   const wordsDirty = wordsContent !== savedWordsContent;
-  const activeNav = NAV_ITEMS.find((n) => n.key === nav)!;
-  const q = navQuery.trim().toLowerCase();
-  const matchesNav = (item: NavItem) =>
-    !q ||
-    item.label.toLowerCase().includes(q) ||
-    item.title.toLowerCase().includes(q) ||
-    item.subtitle.toLowerCase().includes(q);
-  const settingsItems = NAV_ITEMS.filter((n) => n.group === "settings" && matchesNav(n));
-  const monitorItems = NAV_ITEMS.filter((n) => n.group === "monitor" && matchesNav(n));
+  const toggleAppearance = () => setPanelTheme(prev => ({
+    ...prev, appearance: prev.appearance === "dark" ? "light" : "dark",
+  }));
 
-  const renderNavItem = ({ key, label, icon: Icon }: NavItem) => {
-    const active = nav === key;
-    const showDot =
-      (key === "theme" && themeDirty) ||
-      (key === "memory" && wordsDirty) ||
-      (key === "diagnostics" && doctor && !doctor.ok);
-
-    return (
-      <button
-        key={key}
-        type="button"
-        data-active={active}
-        onClick={() => {
+  return (
+    <div className="control-center relative flex h-screen w-screen overflow-hidden bg-background text-foreground select-none"
+      data-tint={panelTheme.tintMode}>
+      <PanelSidebar
+        current={nav}
+        dark={panelTheme.appearance === "dark"}
+        themeDirty={themeDirty}
+        wordsDirty={wordsDirty}
+        status={status}
+        connecting={connecting}
+        checking={checking}
+        doctor={doctor}
+        onNavigate={key => {
           if (key === targetNav) return;
           if (themeNavigation.current) themeNavigation.current.leave(() => setNav(key));
           else setNav(key);
         }}
-        className={`flex h-9 w-full items-center justify-between gap-2.5 rounded-lg px-3 py-2 text-left text-[13.5px] font-medium transition-colors cursor-pointer ${
-          active
-            ? "bg-sidebar-row-selected text-sidebar-foreground"
-            : "text-sidebar-muted-foreground/90 hover:bg-sidebar-row-hover hover:text-sidebar-foreground active:bg-sidebar-row-active"
-        }`}
-      >
-        <span className="flex items-center gap-2.5 min-w-0">
-          <Icon
-            className={`size-4 shrink-0 ${
-              active ? "text-sidebar-foreground" : "text-[var(--sidebar-icon-color)]"
-            }`}
-          />
-          <span className="truncate">{label}</span>
-        </span>
-        {showDot && (
-          <span
-            className={`size-1.5 shrink-0 rounded-full ${
-              key === "diagnostics" ? "bg-amber-500" : "bg-primary"
-            }`}
-          />
-        )}
-      </button>
-    );
-  };
-
-  return (
-    <div className="relative flex h-screen w-screen overflow-hidden bg-background text-foreground select-none">
-      {/* Spacious T3 Code Sidebar */}
-      <aside className="flex w-[244px] shrink-0 flex-col border-r border-sidebar-border bg-sidebar">
-        <div className="flex h-13 shrink-0 items-center justify-between gap-2 px-4">
-          <img
-            src={panelTheme.appearance === "dark" ? lockupWhite : lockupInk}
-            width={105}
-            height={28}
-            alt="Zeta"
-            draggable={false}
-          />
-          <span className="shrink-0 rounded-md border border-sidebar-border bg-sidebar-control-surface/80 px-1.5 py-0.5 font-mono text-[10.5px] font-medium leading-none text-sidebar-muted-foreground tabular-nums">
-            v0.3.2
-          </span>
-        </div>
-
-        {/* Sidebar Search Input with `/` Kbd */}
-        <div className="px-3 pb-2">
-          <div className="flex h-9 items-center gap-2.5 rounded-lg px-3 text-sidebar-muted-foreground focus-within:bg-sidebar-row-hover">
-            <Search className="size-4 shrink-0 text-[var(--sidebar-icon-color)]" />
-            <input
-              ref={searchInputRef}
-              type="text"
-              value={navQuery}
-              onChange={(e) => setNavQuery(e.target.value)}
-              placeholder="搜索设置"
-              aria-label="搜索设置"
-              className="min-w-0 flex-1 bg-transparent text-[13.5px] font-medium text-sidebar-foreground placeholder:text-sidebar-muted-foreground focus:outline-none"
-            />
-            {navQuery ? (
-              <button
-                type="button"
-                onClick={() => {
-                  setNavQuery("");
-                  searchInputRef.current?.focus();
-                }}
-                className="inline-flex size-5 items-center justify-center rounded text-sidebar-muted-foreground hover:text-sidebar-foreground cursor-pointer"
-                aria-label="清除搜索"
-              >
-                <X className="size-3.5" />
-              </button>
-            ) : (
-              <span className="kbd-cap">/</span>
-            )}
-          </div>
-        </div>
-
-        {/* Navigation Groups */}
-        <nav className="flex-1 overflow-y-auto px-3 py-2.5 flex flex-col gap-6">
-          {settingsItems.length > 0 && (
-            <div className="flex flex-col gap-1">{settingsItems.map(renderNavItem)}</div>
-          )}
-
-          {monitorItems.length > 0 && (
-            <div className="flex flex-col gap-1.5">
-              <h3 className="px-3 text-xs font-medium text-sidebar-muted-foreground/80">
-                监控与诊断
-              </h3>
-              <div className="flex flex-col gap-1">{monitorItems.map(renderNavItem)}</div>
-            </div>
-          )}
-
-          {settingsItems.length === 0 && monitorItems.length === 0 && (
-            <p className="px-3 py-8 text-center text-xs text-sidebar-muted-foreground">
-              未找到匹配项
-            </p>
-          )}
-        </nav>
-
-        {/* Relaxed Footer with Daemon Status & Quick Actions */}
-        <div className="flex items-center justify-between gap-2 border-t border-sidebar-border/60 px-4 py-3">
-          <span className="flex items-center gap-2 text-xs text-sidebar-muted-foreground min-w-0">
-            <span
-              className={`size-1.5 shrink-0 rounded-full ${
-                connecting ? "bg-muted-foreground" : status ? "bg-emerald-500" : "bg-red-500"
-              }`}
-            />
-            <span className="truncate font-mono text-[11.5px]">
-              {status ? `${status.pinyin_engine} · ${status.active_sessions}` : connecting ? "连接中…" : "服务离线"}
-            </span>
-          </span>
-
-          <div className="flex items-center gap-1 shrink-0">
-            <button
-              type="button"
-              onClick={() => setShowOnboarding(true)}
-              title="首次引导向导"
-              className="inline-flex size-7.5 items-center justify-center rounded-lg text-sidebar-muted-foreground hover:bg-sidebar-row-hover hover:text-sidebar-foreground transition-colors cursor-pointer"
-            >
-              <Sparkles className="size-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={() =>
-                setPanelTheme((prev) => ({
-                  ...prev,
-                  appearance: prev.appearance === "dark" ? "light" : "dark",
-                }))
-              }
-              title={panelTheme.appearance === "dark" ? "切换浅色主题" : "切换深色主题"}
-              className="inline-flex size-7.5 items-center justify-center rounded-lg text-sidebar-muted-foreground hover:bg-sidebar-row-hover hover:text-sidebar-foreground transition-colors cursor-pointer"
-            >
-              {panelTheme.appearance === "dark" ? (
-                <Sun className="size-3.5" />
-              ) : (
-                <Moon className="size-3.5" />
-              )}
-            </button>
-          </div>
-        </div>
-      </aside>
-
-      {/* Main Content (`_chat.settings.tsx:162-179`) */}
+        onWelcome={() => setShowOnboarding(true)}
+        onAppearance={toggleAppearance}
+      />
       <main aria-busy={targetNav !== nav} className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background">
-        <header className="flex h-12 shrink-0 items-center gap-3 border-b border-border/60 ps-5 pe-3">
-          <nav aria-label="设置面包屑" className="flex items-center gap-2 text-sm min-w-0">
-            <span className="text-muted-foreground">
-              {activeNav.group === "settings" ? "设置" : "监控"}
-            </span>
-            <span className="text-muted-foreground/50">/</span>
-            <h1 className="font-medium text-foreground truncate">{activeNav.label}</h1>
-          </nav>
-
-          <div className="ms-auto flex shrink-0 items-center gap-1">
-            <Button size="xs" variant="ghost" onClick={handleReload}>
-              <RefreshCw className="size-3.5" />
-              热重载配置
+        <header className="panel-toolbar">
+          <h1>{pageTitle(nav)}</h1>
+          <button type="button" className="panel-control" title={config?.config_path} onClick={handleReload}>
+            <PanelSurface outlined /><FileCog size={16} />重新加载配置
+          </button>
+          <button type="button" className="panel-icon" title="刷新" disabled={refreshing} onClick={refreshCore}>
+            <PanelSurface /><RefreshCw className={refreshing ? "animate-spin" : undefined} />
+          </button>
+          {nav === "telemetry" && (
+            <Button size="xs" variant="outline" onClick={handleResetStats}>
+              <RotateCcw className="size-3" />重置计数
             </Button>
-            <Button size="xs" variant="ghost" onClick={refreshCore} disabled={refreshing}>
-              <RotateCcw className={`size-3.5 ${refreshing ? "animate-spin" : ""}`} />
-              刷新
-            </Button>
-            {nav === "telemetry" && (
-              <Button size="xs" variant="outline" onClick={handleResetStats}>
-                <RotateCcw className="size-3" />
-                重置计数
-              </Button>
-            )}
-          </div>
+          )}
         </header>
 
         {daemonError && (
@@ -843,19 +503,15 @@ export function App() {
         )}
 
         <Suspense fallback={<p role="status" className="px-7 py-6 text-muted-foreground">加载中…</p>}>
-          <div className="flex-1 overflow-y-auto">
+          <div key={nav} className="flex-1 overflow-y-auto">
             {nav === "setup" && (
               <QuickSetupView
+                dark={panelTheme.appearance === "dark"}
                 status={status}
                 config={config}
                 models={models}
-                doctor={doctor}
-                checking={checking || connecting}
-                onModeChange={handleModeChange}
-                onSemanticChange={handleSemanticChange}
-                onSemanticProfileChange={handleSemanticProfileChange}
-                onApplyPresetBundle={handleApplyPresetBundle}
-                onNavigate={setNav}
+                onUpdate={handleUpdateRuntime}
+                onManageModels={() => setNav("models")}
               />
             )}
             {nav === "voice" && config?.voice && (
@@ -930,12 +586,7 @@ export function App() {
           mirror={mirror}
           onMirrorChange={setMirror}
           appearance={panelTheme.appearance}
-          onToggleAppearance={() =>
-            setPanelTheme((prev) => ({
-              ...prev,
-              appearance: prev.appearance === "dark" ? "light" : "dark",
-            }))
-          }
+          onToggleAppearance={toggleAppearance}
           onInstallRimeDict={handleInstallRimeDict}
           onInstallLlamaRuntime={handleInstallLlamaRuntime}
           onDownloadModel={handleDownloadModel}
@@ -949,8 +600,8 @@ export function App() {
 
       {/* Subtle Floating Toast */}
       {toast && (
-        <div
-          className={`fixed bottom-4 right-5 z-50 flex items-center gap-2 rounded-[8px] border px-3 py-2 text-[12px] shadow-xl ${
+        <div role={toast.tone === "error" ? "alert" : "status"}
+          className={`pointer-events-none fixed bottom-4 right-5 z-50 flex items-center gap-2 rounded-[8px] border px-3 py-2 text-[12px] shadow-xl ${
             toast.tone === "error"
               ? "border-red-500/30 bg-[#221416] text-red-200"
               : "border-white/[0.12] bg-[#1c1c20] text-[#ececee]"
