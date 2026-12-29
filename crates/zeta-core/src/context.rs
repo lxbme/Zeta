@@ -779,6 +779,14 @@ fn terminal_line_in_message_quote(line: &str) -> bool {
 
 /// Only the ASCII suffix belongs to the literal in e.g. 网址是example.com.
 fn is_address_or_path(word: &str) -> bool {
+    // Keep composing after 中文/ and 中文/英文/. Check the earlier segments
+    // too, so a Han directory name in /home/文档/ does not end a path.
+    if let Some((left, raw)) = word.rsplit_once('/')
+        && raw.bytes().all(|b| b.is_ascii_alphabetic() || b == b'\'')
+        && left.split('/').all(|part| part.ends_with(is_han))
+    {
+        return false;
+    }
     let token = word.rsplit(|c: char| !c.is_ascii()).next().unwrap_or("");
     let host = token.split([':', '?', '#']).next().unwrap_or("");
     token.contains('@')
@@ -956,6 +964,16 @@ fn is_dot_code_or_filename(word: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slash_in_surrounding_text_distinguishes_alternatives_from_paths() {
+        for line in ["中文/", "中文/ying", "中文/英文/ceshi", "北京/xi'an"] {
+            assert!(!line_in_inline_code_expr(line), "{line}");
+        }
+        for line in ["/文档/ceshi", "src/文档/ceshi", "https://example.com/中文/ceshi"] {
+            assert!(line_in_inline_code_expr(line), "{line}");
+        }
+    }
 
     #[test]
     fn url_and_mail_prefixes_do_not_become_session_hotwords() {
