@@ -13,6 +13,8 @@
     "windows": [
       {
         "title": "Zeta 控制中心",
+        "visible": false,
+        "backgroundColor": "#111113",
         "width": 1060,
         "height": 720,
         "minWidth": 880,

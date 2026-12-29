@@ -15,6 +15,7 @@ interface Props {
   config: ConfigSummary | null;
   models: ModelsOverviewDto | null;
   doctor: DoctorReport | null;
+  checking: boolean;
   onModeChange: (mode: InputMode) => void;
   onSemanticChange: (mode: "off" | SemanticApplyMode) => void;
   onSemanticProfileChange: (profile: string) => void;
@@ -31,6 +32,7 @@ export function QuickSetupView({
   config,
   models,
   doctor,
+  checking,
   onModeChange,
   onSemanticChange,
   onSemanticProfileChange,
@@ -58,6 +60,13 @@ export function QuickSetupView({
 
   const okChecks = doctor?.checks.filter((c) => c.status === "ok").length ?? 0;
   const totalChecks = doctor?.checks.length ?? 0;
+  const health = checking
+    ? { label: "检测中…", color: "bg-muted-foreground" }
+    : !status
+      ? { label: "服务离线", color: "bg-red-400" }
+      : !doctor
+        ? { label: "暂无体检结果", color: "bg-muted-foreground" }
+        : { label: `${okChecks}/${totalChecks} 项正常`, color: doctor.ok ? "bg-emerald-400" : "bg-amber-400" };
 
   const activeLlmLabel =
     status?.llm_profile === "disabled"
@@ -221,20 +230,8 @@ export function QuickSetupView({
             </div>
             <div className="flex items-center gap-2 text-[12px] text-[#9a9aa4]">
               <span className="flex items-center gap-1.5">
-                <span
-                  className={`h-1.5 w-1.5 rounded-full ${
-                    !status
-                      ? "bg-red-400"
-                      : doctor?.ok !== false
-                        ? "bg-emerald-400"
-                        : "bg-amber-400"
-                  }`}
-                />
-                {!status
-                  ? "服务离线"
-                  : totalChecks > 0
-                    ? `${okChecks}/${totalChecks} 项正常`
-                    : "运行正常"}
+                <span className={`h-1.5 w-1.5 rounded-full ${health.color}`} />
+                {health.label}
               </span>
               <ChevronRight className="h-4 w-4 text-[#63636e]" />
             </div>

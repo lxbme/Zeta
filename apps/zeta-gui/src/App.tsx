@@ -1,5 +1,5 @@
 import { assetTaskRunning } from "./assetTask";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useDeferredValue, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   Activity,
   AlertCircle,
@@ -28,14 +28,10 @@ import {
   type PanelThemeSettings,
 } from "./lib/t3Palette";
 import { DiagnosticsView } from "./components/DiagnosticsView";
-import { MemoryView } from "./components/MemoryView";
-import { ModelsView } from "./components/ModelsView";
 import { OnboardingWizard } from "./components/OnboardingWizard";
 import { PanelThemeView } from "./components/PanelThemeView";
-import { VoiceView } from "./components/VoiceView";
 import { QuickSetupView } from "./components/QuickSetupView";
-import { TelemetryDashboard } from "./components/TelemetryDashboard";
-import { ThemeLibrary, type ThemeNavigation } from "./theme/ThemeLibrary";
+import type { ThemeNavigation } from "./theme/ThemeLibrary";
 import { Button } from "./components/ui/button";
 import type {
   AssetInstallKind,
@@ -56,6 +52,14 @@ import type {
   StatsSnapshot,
   ThemeConfig,
 } from "./types";
+
+const MemoryView = lazy(() => import("./components/MemoryView").then(m => ({ default: m.MemoryView })));
+const ModelsView = lazy(() => import("./components/ModelsView").then(m => ({ default: m.ModelsView })));
+const VoiceView = lazy(() => import("./components/VoiceView").then(m => ({ default: m.VoiceView })));
+const TelemetryDashboard = lazy(() =>
+  import("./components/TelemetryDashboard").then(m => ({ default: m.TelemetryDashboard }))
+);
+const ThemeLibrary = lazy(() => import("./theme/ThemeLibrary").then(m => ({ default: m.ThemeLibrary })));
 
 type NavKey =
   | "setup"
@@ -145,12 +149,14 @@ const NAV_ITEMS: NavItem[] = [
 
 export function App() {
   const [panelTheme, setPanelTheme] = useState<PanelThemeSettings>(() => {
+    // The document already resolved the saved or legacy appearance before first paint.
+    const appearance = document.documentElement.dataset.theme === "dark" ? "dark" : "light";
     try {
       const raw = window.localStorage.getItem("zeta-gui-panel-theme");
       if (raw) {
         const parsed = JSON.parse(raw) as Partial<PanelThemeSettings>;
         return {
-          appearance: parsed.appearance === "dark" ? "dark" : "light",
+          appearance,
           tintMode:
             parsed.tintMode === "accent" || parsed.tintMode === "custom"
               ? parsed.tintMode
@@ -161,16 +167,14 @@ export function App() {
               : DEFAULT_PANEL_THEME.customTintColor,
         };
       }
-      const legacy = window.localStorage.getItem("zeta-gui-ui-theme");
-      if (legacy === "dark" || legacy === "light") {
-        return { ...DEFAULT_PANEL_THEME, appearance: legacy };
-      }
     } catch {
       // Ignore storage errors
     }
-    return DEFAULT_PANEL_THEME;
+    return { ...DEFAULT_PANEL_THEME, appearance };
   });
-  const [nav, setNav] = useState<NavKey>("setup");
+  const [targetNav, setNav] = useState<NavKey>("setup");
+  // Keep the current page painted until the requested module is ready.
+  const nav = useDeferredValue(targetNav);
   const [navQuery, setNavQuery] = useState("");
   const searchInputRef = useRef<HTMLInputElement>(null);
   const [status, setStatus] = useState<DaemonStatus | null>(null);
@@ -186,6 +190,8 @@ export function App() {
   const [wordsContent, setWordsContent] = useState("");
   const [savedWordsContent, setSavedWordsContent] = useState("");
   const [doctor, setDoctor] = useState<DoctorReport | null>(null);
+  const [checking, setChecking] = useState(true);
+  const doctorRequest = useRef(0);
   const [assets, setAssets] = useState<AssetStatusDto | null>(null);
   const [showOnboarding, setShowOnboarding] = useState("__ZETA_ONBOARDING__" in window);
   const onboardingAutoChecked = useRef(showOnboarding);
@@ -206,15 +212,12 @@ export function App() {
   const refreshCore = useCallback(async () => {
     setRefreshing(true);
     try {
-      const [st, sp, md, cfg, ast] = await Promise.all([
+      const [st, md, cfg] = await Promise.all([
         api.getStatus(),
-        api.getStats(),
         api.getModels(),
         api.getConfig().catch(() => null),
-        api.getAssets().catch(() => null),
       ]);
       setStatus(st);
-      setStats(sp);
       setModels(md);
       if (cfg) {
         setConfig(cfg);
@@ -225,9 +228,12 @@ export function App() {
           }
         }
       }
-      if (ast) setAssets(ast);
       setMirror(md.mirror);
       setDaemonError(null);
+      await Promise.all([
+        api.getStats().then(setStats).catch(() => setStats(null)),
+        api.getAssets().then(setAssets).catch(() => {}),
+      ]);
     } catch (err) {
       setStatus(null);
       setDaemonError(String(err));
@@ -239,11 +245,10 @@ export function App() {
 
   const loadThemeAndLexicon = useCallback(async () => {
     try {
-      const [th, mem, [wp, wc], doc] = await Promise.all([
+      const [th, mem, [wp, wc]] = await Promise.all([
         api.getTheme(),
         api.listMemory(80).catch(() => null),
         api.getUserWords(),
-        api.getDoctor(),
       ]);
       setTheme(th);
       setLegacyUnavailable(mem === null);
@@ -251,13 +256,30 @@ export function App() {
       setWordsPath(wp);
       setWordsContent(wc);
       setSavedWordsContent(wc);
-      setDoctor(doc);
     } catch {
       // Non-fatal on initial load
     }
   }, []);
 
-  useEffect(() => {
+  const runDoctor = useCallback(async (manual = false) => {
+    // A hot reload may start a newer check while an earlier network probe is pending.
+    const request = ++doctorRequest.current;
+    setChecking(true);
+    try {
+      const report = await api.getDoctor();
+      if (request !== doctorRequest.current) return;
+      setDoctor(report);
+      if (manual) flash("系统体检完成");
+    } catch (e) {
+      if (request !== doctorRequest.current) return;
+      setDoctor(null);
+      if (manual) flash(`体检失败: ${String(e)}`, "error");
+    } finally {
+      if (request === doctorRequest.current) setChecking(false);
+    }
+  }, [flash]);
+
+  useLayoutEffect(() => {
     document.documentElement.dataset.theme = panelTheme.appearance;
     const tintSource =
       panelTheme.tintMode === "custom"
@@ -293,7 +315,8 @@ export function App() {
   useEffect(() => {
     void refreshCore();
     void loadThemeAndLexicon();
-  }, [refreshCore, loadThemeAndLexicon]);
+    void runDoctor();
+  }, [refreshCore, loadThemeAndLexicon, runDoctor]);
 
   const downloadingModel = models?.active_download?.status === "downloading"
     ? models.active_download.model_id : undefined;
@@ -499,6 +522,7 @@ export function App() {
   const handleReload = async () => {
     try {
       await api.reloadConfig();
+      void runDoctor();
       await Promise.all([refreshCore(), loadThemeAndLexicon()]);
       flash("配置与词库已热重载");
     } catch (e) {
@@ -610,18 +634,7 @@ export function App() {
     }
   };
 
-  const handleRunDoctor = async () => {
-    setRefreshing(true);
-    try {
-      setDoctor(await api.getDoctor());
-      flash("系统体检完成");
-    } catch (e) {
-      flash(`体检失败: ${String(e)}`, "error");
-    } finally {
-      setRefreshing(false);
-    }
-  };
-
+  const connecting = !status && !daemonError;
   const wordsDirty = wordsContent !== savedWordsContent;
   const activeNav = NAV_ITEMS.find((n) => n.key === nav)!;
   const q = navQuery.trim().toLowerCase();
@@ -646,7 +659,7 @@ export function App() {
         type="button"
         data-active={active}
         onClick={() => {
-          if (key === nav) return;
+          if (key === targetNav) return;
           if (themeNavigation.current) themeNavigation.current.leave(() => setNav(key));
           else setNav(key);
         }}
@@ -750,11 +763,11 @@ export function App() {
           <span className="flex items-center gap-2 text-xs text-sidebar-muted-foreground min-w-0">
             <span
               className={`size-1.5 shrink-0 rounded-full ${
-                status ? "bg-emerald-500" : "bg-red-500"
+                connecting ? "bg-muted-foreground" : status ? "bg-emerald-500" : "bg-red-500"
               }`}
             />
             <span className="truncate font-mono text-[11.5px]">
-              {status ? `${status.pinyin_engine} · ${status.active_sessions}` : "服务离线"}
+              {status ? `${status.pinyin_engine} · ${status.active_sessions}` : connecting ? "连接中…" : "服务离线"}
             </span>
           </span>
 
@@ -789,7 +802,7 @@ export function App() {
       </aside>
 
       {/* Main Content (`_chat.settings.tsx:162-179`) */}
-      <main className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background">
+      <main aria-busy={targetNav !== nav} className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background">
         <header className="flex h-12 shrink-0 items-center gap-3 border-b border-border/60 ps-5 pe-3">
           <nav aria-label="设置面包屑" className="flex items-center gap-2 text-sm min-w-0">
             <span className="text-muted-foreground">
@@ -829,80 +842,83 @@ export function App() {
           </div>
         )}
 
-        <div className="flex-1 overflow-y-auto">
-          {nav === "setup" && (
-            <QuickSetupView
-              status={status}
-              config={config}
-              models={models}
-              doctor={doctor}
-              onModeChange={handleModeChange}
-              onSemanticChange={handleSemanticChange}
-              onSemanticProfileChange={handleSemanticProfileChange}
-              onApplyPresetBundle={handleApplyPresetBundle}
-              onNavigate={setNav}
-            />
-          )}
-          {nav === "voice" && config?.voice && (
-            <VoiceView config={config.voice} credentials={config.voice_credentials} onSave={async patch => {
-              setConfig(await api.updateRuntimeConfig(patch, true));
-            }} />
-          )}
-          {nav === "models" && (
-            <ModelsView
-              models={models}
-              config={config}
-              assets={assets}
-              mirror={mirror}
-              onMirrorChange={setMirror}
-              onSelectBackend={handleSelectBackend}
-              onDownload={handleDownloadModel}
-              onInstallRuntime={handleInstallLlamaRuntime}
-              onUpdateRuntime={handleUpdateRuntime}
-              onUpsertProfile={handleUpsertProfile}
-              onDeleteProfile={handleDeleteProfile}
-              onProbeProfile={handleProbeProfile}
-            />
-          )}
-          {nav === "theme" && (
-            <ThemeLibrary
-              navigation={themeNavigation}
-              onApplied={setTheme}
-              onDirty={setThemeDirty}
-              notify={flash}
-            />
-          )}
-          {nav === "panel-theme" && (
-            <PanelThemeView
-              panelTheme={panelTheme}
-              capsuleAccentColor={theme.accent_color}
-              onChange={setPanelTheme}
-            />
-          )}
-          {nav === "memory" && (
-            <MemoryView
-              entries={memory}
-              legacyUnavailable={legacyUnavailable}
-              wordsPath={wordsPath}
-              wordsContent={wordsContent}
-              wordsDirty={wordsDirty}
-              savingWords={savingWords}
-              onWordsChange={setWordsContent}
-              onSaveWords={handleSaveWords}
-              onForget={handleForgetMemory}
-              onClearAll={handleClearMemory}
-            />
-          )}
-          {nav === "telemetry" && <TelemetryDashboard stats={stats} />}
-          {nav === "diagnostics" && (
-            <DiagnosticsView
-              report={doctor}
-              config={config}
-              loading={refreshing}
-              onRunDoctor={handleRunDoctor}
-            />
-          )}
-        </div>
+        <Suspense fallback={<p role="status" className="px-7 py-6 text-muted-foreground">加载中…</p>}>
+          <div className="flex-1 overflow-y-auto">
+            {nav === "setup" && (
+              <QuickSetupView
+                status={status}
+                config={config}
+                models={models}
+                doctor={doctor}
+                checking={checking || connecting}
+                onModeChange={handleModeChange}
+                onSemanticChange={handleSemanticChange}
+                onSemanticProfileChange={handleSemanticProfileChange}
+                onApplyPresetBundle={handleApplyPresetBundle}
+                onNavigate={setNav}
+              />
+            )}
+            {nav === "voice" && config?.voice && (
+              <VoiceView config={config.voice} credentials={config.voice_credentials} onSave={async patch => {
+                setConfig(await api.updateRuntimeConfig(patch, true));
+              }} />
+            )}
+            {nav === "models" && (
+              <ModelsView
+                models={models}
+                config={config}
+                assets={assets}
+                mirror={mirror}
+                onMirrorChange={setMirror}
+                onSelectBackend={handleSelectBackend}
+                onDownload={handleDownloadModel}
+                onInstallRuntime={handleInstallLlamaRuntime}
+                onUpdateRuntime={handleUpdateRuntime}
+                onUpsertProfile={handleUpsertProfile}
+                onDeleteProfile={handleDeleteProfile}
+                onProbeProfile={handleProbeProfile}
+              />
+            )}
+            {nav === "theme" && (
+              <ThemeLibrary
+                navigation={themeNavigation}
+                onApplied={setTheme}
+                onDirty={setThemeDirty}
+                notify={flash}
+              />
+            )}
+            {nav === "panel-theme" && (
+              <PanelThemeView
+                panelTheme={panelTheme}
+                capsuleAccentColor={theme.accent_color}
+                onChange={setPanelTheme}
+              />
+            )}
+            {nav === "memory" && (
+              <MemoryView
+                entries={memory}
+                legacyUnavailable={legacyUnavailable}
+                wordsPath={wordsPath}
+                wordsContent={wordsContent}
+                wordsDirty={wordsDirty}
+                savingWords={savingWords}
+                onWordsChange={setWordsContent}
+                onSaveWords={handleSaveWords}
+                onForget={handleForgetMemory}
+                onClearAll={handleClearMemory}
+              />
+            )}
+            {nav === "telemetry" && <TelemetryDashboard stats={stats} />}
+            {nav === "diagnostics" && (
+              <DiagnosticsView
+                report={doctor}
+                config={config}
+                loading={checking}
+                onRunDoctor={() => void runDoctor(true)}
+              />
+            )}
+          </div>
+        </Suspense>
       </main>
 
       {showOnboarding && (

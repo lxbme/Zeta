@@ -25,14 +25,34 @@ fn control() -> Result<ControlClient, String> {
         .map_err(|e| format!("config error: {e}"))
 }
 
+// Only the webview can read the saved appearance. Match the native surface
+// before showing it, without waiting for React or any daemon requests.
 #[tauri::command]
-fn get_status() -> Result<Status, String> {
-    control()?.get_status()
+fn show_panel(window: tauri::WebviewWindow, dark: bool) -> tauri::Result<()> {
+    if !dark {
+        let _ = window.set_background_color(Some((255, 255, 255).into()));
+    }
+    window.show()
+}
+
+// Startup reads use blocking IPC. A slow daemon or a network probe in the
+// health check must never keep the window thread from painting or closing.
+async fn read_control<T: Send + 'static>(
+    read: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(read)
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn get_stats() -> Result<zeta_types::StatsSnapshot, String> {
-    control()?.get_stats()
+async fn get_status() -> Result<Status, String> {
+    read_control(|| control()?.get_status()).await
+}
+
+#[tauri::command]
+async fn get_stats() -> Result<zeta_types::StatsSnapshot, String> {
+    read_control(|| control()?.get_stats()).await
 }
 
 #[tauri::command]
@@ -41,8 +61,8 @@ fn reset_stats() -> Result<(), String> {
 }
 
 #[tauri::command]
-fn get_doctor() -> Result<DoctorReport, String> {
-    control()?.get_doctor()
+async fn get_doctor() -> Result<DoctorReport, String> {
+    read_control(|| control()?.get_doctor()).await
 }
 
 #[tauri::command]
@@ -51,8 +71,8 @@ fn reload_config() -> Result<Reloaded, String> {
 }
 
 #[tauri::command]
-fn get_config() -> Result<ConfigSummary, String> {
-    control()?.get_config()
+async fn get_config() -> Result<ConfigSummary, String> {
+    read_control(|| control()?.get_config()).await
 }
 
 #[tauri::command]
@@ -64,8 +84,8 @@ fn update_runtime_config(
 }
 
 #[tauri::command]
-fn get_models() -> Result<ModelsOverviewDto, String> {
-    control()?.get_models()
+async fn get_models() -> Result<ModelsOverviewDto, String> {
+    read_control(|| control()?.get_models()).await
 }
 
 #[tauri::command]
@@ -132,10 +152,13 @@ fn probe_llm_profile(name: String) -> Result<ProfileProbeResult, String> {
 }
 
 #[tauri::command]
-fn get_theme() -> Result<ThemeConfig, String> {
-    control()
-        .and_then(|client| client.get_theme())
-        .or_else(|_| ThemeConfig::load_or_default(None).map_err(|e| e.to_string()))
+async fn get_theme() -> Result<ThemeConfig, String> {
+    read_control(|| {
+        control()
+            .and_then(|client| client.get_theme())
+            .or_else(|_| ThemeConfig::load_or_default(None).map_err(|e| e.to_string()))
+    })
+    .await
 }
 
 #[tauri::command]
@@ -163,8 +186,8 @@ async fn personal(command: PersonalCommand) -> Result<PersonalReply, String> {
 }
 
 #[tauri::command]
-fn list_memory(limit: usize) -> Result<Vec<MemoryEntryDto>, String> {
-    control()?.list_memory(limit)
+async fn list_memory(limit: usize) -> Result<Vec<MemoryEntryDto>, String> {
+    read_control(move || control()?.list_memory(limit)).await
 }
 
 #[tauri::command]
@@ -178,8 +201,8 @@ fn clear_memory() -> Result<usize, String> {
 }
 
 #[tauri::command]
-fn get_user_words() -> Result<(String, String), String> {
-    control()?.get_user_words()
+async fn get_user_words() -> Result<(String, String), String> {
+    read_control(|| control()?.get_user_words()).await
 }
 
 #[tauri::command]
@@ -188,8 +211,8 @@ fn save_user_words(content: String) -> Result<(String, String), String> {
 }
 
 #[tauri::command]
-fn get_assets() -> Result<AssetStatusDto, String> {
-    control()?.get_assets()
+async fn get_assets() -> Result<AssetStatusDto, String> {
+    read_control(|| control()?.get_assets()).await
 }
 
 #[tauri::command]
@@ -227,6 +250,12 @@ fn main() {
         builder = builder.append_invoke_initialization_script("window.__ZETA_ONBOARDING__ = true;");
     }
     builder
+        .on_page_load(|webview, payload| {
+            // Leave a visible, closable window if the entry script fails to load.
+            if matches!(payload.event(), tauri::webview::PageLoadEvent::Finished) {
+                let _ = webview.window().show();
+            }
+        })
         .setup(|app| {
             // On Linux Wayland, `zeta-wayland` owns the persistent Waybar StatusNotifierItem tray icon
             // so launching the on-demand Control Center does not create a duplicate tray entry.
@@ -301,6 +330,7 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            show_panel,
             get_status,
             get_stats,
             reset_stats,
