@@ -1,11 +1,25 @@
 <!doctype html>
-<html lang="zh-CN" class="dark">
+<html lang="zh-CN" data-theme="light">
   <head>
     <meta charset="UTF-8" />
+    <!-- Match the saved appearance before the stylesheet or React can paint. -->
+    <script>
+      try {
+        const saved = localStorage.getItem("zeta-gui-panel-theme");
+        const appearance = saved ? JSON.parse(saved)?.appearance : localStorage.getItem("zeta-gui-ui-theme");
+        if (appearance === "dark") document.documentElement.dataset.theme = "dark";
+      } catch {
+        // Storage can be unavailable or contain a malformed preference.
+      }
+    </script>
+    <style>
+      :root { color-scheme: light; background: var(--background, #fff); }
+      :root[data-theme="dark"] { color-scheme: dark; background: var(--background, #111113); }
+    </style>
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Zeta 控制中心</title>
   </head>
-  <body class="bg-[#111113] text-[#ececee] antialiased selection:bg-[#3b82f6]/30 selection:text-white">
+  <body class="antialiased selection:bg-[#3b82f6]/30 selection:text-white">
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

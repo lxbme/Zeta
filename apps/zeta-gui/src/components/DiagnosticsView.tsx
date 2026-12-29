@@ -23,18 +23,20 @@ export function DiagnosticsView({ report, config, loading, onRunDoctor }: Props)
               <span className="flex items-center gap-2">
                 <span
                   className={`h-2 w-2 rounded-full ${
-                    report?.ok ? "bg-emerald-400" : "bg-amber-400"
+                    loading ? "bg-muted-foreground" : report?.ok ? "bg-emerald-400" : "bg-amber-400"
                   }`}
                 />
-                <span>{report?.ok ? "所有核心组件正常" : "存在待检查项"}</span>
-                <span className="font-mono text-[12px] font-normal text-[#8f8f99] tabular-nums">
-                  {okCount}/{checks.length}
-                </span>
+                <span>{loading ? "检测中…" : report?.ok ? "所有核心组件正常" : "存在待检查项"}</span>
+                {report && (
+                  <span className="font-mono text-[12px] font-normal text-[#8f8f99] tabular-nums">
+                    {okCount}/{checks.length}
+                  </span>
+                )}
               </span>
             }
             description={
               <span className="font-mono text-[11.5px]">
-                {report ? `daemon v${report.daemon_version} · protocol v${report.protocol_version}` : "未连接"}
+                {report ? `daemon v${report.daemon_version} · protocol v${report.protocol_version}` : "暂无体检结果"}
                 {config?.config_path ? ` · ${config.config_path}` : ""}
               </span>
             }
@@ -51,7 +53,7 @@ export function DiagnosticsView({ report, config, loading, onRunDoctor }: Props)
         <SettingsGroup>
           {checks.length === 0 ? (
             <div className="px-4 py-10 text-center text-[12px] text-[#8b8b96]">
-              暂无自检数据，请点击「重新检测」。
+              {loading ? "正在检查系统环境与模型连接…" : "暂无自检数据，请点击「重新检测」。"}
             </div>
           ) : (
             checks.map((check) => (
