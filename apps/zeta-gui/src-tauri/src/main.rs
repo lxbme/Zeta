@@ -30,7 +30,7 @@ fn control() -> Result<ControlClient, String> {
 #[tauri::command]
 fn show_panel(window: tauri::WebviewWindow, dark: bool) -> tauri::Result<()> {
     if !dark {
-        let _ = window.set_background_color(Some((255, 255, 255).into()));
+        let _ = window.set_background_color(Some((247, 248, 250).into()));
     }
     window.show()
 }

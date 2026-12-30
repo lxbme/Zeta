@@ -13,7 +13,7 @@ test("the sidebar and welcome screen follow the panel theme", async ({ page }) =
   await expect(logo).toBeVisible();
   await expect(page.locator('head link[rel="icon"]')).toHaveAttribute("type", "image/svg+xml");
   await page.getByTitle("首次引导向导").click();
-  const mark = page.locator('img[alt=""]');
+  const mark = page.getByRole("dialog", { name: "首次引导向导" }).locator('img[alt=""]');
   await expect(mark).toBeVisible();
 
   async function checkArtwork(fill: string) {
@@ -55,7 +55,7 @@ test("setup opens onboarding once even when the saved setup is complete", async 
   await expect(welcome).toBeVisible();
   await page.getByRole("button", { name: "跳过引导" }).click();
   await expect(welcome).toBeHidden();
-  await expect(page.getByText("librime · 0")).toBeVisible();
+  await expect(page.getByRole("button", { name: "服务在线" })).toHaveAccessibleDescription(/librime · 0 个会话/);
 });
 
 test("GGUF download shows connection, progress, failure and retry in the wizard", async ({ page }) => {

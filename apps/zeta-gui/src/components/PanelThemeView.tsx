@@ -31,25 +31,25 @@ export function PanelThemeView({ panelTheme, capsuleAccentColor, onChange }: Pro
             {[
               {
                 id: "light" as const,
-                title: "浅色（纯白）",
+                title: "浅色",
                 desc: "明亮清爽的日间阅读界面",
                 icon: Sun,
-                previewBg: "#ffffff",
-                previewSidebar: "#f5f5f7",
-                previewCard: "#fafafa",
-                previewBorder: "#e2e2e6",
-                previewLine: "#18181b",
+                previewBg: "#f7f8fa",
+                previewSidebar: "#ebeef4",
+                previewCard: "#ffffff",
+                previewBorder: "#dfe2e8",
+                previewLine: "#181a1f",
                 previewMuted: "#d4d4da",
               },
               {
                 id: "dark" as const,
-                title: "深色（纯黑）",
+                title: "深色",
                 desc: "低眩光的夜间专注界面",
                 icon: Moon,
-                previewBg: "#111113",
-                previewSidebar: "#161618",
-                previewCard: "#18181b",
-                previewBorder: "#2c2c32",
+                previewBg: "#252527",
+                previewSidebar: "#212123",
+                previewCard: "#303032",
+                previewBorder: "#3e3e41",
                 previewLine: "#f4f4f6",
                 previewMuted: "#3a3a42",
               },
@@ -141,14 +141,14 @@ export function PanelThemeView({ panelTheme, capsuleAccentColor, onChange }: Pro
         <SettingsGroup>
           <SettingsRow
             title="界面配色风格"
-            description="默认使用纯净黑白中性界面，也可启用基于主题色的柔和淡化表面"
+            description="默认使用中性灰色界面，也可启用基于主题色的柔和淡化表面"
           >
             <Tabs
               value={panelTheme.tintMode}
               onValueChange={(v) => patch("tintMode", v as PanelTintMode)}
             >
               <TabsList>
-                <TabsTrigger value="neutral">纯净黑白</TabsTrigger>
+                <TabsTrigger value="neutral">中性色</TabsTrigger>
                 <TabsTrigger value="accent">跟随胶囊色</TabsTrigger>
                 <TabsTrigger value="custom">自定义淡色</TabsTrigger>
               </TabsList>
