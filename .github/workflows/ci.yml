@@ -57,6 +57,11 @@ jobs:
           ./target/release/zeta-cli --mock-pinyin bench -f benchmarks/cases.json
           ./target/release/zeta-cli --mock-pinyin bench -f benchmarks/cases_phase2.json --stream
 
+      - name: Check mixed input controls in both modes (mock pinyin)
+        run: |
+          cargo run --locked --release -p zeta-cli --example mixed_input -- --mock-pinyin > target/mixed-input.json
+          python3 scripts/mixed_input_stats.py target/mixed-input.json --guards-only
+
   windows-core-check:
     # Keep the required check on every PR. Run tests if detection fails.
     needs: shell-scripts-check
