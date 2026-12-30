@@ -1,0 +1,37 @@
+// Match PanelSurface in the control center at 60% smoothing. Each corner
+// transitions from the straight edge through a cubic, a 36° arc and a
+// reflected cubic. These control points are for a unit corner radius.
+export component Surface inherits Path {
+    in property <length> radius;
+    // Slint fits a path inside its stroke. Use the same bounds so a thicker
+    // focus stroke never shrinks a wide field horizontally.
+    private property <float> w: (self.width - self.stroke-width) / 1px;
+    private property <float> h: (self.height - self.stroke-width) / 1px;
+    private property <float> r: min((radius - self.stroke-width / 2) / 1px, w / 3.2, h / 3.2);
+    private property <float> span: 1.6 * r;
+    private property <float> outer: 1.03995 * r;
+    private property <float> inner: 0.75992 * r;
+    private property <float> along: 0.54601 * r;
+    private property <float> inset: 0.10899 * r;
+
+    MoveTo { x: root.w - root.span; y: 0; }
+    CubicTo { control-1-x: root.w - root.outer; control-1-y: 0; control-2-x: root.w - root.inner; control-2-y: 0; x: root.w - root.along; y: root.inset; }
+    ArcTo { radius-x: root.r; radius-y: root.r; sweep: true; x: root.w - root.inset; y: root.along; }
+    CubicTo { control-1-x: root.w; control-1-y: root.inner; control-2-x: root.w; control-2-y: root.outer; x: root.w; y: root.span; }
+
+    LineTo { x: root.w; y: root.h - root.span; }
+    CubicTo { control-1-x: root.w; control-1-y: root.h - root.outer; control-2-x: root.w; control-2-y: root.h - root.inner; x: root.w - root.inset; y: root.h - root.along; }
+    ArcTo { radius-x: root.r; radius-y: root.r; sweep: true; x: root.w - root.along; y: root.h - root.inset; }
+    CubicTo { control-1-x: root.w - root.inner; control-1-y: root.h; control-2-x: root.w - root.outer; control-2-y: root.h; x: root.w - root.span; y: root.h; }
+
+    LineTo { x: root.span; y: root.h; }
+    CubicTo { control-1-x: root.outer; control-1-y: root.h; control-2-x: root.inner; control-2-y: root.h; x: root.along; y: root.h - root.inset; }
+    ArcTo { radius-x: root.r; radius-y: root.r; sweep: true; x: root.inset; y: root.h - root.along; }
+    CubicTo { control-1-x: 0; control-1-y: root.h - root.inner; control-2-x: 0; control-2-y: root.h - root.outer; x: 0; y: root.h - root.span; }
+
+    LineTo { x: 0; y: root.span; }
+    CubicTo { control-1-x: 0; control-1-y: root.outer; control-2-x: 0; control-2-y: root.inner; x: root.inset; y: root.along; }
+    ArcTo { radius-x: root.r; radius-y: root.r; sweep: true; x: root.along; y: root.inset; }
+    CubicTo { control-1-x: root.inner; control-1-y: 0; control-2-x: root.outer; control-2-y: 0; x: root.span; y: 0; }
+    Close {}
+}

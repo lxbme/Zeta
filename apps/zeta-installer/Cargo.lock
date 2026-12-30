@@ -5669,6 +5669,7 @@ dependencies = [
  "anyhow",
  "dirs",
  "embed-resource",
+ "image",
  "rfd",
  "slint",
  "slint-build",
