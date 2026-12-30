@@ -80,10 +80,10 @@
   {"id":"edit.backspace","prefix":"前缀 ","keys":"nihaox<BS> ","expected":"你好","guard":true},
   {"id":"edit.retype","prefix":"保留🙂 ","keys":"nihaXX<BS><BS>o ","expected":"你好"},
   {"id":"edit.caret","prefix":"原文：","keys":"nihao <LEFT><RIGHT>ceshi ","expected":"你好测试"},
-  {"id":"edit.undo-after-move","prefix":"原文：","keys":"nihao <LEFT><ALT+BS>","expected":"你好"},
+  {"id":"edit.undo-after-move","prefix":"原文：","keys":"nihao <LEFT><ALT+BS>","expected":"你好","guard":true},
   {"id":"edit.cancel-popup","prefix":"原文：","keys":"nihao<BS><BS><BS><BS><BS>","popup_keys":"nihao<ESC>","expected":"","guard":true},
   {"id":"edit.tab-cancel","prefix":"原文：","keys":"nihao<TAB><ESC>","expected":"nihao","popup_expected":""},
   {"id":"focus.pending","previous":"niha","prefix":"第二窗：","keys":"ceshi ","expected":"测试","previous_active":"niha"},
-  {"id":"focus.undo","previous":"nihao ","prefix":"第二窗：","keys":"<ALT+BS>","expected":"","previous_expected":"你好"},
-  {"id":"focus.new-word","previous":"nihao ","prefix":"第二窗：","keys":"ceshi ","expected":"测试","undo":"ceshi","previous_expected":"你好"}
+  {"id":"focus.undo","previous":"nihao ","prefix":"第二窗：","keys":"<ALT+BS>","expected":"","previous_expected":"你好","guard":true},
+  {"id":"focus.new-word","previous":"nihao ","prefix":"第二窗：","keys":"ceshi ","expected":"测试","undo":"ceshi","previous_expected":"你好","guard":true}
 ]

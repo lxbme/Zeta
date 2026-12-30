@@ -10,12 +10,17 @@ impl WaylandImeState {
         let Some(receipt) = &self.learning_receipt else {
             return;
         };
+        self.wait_for_im(receipt.submitted_at() + KEY_GRACE, |s| {
+            s.learning_receipt.is_some()
+        });
+    }
+
+    pub(super) fn wait_for_im(&mut self, deadline: Instant, pending: impl Fn(&Self) -> bool) {
         if self.im_queue.is_none() {
             return;
         }
-        let deadline = receipt.submitted_at() + KEY_GRACE;
-        while self.learning_receipt.is_some() && self.dispatch_im(false) {
-            if self.learning_receipt.is_none() || self.conn.flush().is_err() {
+        while pending(self) && self.dispatch_im(false) {
+            if !pending(self) || self.conn.flush().is_err() {
                 break;
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
