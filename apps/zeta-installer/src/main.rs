@@ -1,9 +1,57 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
-use zeta_installer::is_install_folder;
 #[cfg(windows)]
 mod install;
+#[cfg(any(windows, test))]
+mod sizing;
 slint::include_modules!();
+
+// The software renderer samples raster images at the nearest texel. Filter
+// the original renders once per DPI/theme change, with premultiplied alpha
+// so the translucent keycap shadow does not pick up a dark fringe.
+fn sample(source: slint::Image, width: i32, height: i32) -> slint::Image {
+    use image::{ImageBuffer, Rgba, imageops};
+    let Some(pixels) = source.to_rgba8_premultiplied() else {
+        return source;
+    };
+    let Some(input) =
+        ImageBuffer::<Rgba<u8>, _>::from_raw(pixels.width(), pixels.height(), pixels.as_bytes())
+    else {
+        return source;
+    };
+    let scaled = imageops::resize(
+        &input,
+        width.max(1) as u32,
+        height.max(1) as u32,
+        imageops::FilterType::Triangle,
+    );
+    slint::Image::from_rgba8_premultiplied(slint::SharedPixelBuffer::clone_from_slice(
+        scaled.as_raw(),
+        scaled.width(),
+        scaled.height(),
+    ))
+}
+
+// Keep the drive and the most identifying part of a long destination.
+// The original path remains selectable in Options and available to UIA.
+fn folder_summary(path: slint::SharedString) -> slint::SharedString {
+    let units = |c: char| if c.is_ascii() { 1 } else { 2 };
+    if path.chars().map(units).sum::<usize>() <= 32 || path.get(..3).is_none() {
+        return path;
+    }
+    let mut budget = 25;
+    let mut start = path.len();
+    for (offset, c) in path.char_indices().rev() {
+        if units(c) > budget {
+            break;
+        }
+        budget -= units(c);
+        start = offset;
+    }
+    let tail = &path[start..];
+    let tail = tail.find('\\').map_or(tail, |i| &tail[i..]);
+    format!("{}…{tail}", &path[..3]).into()
+}
 
 #[cfg(windows)]
 fn browse(ui: &Setup) {
@@ -35,25 +83,34 @@ fn browse(ui: &Setup) {
     }
 }
 
+fn configure(setup: &Setup) {
+    setup.global::<Ink>().on_sample(sample);
+    setup.on_folder_summary(folder_summary);
+    setup.on_folder_error(|path| {
+        zeta_installer::folder_error(&path)
+            .unwrap_or_default()
+            .into()
+    });
+}
+
 fn main() -> Result<(), slint::PlatformError> {
     #[cfg(windows)]
     {
-        use slint::winit_030::winit::platform::windows::{
-            CornerPreference, WindowAttributesExtWindows,
-        };
+        use slint::winit_030::winit::window::WindowButtons;
         slint::BackendSelector::new()
             .with_winit_window_attributes_hook(|attributes| {
                 attributes
-                    .with_undecorated_shadow(true)
-                    .with_corner_preference(CornerPreference::Round)
+                    .with_resizable(false)
+                    .with_enabled_buttons(WindowButtons::MINIMIZE | WindowButtons::CLOSE)
+                    .with_transparent(true)
             })
             .select()?;
     }
 
     let setup = Setup::new()?;
+    configure(&setup);
     setup.set_version(env!("CARGO_PKG_VERSION").into());
     setup.set_has_picker(cfg!(windows));
-    setup.on_valid_folder(|path| is_install_folder(&path));
     setup.on_minimize({
         let weak = setup.as_weak();
         move || {
@@ -99,68 +156,22 @@ fn main() -> Result<(), slint::PlatformError> {
 
 #[cfg(windows)]
 fn prepare_window(ui: &Setup) {
-    use windows_sys::Win32::{
-        Foundation::RECT,
-        UI::{
-            HiDpi::GetDpiForSystem,
-            WindowsAndMessaging::{
-                SPI_GETCLIENTAREAANIMATION, SPI_GETWORKAREA, SystemParametersInfoW,
-            },
-        },
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
     };
     let mut motion = 1i32;
-    let mut area = RECT::default();
-    // Both queries provide writable buffers of the types required by SPI.
+    // SPI_GETCLIENTAREAANIMATION writes a BOOL to the supplied buffer.
     unsafe {
         SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&raw mut motion).cast(), 0);
-        if SystemParametersInfoW(SPI_GETWORKAREA, 0, (&raw mut area).cast(), 0) != 0 {
-            let scale = GetDpiForSystem() as f32 / 96.0;
-            let w = (ui.get_design_width() * scale).round() as i32;
-            let h = (ui.get_design_height() * scale).round() as i32;
-            ui.window().set_position(slint::PhysicalPosition::new(
-                area.left + (area.right - area.left - w).max(0) / 2,
-                area.top + (area.bottom - area.top - h).max(0) / 2,
-            ));
-        }
     }
     ui.global::<Ink>().set_reduced_motion(motion == 0);
+    let dark = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
+        .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
+        .and_then(|key| key.get_value::<u32, _>("AppsUseLightTheme"))
+        .is_ok_and(|value| value == 0);
+    ui.global::<Ink>().set_night(dark);
+    sizing::track(ui.window());
 }
 
-#[test]
-fn enter_after_install_retries_until_control_center_launches() {
-    use slint::platform::{
-        Key, Platform, WindowAdapter, WindowEvent,
-        software_renderer::{MinimalSoftwareWindow, RepaintBufferType},
-    };
-    use std::{cell::Cell, rc::Rc};
-
-    struct TestPlatform;
-    impl Platform for TestPlatform {
-        fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
-            Ok(MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer))
-        }
-    }
-
-    slint::platform::set_platform(Box::new(TestPlatform)).unwrap();
-    let setup = Setup::new().unwrap();
-    let calls = Rc::new(Cell::new(0));
-    setup.on_open_control({
-        let calls = calls.clone();
-        move || {
-            calls.set(calls.get() + 1);
-            calls.get() == 2
-        }
-    });
-    setup.show().unwrap();
-    setup.invoke_finish();
-    for attempt in 1..=2 {
-        setup.window().dispatch_event(WindowEvent::KeyPressed {
-            text: Key::Return.into(),
-        });
-        setup.window().dispatch_event(WindowEvent::KeyReleased {
-            text: Key::Return.into(),
-        });
-        assert_eq!(calls.get(), attempt);
-        assert_eq!(setup.window().is_visible(), attempt == 1);
-    }
-}
+#[cfg(test)]
+mod tests;

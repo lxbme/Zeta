@@ -37,6 +37,12 @@ struct Install {
     deployed: Arc<AtomicBool>,
 }
 
+enum Outcome {
+    Completed,
+    Declined,
+    ControlOpen,
+}
+
 pub fn connect(ui: &Setup) {
     if let Some(path) = installed_dir() {
         ui.set_repairing(true);
@@ -62,12 +68,11 @@ pub fn connect(ui: &Setup) {
             // Launch directly so a missing GUI leaves the user a retry action.
             let folder = ui.get_folder();
             let dir = Path::new(folder.as_str());
-            if Command::new(dir.join("zeta-gui.exe"))
-                .current_dir(dir)
-                .arg("--onboarding")
-                .spawn()
-                .is_err()
-            {
+            let mut control = Command::new(dir.join("zeta-gui.exe"));
+            if !ui.get_repairing() {
+                control.arg("--onboarding");
+            }
+            if control.current_dir(dir).spawn().is_err() {
                 ui.set_control_error("无法启动控制中心，请重试".into());
                 return false;
             }
@@ -89,8 +94,9 @@ pub fn connect(ui: &Setup) {
                 thread::spawn(move || {
                     let result = job.run();
                     let _ = job.ui.upgrade_in_event_loop(move |ui| match result {
-                        Ok(true) => ui.invoke_finish(),
-                        Ok(false) => ui.invoke_home(),
+                        Ok(Outcome::Completed) => ui.invoke_finish(),
+                        Ok(Outcome::Declined) => ui.invoke_declined(),
+                        Ok(Outcome::ControlOpen) => ui.invoke_control_open(),
                         Err(error) => ui.invoke_fail(error.to_string().into()),
                     });
                 });
@@ -106,21 +112,20 @@ impl Install {
             .upgrade_in_event_loop(move |ui| ui.invoke_report(percent, text.into()));
     }
 
-    fn run(&self) -> Result<bool> {
+    fn run(&self) -> Result<Outcome> {
         ensure!(
             is_install_folder(&self.dir.to_string_lossy()),
             "请选择有效的安装目录"
         );
         let sid = current_user_sid().context("无法确认当前 Windows 账户")?;
         if !self.deployed.load(Ordering::Acquire) {
-            ensure!(
-                processes(&self.dir.join("zeta-gui.exe"))?.is_empty(),
-                "请关闭 Zeta 控制中心，然后点击重试"
-            );
+            if !processes(&self.dir.join("zeta-gui.exe"))?.is_empty() {
+                return Ok(Outcome::ControlOpen);
+            }
             let restore = installed_dir().as_ref() == Some(&self.dir)
                 && !processes(&self.dir.join("zeta-daemon.exe"))?.is_empty();
             match self.deploy(&sid) {
-                Ok(false) => return Ok(false),
+                Ok(false) => return Ok(Outcome::Declined),
                 Err(error) => {
                     // Inno has finished rolling back. Restore the previous login
                     // session if maintenance stopped its input service.
@@ -138,7 +143,9 @@ impl Install {
                 "输入法注册未完成，请关闭正在使用 Zeta 的应用后重试"
             );
             self.deployed.store(true, Ordering::Release);
-            let _ = self.ui.upgrade_in_event_loop(|ui| ui.set_repairing(true));
+            // Lock the path for retries without turning a first install into
+            // a repair (which would skip first-run setup).
+            let _ = self.ui.upgrade_in_event_loop(|ui| ui.set_deployed(true));
         }
         self.progress(79, "检查资源目录");
         let assets = self.dir.join("assets").join(sid);
@@ -150,9 +157,16 @@ impl Install {
         let endpoint =
             zeta_client::load_socket_path(None).context("无法读取 Zeta 配置，请检查配置文件")?;
         let client = ControlClient::new(endpoint.clone());
-        let deadline = Instant::now() + Duration::from_secs(150);
-        self.progress(90, "准备拼音词库");
+        let started = Instant::now();
+        let mut reported = None;
         loop {
+            let elapsed = started.elapsed().as_secs();
+            if reported != Some(elapsed) {
+                reported = Some(elapsed);
+                let _ = self
+                    .ui
+                    .upgrade_in_event_loop(move |ui| ui.invoke_wait_for_dictionary(elapsed as i32));
+            }
             if let Some(process) = &mut child
                 && process.try_wait()?.is_some()
             {
@@ -166,13 +180,16 @@ impl Install {
                 );
                 break;
             }
-            ensure!(Instant::now() < deadline, "输入服务尚未就绪，请稍后重试");
+            ensure!(
+                started.elapsed() < Duration::from_secs(150),
+                "输入服务尚未就绪，请稍后重试"
+            );
             thread::sleep(Duration::from_millis(300));
         }
         self.progress(97, "应用启动选项");
         set_login(&self.dir, self.login).context("无法保存登录时启动选项")?;
         set_shortcut(&self.dir, self.shortcut).context("无法更新控制中心桌面快捷方式")?;
-        Ok(true)
+        Ok(Outcome::Completed)
     }
 
     fn deploy(&self, sid: &str) -> Result<bool> {
@@ -249,7 +266,7 @@ impl Install {
                 let p = msg.lParam as i32;
                 match msg.wParam {
                     1 => self.progress(5, "检查安装位置"),
-                    2 if (6..=75).contains(&p) => self.progress(p, "安装程序和雾凇拼音"),
+                    2 if (6..=75).contains(&p) => self.progress(p, "复制程序和词库"),
                     4 => failure = p,
                     _ => {}
                 }

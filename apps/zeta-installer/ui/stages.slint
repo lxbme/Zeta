@@ -1,0 +1,114 @@
+import { Ink, Action, Actions, Label, Heading, Caption, Keycap, Shortcut } from "controls.slint";
+
+export component Progress inherits Rectangle {
+    in property <int> percent;
+    in property <string> message;
+    in property <int> seconds;
+    in property <bool> repairing;
+    private property <bool> waiting: seconds >= 0;
+    width: 344px;
+    Keycap { width: 220px; top: 79px; }
+    Heading { y: 281px; height: 32px; text: "正在安装 Zeta"; }
+    HorizontalLayout {
+        y: 357px; height: 20px; alignment: space-between;
+        Label { text: root.waiting ? "正在准备拼音词库" : root.message; color: Ink.muted; }
+        Caption {
+            text: root.waiting ? "已用 " + root.seconds + " 秒" : root.percent + "%";
+            color: root.waiting ? Ink.muted : Ink.text;
+            font-weight: root.waiting ? 400 : 500;
+        }
+    }
+    Rectangle {
+        y: 389px; height: 6px; border-radius: 3px;
+        background: Ink.night ? #1f1f21 : #eceef2;
+        accessible-role: progress-indicator;
+        accessible-label: root.waiting ? "正在准备拼音词库" : root.message;
+        accessible-value: root.waiting ? "已用 " + root.seconds + " 秒" : root.percent + "%";
+        if !root.waiting: Rectangle {
+            x: 0; width: parent.width * root.percent / 100;
+            border-radius: 3px; background: Ink.accent;
+            animate width { duration: Ink.reduced-motion ? 0ms : 80ms; }
+        }
+        if root.waiting: Rectangle {
+            width: 92px; border-radius: 3px; background: Ink.accent;
+            x: Ink.reduced-motion ? (parent.width - self.width) / 2 :
+                (parent.width - self.width) * (1 - cos(mod(animation-tick(), 2100ms) / 2100ms * 360deg)) / 2;
+        }
+    }
+    if root.waiting: Caption {
+        y: 407px; height: 18px;
+        text: root.repairing ? "正在检查词库是否就绪" : "首次准备词库需要一点时间";
+    }
+}
+
+component TypingExample inherits Rectangle {
+    width: 456px; height: 140px;
+    border-radius: 16px; clip: true;
+    background: Ink.night ? #363639 : #eceef1;
+    border-width: 1px; border-color: Ink.edge;
+    Image {
+        x: 196px; y: -79px; width: 403px; height: 220px;
+        source: Ink.sample(Ink.night ? @image-url("assets/keyboard-dark.png") : @image-url("assets/keyboard-light.png"),
+                           round(self.width / 1phx), round(self.height / 1phx));
+        accessible-role: none;
+    }
+    Label { x: 29px; y: 34px; height: 26px; width: 48px; text: "nihao"; color: Ink.muted; font-family: "Inter"; font-size: 15px; font-weight: 500; }
+    Shortcut { x: 78px; y: 35px; width: 48px; height: 24px; label: "空格"; }
+    Heading { x: 29px; y: 68px; width: 56px; height: 38px; text: "你好"; font-size: 28px; }
+    Rectangle { x: 88px; y: 73px; width: 2px; height: 28px; border-radius: 1px; background: Ink.cursor; }
+}
+
+export component Completion inherits Rectangle {
+    in property <bool> repairing;
+    in property <string> error;
+    callback open();
+    callback dismiss();
+    forward-focus: actions;
+    HorizontalLayout {
+        y: 99px; height: 38px; spacing: 10px; alignment: center;
+        Image {
+            width: 28px; image-fit: contain;
+            source: Ink.night ? @image-url("assets/success-dark.svg") : @image-url("assets/success.svg");
+        }
+        Heading { text: root.repairing ? "重新安装完成" : "安装完成"; font-size: 28px; }
+    }
+    HorizontalLayout {
+        y: 156px; height: 26px; alignment: center; spacing: 8px;
+        Caption { text: "按"; font-size: 14px; }
+        Shortcut { label: "Win"; width: 44px; }
+        Caption { text: "+"; }
+        Shortcut { label: "空格"; width: 58px; }
+        Caption { text: "切换到 Zeta 输入法"; font-size: 14px; }
+    }
+    TypingExample { y: 251px; }
+    if root.error != "": Caption {
+        y: 412px; height: 22px; text: root.error; color: Ink.error;
+    }
+    actions := Actions {
+        y: 459px; cancel-label: "关闭";
+        confirm-label: root.error == "" ? "打开控制中心" : "重试打开控制中心";
+        cancel => { root.dismiss(); }
+        confirm => { root.open(); }
+    }
+}
+
+export component Failure inherits Rectangle {
+    in property <bool> busy;
+    in property <string> message;
+    callback cancel();
+    callback retry();
+    Keycap { width: 204px; top: 50px; }
+    Heading { y: 239px; height: 32px; text: root.busy ? "请先退出 Zeta 控制中心" : "安装未完成"; }
+    Caption {
+        y: 287px; width: 440px; height: 136px;
+        text: root.busy ? "控制中心正在使用安装文件。退出后即可重新安装。" : root.message;
+        font-size: 14px; wrap: word-wrap; vertical-alignment: top;
+    }
+    Actions {
+        y: 457px;
+        cancel-label: root.busy ? "取消" : "安装选项";
+        confirm-label: "重试";
+        cancel => { root.cancel(); }
+        confirm => { root.retry(); }
+    }
+}

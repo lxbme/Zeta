@@ -1,59 +1,131 @@
+import { Surface } from "surface.slint";
 export global Ink {
+    pure callback sample(image, int, int) -> image;
     in-out property <bool> night;
     in-out property <bool> reduced-motion;
-    out property <color> paper: night ? #191919 : #fcfcfb;
-    out property <color> text: night ? #f4f4f2 : #202020;
-    out property <color> muted: night ? #ababaa : #696967;
+    out property <color> paper: night ? #252527 : #f7f8fa;
+    out property <color> heading: night ? #f5f5f7 : #181a1f;
+    out property <color> text: night ? #eeeef0 : #272b33;
+    out property <color> muted: night ? #bebec4 : #596170;
+    out property <color> line: night ? #434346 : #e6e8ed;
+    out property <color> card: night ? #303032 : #fff;
+    out property <color> edge: night ? #3e3e41 : #dfe2e8;
+    out property <color> field: night ? #3b3b3e : #fff;
+    out property <color> stroke: night ? #505054 : #d2d7df;
+    out property <color> accent: night ? #006adc : #1268d7;
+    out property <color> link: night ? #59abff : #1163c4;
+    out property <color> cursor: night ? #409cff : #2485f5;
+    out property <color> error: night ? #ff9e93 : #b7362e;
     out property <color> wash: night ? #ffffff10 : #0000000a;
-    out property <color> line: night ? #3e3e3d : #e5e5e3;
 }
 
-// All custom actions share tab traversal, a focus ring and the same hit area.
+export component Label inherits Text {
+    font-size: 14px;
+    color: Ink.text;
+    vertical-alignment: center;
+}
+
+export component Caption inherits Label {
+    font-size: 13px;
+    horizontal-alignment: center;
+    color: Ink.muted;
+}
+
+export component Heading inherits Label {
+    font-size: 24px;
+    font-weight: 700;
+    horizontal-alignment: center;
+    color: Ink.heading;
+}
+
+export component Keycap inherits Image {
+    in property <bool> pressed;
+    in property <bool> lifted;
+    in property <length> top;
+    private property <length> offset: Ink.reduced-motion ? 0px : pressed ? 3px : lifted ? -2px : 0px;
+    animate offset { duration: pressed ? 65ms : 200ms; easing: ease-out; }
+    y: top + offset;
+    height: self.width;
+    source: Ink.sample(Ink.night ? @image-url("assets/graphite.png") : @image-url("assets/porcelain.png"),
+                       round(self.width / 1phx), round(self.height / 1phx));
+    accessible-role: none;
+}
+
+export component ProductName inherits HorizontalLayout {
+    height: 38px;
+    alignment: center;
+    spacing: 9px;
+    Image {
+        source: @image-url("assets/wordmark.svg");
+        colorize: Ink.heading;
+        width: 96px;
+        image-fit: contain;
+        accessible-role: image;
+        accessible-label: "Zeta";
+    }
+    Heading { text: "输入法"; font-size: 28px; }
+}
+
+// A single hit area for the pointer, keyboard and assistive technology.
 export component Action inherits Rectangle {
     in property <string> label;
-    in property <bool> primary;
     in property <bool> enabled: true;
+    in property <bool> primary;
+    in property <bool> secondary;
     in property <bool> close-button;
     in property <image> icon;
-    out property <bool> hovered: touch.has-hover;
-    out property <bool> pressed: touch.pressed && touch.has-hover;
-    out property <color> foreground: primary ? Ink.paper :
-        close-button && hovered ? #fff : hovered ? Ink.text : Ink.muted;
+    in property <length> icon-size: 17px;
+    in property <length> text-size: 14px;
+    out property <bool> hovered: enabled && touch.has-hover;
+    out property <bool> pressed: hovered && touch.pressed;
     callback clicked;
     accessible-role: button;
     accessible-label: label;
     accessible-enabled: enabled;
     accessible-action-default => { if root.enabled { root.clicked(); } }
     forward-focus: keys;
-    border-radius: primary ? 10px : 7px;
-    background: primary ? pressed ? Ink.text.mix(Ink.paper, 80%) :
-            hovered ? Ink.text.mix(Ink.paper, 90%) : Ink.text
+    opacity: enabled ? 1 : 0.4;
+    border-radius: primary || secondary ? 12px : 8px;
+    private property <color> paint: primary ? pressed ? Ink.accent.darker(16%) : hovered ? Ink.accent.brighter(8%) : Ink.accent
+        : secondary ? pressed ? Ink.line : hovered ? Ink.field.mix(Ink.muted, 90%) : Ink.field
         : close-button && hovered ? #ce3546 : pressed ? Ink.line : hovered ? Ink.wash : transparent;
-    animate background { duration: Ink.reduced-motion ? 0ms : 110ms; }
+    animate paint { duration: Ink.reduced-motion ? 0ms : 110ms; }
+    if root.primary || root.secondary: Rectangle {
+        width: parent.width - 2px; height: parent.height - 2px; border-radius: root.border-radius;
+        background: root.paint;
+        drop-shadow-blur: 4px; drop-shadow-offset-y: 2px;
+        drop-shadow-color: root.primary ? #062e621f : #17233b10;
+    }
+    Surface {
+        width: 100%; height: 100%; radius: root.border-radius;
+        fill: root.paint;
+        stroke: Ink.stroke;
+        stroke-width: root.secondary ? 1px : 0px;
+    }
     if keys.has-focus: Rectangle {
-        x: -4px;
-        y: -4px;
-        width: parent.width + 8px;
-        height: parent.height + 8px;
-        border-radius: parent.border-radius + 4px;
+        x: -3px;
+        y: -3px;
+        width: parent.width + 6px;
+        height: parent.height + 6px;
+        border-radius: parent.border-radius + 3px;
         border-width: 2px;
-        border-color: Ink.text;
+        border-color: Ink.cursor;
     }
-    if root.icon.width > 0: Image {
-        width: 16px;
-        height: 16px;
-        x: (parent.width - self.width) / 2;
-        y: (parent.height - self.height) / 2;
-        source: root.icon;
-        colorize: root.foreground;
-    }
-    if root.primary: Text {
-        text: root.label;
-        color: root.foreground;
-        font-size: 16px;
-        font-weight: 500;
-        horizontal-alignment: center;
-        vertical-alignment: center;
+    HorizontalLayout {
+        alignment: center;
+        spacing: 8px;
+        if root.icon.width > 0: Image {
+            width: root.icon-size;
+            source: root.icon;
+            image-fit: contain;
+            colorize: root.primary || (root.close-button && root.hovered) ? #fff : root.hovered ? Ink.text : Ink.muted;
+        }
+        if root.primary || root.secondary: Label {
+            text: root.label;
+            color: root.primary ? #fff : Ink.text;
+            font-size: root.text-size;
+            font-weight: 500;
+        }
     }
     @children
     touch := TouchArea {
@@ -74,31 +146,60 @@ export component Action inherits Rectangle {
     }
 }
 
-export component Keycap inherits Rectangle {
-    in property <bool> pressed;
-    in property <bool> lifted;
-    private property <length> depth: root.width * 0.085;
-    private property <length> offset: Ink.reduced-motion ? 0px : pressed ? depth * 0.8 : lifted ? -2px : 0px;
-    animate offset { duration: pressed ? 65ms : 200ms; easing: ease-out; }
-    // The fixed base and moving face form a single physical key.
+export component CheckRow inherits Action {
+    in-out property <bool> checked;
+    height: 56px;
+    accessible-role: checkbox;
+    accessible-checkable: true;
+    accessible-checked <=> root.checked;
+    clicked => { root.checked = !root.checked; }
     Rectangle {
-        x: 0px; y: root.depth;
-        height: root.width;
-        border-radius: root.width * 0.245;
-        background: Ink.text;
-    }
-    Rectangle {
-        x: 0px; y: root.offset;
-        height: root.width;
-        border-radius: root.width * 0.245;
-        background: Ink.text;
-        border-color: Ink.paper;
-        border-width: max(1px, root.width * 0.022);
-        Image {
-            source: Ink.night ? @image-url("../../../brand/mark.svg")
-                              : @image-url("../../../brand/logos/mark-white.svg");
-            width: 64%; height: self.width;
-            accessible-role: none;
+        x: 0; width: 16px; height: 16px;
+        border-radius: 4.5px;
+        border-width: root.checked ? 0px : 1px;
+        border-color: Ink.muted;
+        background: root.checked ? Ink.accent : Ink.field;
+        if root.checked: Image {
+            source: @image-url("assets/check.svg");
+            width: 13px; height: 13px;
         }
+    }
+    Label { x: 24px; width: parent.width - 24px; text: root.label; font-weight: 500; }
+}
+
+export component Actions inherits HorizontalLayout {
+    in property <string> cancel-label: "取消";
+    in property <string> confirm-label;
+    in property <bool> can-confirm: true;
+    callback cancel();
+    callback confirm();
+    alignment: center;
+    spacing: 12px;
+    height: 44px;
+    forward-focus: apply;
+    Action {
+        width: 128px; label: root.cancel-label;
+        secondary: true;
+        clicked => { root.cancel(); }
+    }
+    apply := Action {
+        width: 192px; label: root.confirm-label;
+        primary: true;
+        enabled: root.can-confirm;
+        clicked => { root.confirm(); }
+    }
+}
+
+export component Shortcut inherits Rectangle {
+    in property <string> label;
+    height: 26px;
+    border-radius: 7px;
+    background: Ink.night ? #404044 : #f7f8fb;
+    border-width: 1px;
+    border-color: Ink.night ? #56565a : #d8dde5;
+    Caption {
+        text: root.label;
+        color: Ink.night ? #f4f4f6 : #3b4350;
+        font-weight: 500;
     }
 }

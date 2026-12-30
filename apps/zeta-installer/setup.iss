@@ -33,6 +33,7 @@ Source: "{#Stage}\zeta-host.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Stage}\*.exe"; Excludes: "zeta-host.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Stage}\*.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Stage}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "ui\assets\Inter-LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Stage}\rime-data\*"; DestDir: "{app}\rime-data"; Flags: recursesubdirs ignoreversion
 ; Editors can retain a mapped TSF DLL after Win+Space. A changed DLL gets
 ; a new path and identical bytes need no replacement on repair.

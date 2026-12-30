@@ -1,0 +1,117 @@
+import { Surface } from "surface.slint";
+import { Ink, Label, Heading, Caption, Action, CheckRow, Actions } from "controls.slint";
+
+// Keep the insertion point visible without scrolling the folder icon.
+// An IME preedit is not yet part of the path that would be saved.
+component FolderField inherits Rectangle {
+    in-out property <string> value <=> path.text;
+    in property <bool> locked;
+    in property <bool> invalid;
+    out property <bool> composing: path.preedit-text != "";
+    callback accepted();
+    forward-focus: path;
+    Surface {
+        width: 100%; height: 100%; radius: 9px; fill: Ink.field;
+        stroke-width: path.has-focus && !root.locked ? 2px : 1px;
+        stroke: root.invalid ? Ink.error : path.has-focus && !root.locked ? Ink.cursor : Ink.stroke;
+    }
+    Image {
+        x: 13px; width: 17px; height: 17px;
+        source: @image-url("assets/folder.svg"); colorize: Ink.muted;
+    }
+    Rectangle {
+        x: 39px; width: parent.width - 52px;
+        clip: true;
+        ContextMenuArea {
+            Menu {
+                if !root.locked: MenuItem { title: "剪切"; activated => { path.cut(); } }
+                MenuItem { title: "复制"; activated => { path.copy(); } }
+                if !root.locked: MenuItem { title: "粘贴"; activated => { path.paste(); } }
+                MenuItem { title: "全选"; activated => { path.select-all(); } }
+            }
+            path := TextInput {
+                accessible-label: "安装位置";
+                read-only: root.locked;
+                single-line: true;
+                font-family: "Inter";
+                font-size: 14px;
+                color: root.locked ? Ink.muted : Ink.text;
+                vertical-alignment: center;
+                selection-background-color: Ink.accent;
+                selection-foreground-color: #fff;
+                private property <length> scroll;
+                x: clamp(-scroll, min(0px, parent.width - self.width - self.text-cursor-width), 0px);
+                width: max(parent.width - self.text-cursor-width, self.preferred-width);
+                height: parent.height;
+                cursor-position-changed(pos) => {
+                    self.scroll = clamp(self.scroll, pos.x - parent.width + self.text-cursor-width, pos.x);
+                }
+                accepted => { if !root.composing { root.accepted(); } }
+            }
+        }
+    }
+}
+
+export component Options inherits Rectangle {
+    in-out property <string> folder;
+    in-out property <bool> autostart;
+    in-out property <bool> shortcut;
+    in property <bool> locked;
+    in property <bool> has-picker;
+    in property <string> error;
+    private property <bool> invalid: !field.composing && error != "";
+    callback browse();
+    callback save();
+    callback cancel();
+    width: 432px;
+    Heading { x: 0; y: 95px; height: 32px; text: "安装选项"; horizontal-alignment: left; }
+    Label { x: 0; y: 159px; height: 20px; text: "安装位置"; font-weight: 500; }
+    field := FolderField {
+        x: 0; y: 189px; height: 36px;
+        width: root.has-picker && !root.locked ? 352px : parent.width;
+        value <=> root.folder;
+        invalid: root.invalid;
+        locked: root.locked;
+        accepted => { if !root.invalid { root.save(); } }
+    }
+    if root.has-picker && !root.locked: Action {
+        x: 360px; y: 189px; width: 72px; height: 36px; border-radius: 9px;
+        secondary: true; label: "浏览…"; text-size: 13px;
+        clicked => { root.browse(); }
+    }
+    if root.invalid || field.composing || root.locked: HorizontalLayout {
+        y: 235px; height: 18px; spacing: 6px;
+        if root.invalid: Image {
+            width: 14px; source: @image-url("assets/alert.svg");
+            image-fit: contain; colorize: Ink.error;
+        }
+        Caption {
+            color: root.invalid ? Ink.error : Ink.muted;
+            text: root.invalid ? root.error : field.composing ? "请先确认输入法中的文字，再保存选项。" : "重新安装时会保留原安装位置。";
+            horizontal-alignment: left;
+        }
+    }
+    Rectangle {
+        y: root.invalid || field.composing || root.locked ? 267px : 253px;
+        height: 113px;
+        Surface {
+            width: 100%; height: 100%; radius: 14px;
+            fill: Ink.card; stroke-width: 1px; stroke: Ink.edge;
+        }
+        CheckRow {
+            y: 0; width: 396px;
+            label: "登录 Windows 时启动 Zeta"; checked <=> root.autostart;
+        }
+        Rectangle { y: 56px; width: 396px; height: 1px; background: Ink.line; }
+        CheckRow {
+            y: 57px; width: 396px;
+            label: "创建控制中心桌面快捷方式"; checked <=> root.shortcut;
+        }
+    }
+    Actions {
+        y: 457px; confirm-label: "保存选项";
+        can-confirm: !root.invalid && !field.composing;
+        cancel => { root.cancel(); }
+        confirm => { root.save(); }
+    }
+}
