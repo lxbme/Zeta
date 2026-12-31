@@ -194,6 +194,7 @@ impl Default for ContextConfig {
                 "wezterm",
                 "konsole",
                 "gnome-terminal",
+                "windowsterminal.exe",
                 "xterm",
                 "tmux",
                 "st",

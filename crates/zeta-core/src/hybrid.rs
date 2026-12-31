@@ -53,6 +53,7 @@ pub fn fuse_candidates(
         forced_lang,
         &mut Default::default(),
         None,
+        None,
     )
 }
 
@@ -67,6 +68,7 @@ pub(crate) fn fuse_with_search(
     forced_lang: Option<CandidateLang>,
     search: &mut crate::spelling::SpellingSearch,
     personal: Option<&zeta_personal::Snapshot>,
+    popup_word: Option<&str>,
 ) -> FusionResult {
     let mut candidates: Vec<Candidate> = Vec::new();
     let lower = raw_input.to_ascii_lowercase();
@@ -78,7 +80,7 @@ pub(crate) fn fuse_with_search(
     //    For bilingual-ambiguous words (`make`/`马克`, `mini`/`迷你`, `he`/`和`, `can`/`餐`),
     //    NEVER hard-lock or skip L2 LLM arbitration (`strong_memory_override = false`).
     let is_bilingual_ambiguous = lexicon.is_ambiguous_with_pinyin(&lower) && valid_full_py;
-    let previous = ctx.prev_ascii_word_before(raw_input);
+    let previous = popup_word.or_else(|| ctx.prev_ascii_word_before(raw_input));
     let command = previous.is_some_and(|w| lexicon.is_cli_command(w));
     let in_chinese_prose = ctx.is_chinese_prose_context_before(raw_input);
     let in_english_sentence = ctx.is_english_sentence_context_before(raw_input)
@@ -113,7 +115,8 @@ pub(crate) fn fuse_with_search(
     let known_english = lexicon.contains_or_inflected(&lower);
     let prefer_literal = lexicon.is_user_word(&lower)
         || (lexicon.is_strong_tech(&lower)
-            && !matches!(lower.as_str(), "make" | "feishu")
+            && lower != "feishu"
+            && (lower != "make" || ctx.line_before_active(raw_input).trim().is_empty())
             && (lower.len() >= 3 || raw_input != lower))
         || (known_english && (in_english_sentence || raw_input != lower))
         || (!in_chinese_prose && lower == "are")

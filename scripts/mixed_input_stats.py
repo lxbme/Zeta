@@ -100,11 +100,18 @@ def failure(case, result, tests):
 def summarize(rows, old, mode):
     total, passed = Counter(), Counter()
     failures, improved, regressed = [], [], []
+    space_only = final_space_only = 0
     for key, row in rows.items():
         case, result = row["case"], row[mode]
         tests = checks(case, result)
         total.update(tests.keys())
         passed.update(tests)
+        if tests.get("English exact") is False and not result["pending"] and not result["damaged"]:
+            expected = case["prefix"] + result["expected"]
+            actual = result["text"]
+            if actual.replace(" ", "") == expected.replace(" ", ""):
+                space_only += 1
+                final_space_only += actual + " " == expected
         if not tests["exact"]:
             failures.append(failure(case, result, tests))
         if key in old:
@@ -121,6 +128,9 @@ def summarize(rows, old, mode):
         if label in ERROR_RATES:
             label, hits = ERROR_RATES[label], n - hits
         print(f"  {label:25} {hits:3}/{n:<3} {hits/n:6.1%}")
+    if total["English exact"]:
+        print(f"  English space-only changes {space_only:2}/{total['English exact']} "
+              f"({final_space_only} missing only the final Space)")
     skipped = sum(r["case"]["undo"] is not None for r in rows.values()) - total["exact undo"]
     if skipped:
         print(f"  Undo skipped after missed conversions: {skipped}")

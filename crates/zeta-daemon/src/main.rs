@@ -180,8 +180,11 @@ impl DaemonState {
         };
         let app_title = if !provided_title.is_empty() {
             provided_title.to_string()
-        } else {
+        } else if app_class.eq_ignore_ascii_case(&tracked.app_class) {
             tracked.app_title.clone()
+        } else {
+            // A stale document title can reclassify a terminal as a text editor.
+            String::new()
         };
         WindowInfo {
             app_class,

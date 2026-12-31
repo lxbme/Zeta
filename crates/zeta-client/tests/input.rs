@@ -34,8 +34,21 @@ fn input_client_preserves_v1_and_never_sends_sensitive_text() {
     let root = dir.path().join("input.sock");
     let listener = UnixListener::bind(&root).unwrap();
     let mut client = InputClient::new(root, "editor".into());
+    client.set_app_class("WindowsTerminal.exe".into());
     let server = std::thread::spawn(move || {
         let mut socket = BufReader::new(listener.accept().unwrap().0);
+        let mut focus = String::new();
+        socket.read_line(&mut focus).unwrap();
+        assert!(matches!(
+            serde_json::from_str(&focus).unwrap(),
+            DaemonRequest::FocusIn { app_class, .. } if app_class == "WindowsTerminal.exe"
+        ));
+        writeln!(
+            socket.get_mut(),
+            "{}",
+            serde_json::to_string(&DaemonResponse::OK).unwrap()
+        )
+        .unwrap();
         for sensitive in [false, true] {
             let mut line = String::new();
             socket.read_line(&mut line).unwrap();
@@ -46,6 +59,7 @@ fn input_client_preserves_v1_and_never_sends_sensitive_text() {
                 is_password,
                 surrounding_before,
                 learning_receipts,
+                app_class,
                 ..
             } = serde_json::from_str(&line).unwrap()
             else {
@@ -57,6 +71,10 @@ fn input_client_preserves_v1_and_never_sends_sensitive_text() {
             assert_eq!(modifiers, KeyModifiers::none());
             assert_eq!(surrounding_before.as_deref(), (!sensitive).then_some("林"));
             assert_eq!(learning_receipts, !sensitive);
+            assert_eq!(
+                app_class.as_deref(),
+                (!sensitive).then_some("WindowsTerminal.exe")
+            );
             writeln!(
                 socket.get_mut(),
                 r#"{{"op":"action","action":{{"type":"pass_through","mode_badge":""}}}}"#
@@ -64,6 +82,7 @@ fn input_client_preserves_v1_and_never_sends_sensitive_text() {
             .unwrap();
         }
     });
+    assert_eq!(client.try_focus(false), Some(false));
     assert!(
         client
             .key(KeyInput::Key {

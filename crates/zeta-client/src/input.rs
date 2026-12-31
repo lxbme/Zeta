@@ -13,6 +13,7 @@ use zeta_types::{
 pub struct InputClient {
     channel: Channel,
     session_id: String,
+    app_class: Option<String>,
     voice: VoiceConfig,
 }
 
@@ -21,8 +22,15 @@ impl InputClient {
         Self {
             channel: Channel::input(endpoint),
             session_id,
+            app_class: None,
             voice: VoiceConfig::default(),
         }
+    }
+
+    /// In-process IMEs can identify the editor without waiting for a
+    /// foreground-window notification. Other clients use the daemon tracker.
+    pub fn set_app_class(&mut self, class: String) {
+        self.app_class = Some(class);
     }
 
     /// Returns true when the host needs virtual backspaces instead of atomic deletion.
@@ -34,7 +42,11 @@ impl InputClient {
     pub fn try_focus(&mut self, is_password: bool) -> Option<bool> {
         match self.channel.request(&DaemonRequest::FocusIn {
             session_id: self.session_id.clone(),
-            app_class: String::new(),
+            app_class: if is_password {
+                String::new()
+            } else {
+                self.app_class.clone().unwrap_or_default()
+            },
             app_title: String::new(),
             is_password,
         })? {
@@ -63,7 +75,11 @@ impl InputClient {
             keyval,
             modifiers,
             surrounding_before,
-            app_class: None,
+            app_class: if is_password {
+                None
+            } else {
+                self.app_class.clone()
+            },
             app_title: None,
             is_password,
             learning_receipts: !is_password,
