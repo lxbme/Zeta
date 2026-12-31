@@ -21,8 +21,6 @@ pub struct EnglishLexicon {
     user_words: HashSet<String>,
     /// Words that are valid in BOTH English and full Mandarin Pinyin (`he`, `ai`, `can`, etc.).
     ambiguous_with_pinyin: HashSet<String>,
-    /// Common shell/CLI command heads for Terminal L0 pass-through.
-    cli_commands: HashSet<String>,
     /// Unspaced compact phrase -> component words (e.g. `"codereview"` -> `["code", "review"]`).
     compact_phrases: HashMap<String, Vec<String>>,
     /// Spaced phrase bigram table: prev word -> set of valid next words (e.g. `"check"` -> `{"in", "out", "up"}`).
@@ -47,7 +45,6 @@ impl EnglishLexicon {
             strong_tech_words: HashSet::with_capacity(1536),
             user_words: HashSet::new(),
             ambiguous_with_pinyin: HashSet::with_capacity(2048),
-            cli_commands: default_cli_commands(),
             compact_phrases: HashMap::with_capacity(256),
             bigram_phrases: HashMap::with_capacity(256),
             symspell_vocab: Vec::new(),
@@ -559,7 +556,16 @@ impl EnglishLexicon {
     }
 
     pub fn is_cli_command(&self, word: &str) -> bool {
-        self.cli_commands.contains(&word.to_ascii_lowercase())
+        is_cli_command(word)
+    }
+
+    /// A second English word can disambiguate a sentence-initial homophone.
+    pub(crate) fn is_english_pair(&self, first: &str, next: &str) -> bool {
+        self.is_phrase_continuation(first, next)
+            || (self.common_rank(first).is_some_and(|r| r <= 200)
+                && self.contains_or_inflected(next)
+                && (!is_valid_full_pinyin_sequence(next)
+                    || self.common_rank(next).is_some_and(|r| r <= 100)))
     }
 
     /// Returns true if `(prev_word, cur_word)` forms a registered English phrase bigram
@@ -1215,6 +1221,12 @@ fn is_numeric_unit_or_tag(s: &str) -> bool {
             | "cn"
             | "us"
     )
+}
+
+pub(crate) fn is_cli_command(word: &str) -> bool {
+    static COMMANDS: std::sync::LazyLock<HashSet<String>> =
+        std::sync::LazyLock::new(default_cli_commands);
+    COMMANDS.contains(&word.to_ascii_lowercase())
 }
 
 fn default_cli_commands() -> HashSet<String> {

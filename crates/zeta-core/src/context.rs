@@ -825,7 +825,11 @@ pub fn line_in_inline_code_expr(line: &str) -> bool {
         if let Some(last_word) = line.split_whitespace().last() {
             if is_address_or_path(last_word)
                 || last_word.starts_with("--")
-                || (last_word.starts_with('-') && line.starts_with("sudo "))
+                || (last_word.starts_with('-')
+                    && line
+                        .split_whitespace()
+                        .next()
+                        .is_some_and(crate::lexicon::is_cli_command))
             {
                 return true;
             }
@@ -952,10 +956,12 @@ fn is_dot_code_or_filename(word: &str) -> bool {
                     .bytes()
                     .all(|b| b.is_ascii_digit() || b == b'.')
         };
-        if head_is_semver_prefix
-            && (tail.is_empty() || tail.as_bytes()[0].is_ascii_digit())
-        {
-            return false;
+        if head_is_semver_prefix && (tail.is_empty() || tail.as_bytes()[0].is_ascii_digit()) {
+            // A prerelease suffix such as -rc1 is part of the version,
+            // while an unseparated reading (v1.2.3banben) still composes.
+            return tail.split_once('-').is_some_and(|(patch, _)| {
+                !patch.is_empty() && patch.bytes().all(|b| b.is_ascii_digit())
+            });
         }
     }
     true
@@ -1075,6 +1081,20 @@ mod tests {
             ),
             AppCategory::Terminal
         );
+    }
+
+    #[test]
+    fn windows_terminal_passes_shell_keys_through() {
+        let mut tracker = ContextTracker::default();
+        tracker.set_window(
+            WindowInfo {
+                app_class: "WindowsTerminal.exe".into(),
+                app_title: "PowerShell".into(),
+            },
+            &ContextConfig::default(),
+        );
+        assert_eq!(tracker.app_category, AppCategory::Terminal);
+        assert_eq!(tracker.sub_mode, SubMode::CodePassThrough);
     }
 
     #[test]

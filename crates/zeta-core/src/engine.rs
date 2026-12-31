@@ -46,6 +46,8 @@ pub struct LastCommit {
     pub alt_cursor: usize,
     pub app_category: AppCategory,
     pub sub_mode: SubMode,
+    /// Only an unmodified default Space confirmation can join the next popup word.
+    popup_space: bool,
     pub from_stream_replace: bool,
     pub trailing_punct: Option<char>,
     pub timestamp: Instant,
@@ -60,6 +62,14 @@ fn without_last_chars(text: &str, count: usize) -> Option<&str> {
 }
 
 impl LastCommit {
+    fn confirmed_popup_word(&self) -> Option<&str> {
+        (self.popup_space
+            && self.trailing_punct.is_none()
+            && self.chosen_lang == CandidateLang::English
+            && self.committed_text == self.raw_input)
+            .then_some(self.raw_input.as_str())
+    }
+
     fn matches_caret(&self, event: &KeyEvent, before: Option<&str>) -> bool {
         // A partially erased word is useful only for consecutive Backspaces
         // (delete-and-retype learning), never as a replacement target.
@@ -140,6 +150,9 @@ pub struct ZetaEngine {
 
     /// Preedit text (used in `PreeditPopup` mode).
     preedit: String,
+    /// A letter forwarded in a literal before the editor reported a clear.
+    /// During recovery this first letter is already visible outside preedit.
+    popup_echo: Option<char>,
     /// Active on-screen ASCII word being silently tracked (used in `StreamReplace` mode).
     stream_word: String,
     spelling: crate::spelling::SpellingSearch,
@@ -222,6 +235,7 @@ impl ZetaEngine {
             force_ascii_punct: false,
             last_adapted_punct: None,
             preedit: String::new(),
+            popup_echo: None,
             stream_word: String::new(),
             spelling: Default::default(),
             needs_stream_rehydrate: false,
@@ -402,6 +416,7 @@ impl ZetaEngine {
         self.syllable_picker = None;
         self.spelling.reset();
         self.preedit.clear();
+        self.popup_echo = None;
         self.stream_word.clear();
         self.candidates.clear();
         self.selected_index = 0;
@@ -418,7 +433,26 @@ impl ZetaEngine {
         event: &KeyEvent,
         surrounding_before: Option<&str>,
     ) -> EngineAction {
-        let action = self.handle_key(event, surrounding_before);
+        let echoed = self.resume_popup_word(event, surrounding_before);
+        let mut action = self.handle_key(event, surrounding_before);
+        if echoed {
+            match &mut action {
+                EngineAction::UpdatePreedit {
+                    preedit, cursor, ..
+                } if !preedit.is_empty() => {
+                    preedit.remove(0);
+                    *cursor = cursor.saturating_sub(1);
+                }
+                EngineAction::Commit {
+                    text,
+                    delete_before_chars,
+                    ..
+                } if !text.is_empty() => {
+                    *delete_before_chars += 1;
+                }
+                _ => {}
+            }
+        }
         // Bind the new target to the actual edit, including popup selections,
         // stream replacements and subsequent flips. A hint-only Commit edits nothing.
         if let EngineAction::Commit {
@@ -431,12 +465,49 @@ impl ZetaEngine {
             && let Some(before) = surrounding_before
         {
             if let Some(prefix) = without_last_chars(before, *delete_before_chars) {
-                last.undo.prefix = Some(prefix.to_owned());
+                // A popup edit can also insert a separator or repair the
+                // preceding word. Undo still targets just the new candidate.
+                let leading = text.strip_suffix(&last.committed_text).unwrap_or_default();
+                last.undo.prefix = Some(format!("{prefix}{leading}"));
             } else {
                 self.last_commit = None;
             }
         }
         action
+    }
+
+    fn resume_popup_word(&mut self, event: &KeyEvent, before: Option<&str>) -> bool {
+        let Some(first) = self.popup_echo else {
+            return false;
+        };
+        if keysym::is_modifier(event.keyval) {
+            return false;
+        }
+        // Only reclaim a letter we just forwarded, while it remains the
+        // entire, verified prefix. Never infer a word from pasted text.
+        if !before.is_some_and(|s| s.len() == 1 && s.starts_with(first)) {
+            self.popup_echo = None;
+            if !self.preedit.is_empty() {
+                self.clear_active_composition();
+            }
+            return false;
+        }
+        if self.preedit.is_empty() {
+            if event.modifiers.has_non_shift()
+                || !event
+                    .as_ascii_char()
+                    .is_some_and(|c| c.is_ascii_alphabetic())
+            {
+                self.popup_echo = None;
+                return false;
+            }
+            self.ctx.reconcile_surrounding(Some(""));
+            self.last_commit = None;
+            self.dotted_prefix = None;
+            self.semantic_window.clear();
+            self.preedit.push(first);
+        }
+        true
     }
 
     fn handle_key(&mut self, event: &KeyEvent, surrounding_before: Option<&str>) -> EngineAction {
@@ -464,10 +535,18 @@ impl ZetaEngine {
             };
         }
 
-        // Check before reconciling the line or opening/confirming a picker.
-        if self.active_raw().is_empty()
-            && let Some(last) = &self.last_commit
-            && !last.matches_caret(event, surrounding_before)
+        // Popup preedit is outside the editor prefix. Recheck the previous
+        // confirmation even during composition before using it for a repair.
+        if let Some(last) = &self.last_commit
+            && (self.active_raw().is_empty() || last.popup_space)
+            && (!last.matches_caret(event, surrounding_before)
+                || (last.popup_space
+                    && last.undo.backspaces == 0
+                    && !self
+                        .ctx
+                        .line_buf
+                        .current_line()
+                        .ends_with(&last.committed_text)))
         {
             self.last_commit = None;
             self.syllable_picker = None;
@@ -492,7 +571,18 @@ impl ZetaEngine {
                 self.semantic_window.clear();
                 self.ctx.reconcile_surrounding(Some(before));
             }
-            if self.preedit.is_empty() && self.stream_word.is_empty() {
+            // The first fresh snapshot after a clear can arrive mid-word.
+            // It contains just the echoed stream keys (nothing for popup).
+            // A partial echo of a longer word is not evidence of a clear.
+            let cleared = !self.active_raw().is_empty()
+                && before == self.stream_word
+                && before != self.ctx.line_buf.current_line();
+            if cleared {
+                self.last_commit = None;
+                self.dotted_prefix = None;
+                self.semantic_window.clear();
+            }
+            if self.active_raw().is_empty() || cleared {
                 // Some clients echo the previous field for the first key after
                 // clearing. Recover the literal prefix once the fresh echo arrives.
                 let was_inline = self.ctx.sub_mode == SubMode::InlineCodePassThrough
@@ -678,15 +768,7 @@ impl ZetaEngine {
                 return None;
             }
             let next = self.stream_word.as_str();
-            let phrase = self.lexicon.is_phrase_continuation(&last.raw_input, next);
-            let common_pair = self
-                .lexicon
-                .common_rank(&last.raw_input)
-                .is_some_and(|r| r <= 200)
-                && self.lexicon.contains_or_inflected(next)
-                && (!crate::lexicon::is_valid_full_pinyin_sequence(next)
-                    || self.lexicon.common_rank(next).is_some_and(|r| r <= 100));
-            if !phrase && !common_pair {
+            if !self.lexicon.is_english_pair(&last.raw_input, next) {
                 return None;
             }
             let visible = format!("{}{}", last.committed_text, self.stream_word);
@@ -1001,6 +1083,7 @@ impl ZetaEngine {
             forced_lang,
             &mut self.spelling,
             self.personal.as_deref(),
+            None,
         );
         self.apply_deleted_text_demotion(&raw, &mut fusion.candidates);
         let assembled = self.apply_session_correction_boost(&raw, &mut fusion.candidates);
@@ -1106,6 +1189,7 @@ impl ZetaEngine {
                 alt_cursor: 0,
                 app_category: self.ctx.app_category,
                 sub_mode: self.ctx.sub_mode,
+                popup_space: false,
                 from_stream_replace: true,
                 trailing_punct: Some(boundary_ch),
                 timestamp: Instant::now(),
@@ -1171,6 +1255,7 @@ impl ZetaEngine {
             alt_cursor: 0,
             app_category: self.ctx.app_category,
             sub_mode: self.ctx.sub_mode,
+            popup_space: false,
             from_stream_replace: true,
             trailing_punct: trailing,
             timestamp: Instant::now(),
@@ -1556,6 +1641,9 @@ impl ZetaEngine {
 
         if self.ctx.sub_mode.is_pass_through() {
             self.last_adapted_punct = None;
+            self.popup_echo = (self.ctx.sub_mode == SubMode::InlineCodePassThrough
+                && ch.is_ascii_alphabetic())
+            .then_some(ch);
             self.ctx.observe_passthrough_char(ch);
             self.last_commit_was_chinese = false;
             return EngineAction::PassThrough {
@@ -1624,7 +1712,7 @@ impl ZetaEngine {
             }
             keysym::BACKSPACE => {
                 self.preedit.pop();
-                if self.preedit.is_empty() {
+                if self.preedit.len() <= usize::from(self.popup_echo.is_some()) {
                     self.clear_active_composition();
                     return EngineAction::UpdatePreedit {
                         revision: self.bump_revision(),
@@ -1640,17 +1728,7 @@ impl ZetaEngine {
                 }
                 return self.recompute_preedit();
             }
-            keysym::SPACE => {
-                // Record SQLite memory only on cross-language override; always record 30m session
-                // preference if the user picked a non-#1 homophone (e.g. `予以` -> `语义`).
-                let cross_lang_override = self.selected_index != 0
-                    && self
-                        .candidates
-                        .first()
-                        .zip(self.candidates.get(self.selected_index))
-                        .is_some_and(|(a, b)| a.lang != b.lang);
-                return self.commit_selected_candidate(cross_lang_override, self.selected_index != 0);
-            }
+            keysym::SPACE => return self.confirm_popup_word(None),
             keysym::DOWN | keysym::RIGHT => {
                 if !self.candidates.is_empty() {
                     self.selected_index = (self.selected_index + 1) % self.candidates.len();
@@ -1693,6 +1771,15 @@ impl ZetaEngine {
                 return self.make_update_action(None);
             }
 
+            // A version prefix competes with numeric candidate shortcuts.
+            // Resolve it before the digit can select a Rime initial for v.
+            if self.selected_index == 0
+                && ch.is_ascii_digit()
+                && self.preedit.eq_ignore_ascii_case("v")
+            {
+                return self.commit_popup_literal(ch);
+            }
+
             // Digit 1..=9 selects within the current candidate page — records instant 30m session
             // preference on homophone change (`予以` -> `语义`) without locking SQLite memory.
             if ('1'..='9').contains(&ch) {
@@ -1716,47 +1803,121 @@ impl ZetaEngine {
                 return self.recompute_preedit();
             }
 
-            // Phase 2.1 fix: code expression openers after an English/identifier preedit
-            // (e.g. `print(` in chat mode!) commit raw ASCII + half-width `(` and seamlessly
-            // transition `ctx` into `InlineCodePassThrough` so `"aaa")` never triggers Chinese!
-            if is_code_expr_opener(ch, &self.preedit, &self.candidates, &self.lexicon) {
-                let mut raw = self.preedit.clone();
-                raw.push(ch);
-                return self.commit_literal(raw, 0);
+            // A drive letter can have a Chinese initial as its top candidate.
+            let drive = ch == ':'
+                && self.selected_index == 0
+                && self.preedit.len() == 1
+                && self.preedit.as_bytes()[0].is_ascii_alphabetic();
+            if drive || is_code_expr_opener(ch, &self.preedit, &self.candidates, &self.lexicon) {
+                return self.commit_popup_literal(ch);
             }
 
-            // Other punctuation commits current top candidate + adapted punctuation
             if ch.is_ascii_punctuation() {
-                let mut action = self.commit_selected_candidate(false, self.selected_index != 0);
-                if let EngineAction::Commit {
-                    ref mut text,
-                    ref mut semantic_trigger,
-                    ..
-                } = action
-                {
-                    let ends_zh = ends_with_cjk(text);
-                    let adapted = self.adapt_punct(ch, ends_zh);
-                    if adapted != ch {
-                        self.record_adapted_punct(ch, adapted);
-                    } else {
-                        self.last_adapted_punct = None;
-                    }
-                    text.push(adapted);
-                    self.ctx.observe_passthrough_char(adapted);
-                    if let Some(ref mut last) = self.last_commit {
-                        last.committed_text.push(adapted);
-                        last.trailing_punct = Some(adapted);
-                    }
-                    if let Some(last_tok) = self.semantic_window.back_mut() {
-                        last_tok.trailing_punct = Some(adapted);
-                    }
-                    *semantic_trigger = self.build_semantic_trigger();
-                }
-                return action;
+                return self.confirm_popup_word(Some(ch));
             }
         }
 
         self.make_update_action(None)
+    }
+
+    fn commit_popup_literal(&mut self, ch: char) -> EngineAction {
+        let mut text = std::mem::take(&mut self.preedit);
+        if self
+            .last_commit
+            .as_ref()
+            .and_then(LastCommit::confirmed_popup_word)
+            .is_some()
+        {
+            text.insert(0, ' ');
+        }
+        text.push(ch);
+        self.commit_literal(text, 0)
+    }
+
+    /// Space confirms the highlighted candidate. Defer a separator until
+    /// another English word follows. Commands need their spaces immediately,
+    /// before a flag, a filename or the next pinyin word.
+    fn confirm_popup_word(&mut self, punctuation: Option<char>) -> EngineAction {
+        let selected = self.selected_index != 0;
+        let literal = !selected
+            && self
+                .candidates
+                .first()
+                .is_some_and(|top| top.lang == CandidateLang::English && top.text == self.preedit);
+        let mut leading = String::new();
+        let mut delete = 0;
+        let mut separator = punctuation;
+        if literal {
+            let line = self.ctx.line_buf.current_line();
+            let command = self.lexicon.is_cli_command(&self.preedit)
+                && (line.trim().is_empty() || ends_with_cjk(line) || line.ends_with(' '));
+            let previous = self.last_commit.as_ref().filter(|last| last.popup_space);
+            if punctuation.is_none()
+                && (command || previous.is_some_and(|last| last.trailing_punct == Some(' ')))
+            {
+                separator = Some(' ');
+            }
+            if let Some(last) = previous {
+                if last.chosen_lang == CandidateLang::Chinese
+                    && last.trailing_punct.is_none()
+                    && last.manual_target == ManualTarget::Ordinary
+                    && !self.is_assembled_word(&last.raw_input, &last.committed_text)
+                    && line.trim_start() == last.committed_text
+                    && self.lexicon.is_english_pair(&last.raw_input, &self.preedit)
+                {
+                    // As in stream mode, a second word can disambiguate an
+                    // initial homophone. The caret check runs on every key.
+                    delete = last.committed_text.chars().count();
+                    leading = format!("{} ", last.raw_input);
+                } else if last.confirmed_popup_word().is_some()
+                    || (command
+                        && self.config.lexicon.auto_space_cjk_latin
+                        && ends_with_cjk(&last.committed_text))
+                {
+                    leading.push(' ');
+                }
+            }
+        }
+
+        if delete > 0 {
+            self.ctx.observe_backspace(delete);
+            self.semantic_window.clear();
+        }
+        if !leading.is_empty() {
+            self.ctx.observe_committed(&leading);
+        }
+        let cross_lang = selected
+            && punctuation.is_none()
+            && self
+                .candidates
+                .first()
+                .zip(self.candidates.get(self.selected_index))
+                .is_some_and(|(a, b)| a.lang != b.lang);
+        let mut action = self.commit_selected_candidate(cross_lang, selected);
+        if let EngineAction::Commit {
+            text,
+            delete_before_chars,
+            semantic_trigger,
+            ..
+        } = &mut action
+        {
+            if let Some(last) = self.last_commit.as_mut() {
+                last.popup_space = !selected && punctuation.is_none();
+            }
+            text.insert_str(0, &leading);
+            *delete_before_chars = delete;
+            if let Some(ch) = separator {
+                let adapted = self.adapt_punct(ch, ends_with_cjk(text));
+                if adapted != ch {
+                    self.record_adapted_punct(ch, adapted);
+                }
+                text.push(adapted);
+                self.record_trailing_separator(adapted);
+                self.ctx.observe_passthrough_char(adapted);
+                *semantic_trigger = self.build_semantic_trigger();
+            }
+        }
+        action
     }
 
     fn recompute_preedit(&mut self) -> EngineAction {
@@ -1788,6 +1949,9 @@ impl ZetaEngine {
             forced_lang,
             &mut self.spelling,
             self.personal.as_deref(),
+            self.last_commit
+                .as_ref()
+                .and_then(LastCommit::confirmed_popup_word),
         );
         self.apply_deleted_text_demotion(&raw, &mut fusion.candidates);
         let assembled = self.apply_session_correction_boost(&raw, &mut fusion.candidates);
@@ -1903,6 +2067,7 @@ impl ZetaEngine {
             alt_cursor: 0,
             app_category,
             sub_mode,
+            popup_space: false,
             from_stream_replace,
             trailing_punct: None,
             timestamp: Instant::now(),
@@ -2144,6 +2309,7 @@ impl ZetaEngine {
         let app_cat = last.app_category;
         let sub_m = last.sub_mode;
 
+        last.popup_space = false;
         last.committed_text = new_committed.clone();
         last.chosen_lang = replacement.lang;
         last.undo.previous_choice = last.alternatives.iter().position(|c| c.text == prev_core);
@@ -2528,6 +2694,7 @@ impl ZetaEngine {
             alt_cursor: 0,
             app_category: self.ctx.app_category,
             sub_mode: self.ctx.sub_mode,
+            popup_space: false,
             from_stream_replace: true,
             trailing_punct: None,
             timestamp: Instant::now(),
@@ -2746,6 +2913,7 @@ impl ZetaEngine {
                 alt_cursor: 0,
                 app_category: self.ctx.app_category,
                 sub_mode: self.ctx.sub_mode,
+                popup_space: false,
                 from_stream_replace: false,
                 trailing_punct: None,
                 timestamp: Instant::now(),
@@ -3322,7 +3490,201 @@ mod tests {
             keysym::BACKSPACE,
             KeyModifiers { alt: true, ..Default::default() },
         );
-        assert!(matches!(e.process_key(&undo, Some(&field)), EngineAction::PassThrough { .. }));
+        assert!(matches!(
+            e.process_key(&undo, Some(&field)),
+            EngineAction::PassThrough { .. }
+        ));
+    }
+
+    #[test]
+    fn popup_preserves_drive_letters_and_versions_before_pinyin() {
+        for literal in [
+            r"C:\Users\nihao\dayin.txt",
+            "d:/nihao/dayin",
+            "v1.2.3",
+            "V20.12.0",
+            "v0.9.1",
+            "v1.2.3-rc1",
+        ] {
+            let mut e = writing_engine(InputMode::PreeditPopup);
+            assert_eq!(
+                type_str(&mut e, &format!("{literal} ceshi ")),
+                format!("{literal} 测试"),
+                "{literal}"
+            );
+        }
+        // Rime offers Chinese initials even for single drive letters.
+        let mut e = writing_engine(InputMode::PreeditPopup);
+        type_str(&mut e, "D");
+        e.candidates[0].lang = CandidateLang::Chinese;
+        e.candidates[0].text = "的".into();
+        assert_eq!(type_str(&mut e, r":\nihao ceshi "), r"D:\nihao 测试");
+        let mut e = writing_engine(InputMode::PreeditPopup);
+        assert_eq!(type_str(&mut e, "nihao1nihao:"), "你好你好：");
+    }
+
+    #[test]
+    fn popup_recovers_a_letter_echoed_after_clearing_a_path() {
+        for (keys, goal) in [
+            ("ceshi ", "测试"),
+            ("make test ceshi ", "make test 测试"),
+            ("ceshi\n", "ceshi"),
+        ] {
+            let mut e = writing_engine(InputMode::PreeditPopup);
+            let mut text = String::new();
+            for (i, ch) in keys.chars().enumerate() {
+                let before = if i == 0 { "nihao/" } else { &text };
+                let key = if ch == '\n' {
+                    KeyEvent::special(keysym::RETURN, KeyModifiers::none())
+                } else {
+                    KeyEvent::from_char(ch)
+                };
+                match e.process_key(&key, Some(before)) {
+                    EngineAction::PassThrough { .. } => text.push(ch),
+                    EngineAction::Commit {
+                        text: added,
+                        delete_before_chars,
+                        ..
+                    } => {
+                        for _ in 0..delete_before_chars {
+                            assert!(text.pop().is_some());
+                        }
+                        text.push_str(&added);
+                    }
+                    EngineAction::UpdatePreedit { preedit, .. } if i == 1 => {
+                        assert_eq!(preedit, ch.to_string());
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(text, goal);
+        }
+    }
+
+    #[test]
+    fn popup_never_deletes_an_echo_that_is_no_longer_at_the_caret() {
+        for before in [None, Some(""), Some("other c")] {
+            let mut e = writing_engine(InputMode::PreeditPopup);
+            e.process_key(&KeyEvent::from_char('c'), Some("src/"));
+            for ch in "eshi".chars() {
+                e.process_key(&KeyEvent::from_char(ch), Some("c"));
+            }
+            assert_eq!(e.preedit(), "ceshi");
+            assert!(!matches!(
+                e.process_key(&KeyEvent::from_char(' '), before),
+                EngineAction::Commit { .. }
+            ));
+            assert!(e.preedit().is_empty());
+        }
+    }
+
+    #[test]
+    fn fresh_echo_after_clearing_drops_previous_prose_before_a_command() {
+        for mode in [InputMode::PreeditPopup, InputMode::StreamReplace] {
+            for (stale, command) in [("旧内容", "make "), ("previous", "git ")] {
+                let mut e = writing_engine(mode);
+                let mut text = String::new();
+                for (i, ch) in command.chars().enumerate() {
+                    let before = if i == 0 { stale } else { &text };
+                    match e.process_key(&KeyEvent::from_char(ch), Some(before)) {
+                        EngineAction::PassThrough { .. } => text.push(ch),
+                        EngineAction::Commit {
+                            text: added,
+                            delete_before_chars,
+                            ..
+                        } => {
+                            assert_eq!(delete_before_chars, 0);
+                            text.push_str(&added);
+                        }
+                        EngineAction::UpdatePreedit { .. } => {}
+                    }
+                }
+                assert_eq!(text, command, "{mode:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn popup_preserves_command_words_and_returns_to_pinyin() {
+        for (keys, expected) in [
+            ("make test ", "make test "),
+            ("make clean ceshi ", "make clean 测试"),
+            ("make -j4 ceshi ", "make -j4 测试"),
+            (
+                "git diff -- src/main.rs ceshi ",
+                "git diff -- src/main.rs 测试",
+            ),
+            ("nihao git diff ", "你好 git diff "),
+            ("nihao make ", "你好马克"),
+        ] {
+            assert_eq!(
+                type_str(&mut writing_engine(InputMode::PreeditPopup), keys),
+                expected,
+                "{keys}"
+            );
+        }
+    }
+
+    #[test]
+    fn popup_space_confirms_words_and_enter_commits_raw_input() {
+        for (keys, expected) in [
+            ("he ", "和"),
+            ("wo he nihao ", "我和你好"),
+            ("hello ", "hello"),
+            ("hello world ", "hello world"),
+            ("hello   world   ", "hello  world  "),
+            ("can you help me ", "can you help me"),
+            ("can you help me?", "can you help me?"),
+            ("hello world.", "hello world."),
+            ("can you make it ", "can you make it"),
+            ("he is a developer ", "he is a developer"),
+            ("he\n is\n ", "he is "),
+            ("nihao\n", "nihao"),
+        ] {
+            assert_eq!(
+                type_str(&mut writing_engine(InputMode::PreeditPopup), keys),
+                expected,
+                "{keys}"
+            );
+        }
+    }
+
+    #[test]
+    fn popup_undo_keeps_the_interword_space() {
+        let mut e = writing_engine(InputMode::PreeditPopup);
+        let mut text = String::new();
+        for ch in "can you ".chars() {
+            if let EngineAction::Commit { text: added, .. } =
+                e.process_key(&KeyEvent::from_char(ch), Some(&text))
+            {
+                text.push_str(&added);
+            }
+        }
+        assert_eq!(text, "can you");
+        assert!(matches!(
+            e.process_key(&undo_key(), Some(&text)),
+            EngineAction::Commit { text, delete_before_chars: 3, .. } if text == "有"
+        ));
+    }
+
+    #[test]
+    fn popup_never_rewrites_a_numbered_selection_or_a_stale_prefix() {
+        let mut e = writing_engine(InputMode::PreeditPopup);
+        assert_eq!(type_str(&mut e, "he1is "), "和is");
+        let mut e = writing_engine(InputMode::PreeditPopup);
+        for ch in "he ".chars() {
+            e.process_key(&KeyEvent::from_char(ch), Some(""));
+        }
+        for ch in "is".chars() {
+            e.process_key(&KeyEvent::from_char(ch), Some("和"));
+        }
+        assert!(matches!(
+            e.process_key(&KeyEvent::from_char(' '), Some("其他和")),
+            EngineAction::Commit {
+                delete_before_chars: 0,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -4639,6 +5001,7 @@ mod tests {
                 alt_cursor: 0,
                 app_category: AppCategory::ChatWriting,
                 sub_mode: SubMode::BilingualAuto,
+                popup_space: false,
                 from_stream_replace: true,
                 timestamp: Instant::now(),
             });

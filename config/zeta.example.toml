@@ -38,7 +38,7 @@ undo_window_ms = 10000
 
 [context]
 # App class overrides (lowercase substring matches)
-terminal_apps = ["kitty", "alacritty", "foot", "ghostty", "wezterm", "konsole", "gnome-terminal", "xterm", "tmux"]
+terminal_apps = ["kitty", "alacritty", "foot", "ghostty", "wezterm", "konsole", "gnome-terminal", "windowsterminal.exe", "xterm", "tmux"]
 editor_apps = ["code", "cursor", "zed", "nvim", "neovim", "vim", "helix", "sublime", "jetbrains", "idea", "clion", "rustrover", "pycharm", "goland"]
 markdown_apps = ["obsidian", "typora", "logseq", "notion"]
 

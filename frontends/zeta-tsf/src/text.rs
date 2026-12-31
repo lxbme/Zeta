@@ -225,10 +225,15 @@ fn deletion(range: &ITfRange, ec: u32, before: &str, count: usize) -> Result<()>
     let units = expected.encode_utf16().count() as i32;
     let mut shifted = 0;
     unsafe {
-        range.ShiftStart(ec, -units, &mut shifted, std::ptr::null())?;
-    }
-    if shifted != -units || text(range, ec)? != expected {
-        return Err(E_FAIL.into());
+        // A popup can repair the word immediately before the composition.
+        // Verify just that prefix, then include the preedit in the same edit.
+        let prefix = range.Clone()?;
+        prefix.Collapse(ec, TF_ANCHOR_START)?;
+        prefix.ShiftStart(ec, -units, &mut shifted, std::ptr::null())?;
+        if shifted != -units || text(&prefix, ec)? != expected {
+            return Err(E_FAIL.into());
+        }
+        range.ShiftStartToRange(ec, &prefix, TF_ANCHOR_START)?;
     }
     Ok(())
 }
@@ -269,6 +274,13 @@ impl Editor {
         );
         let path = zeta_client::load_socket_path(None).map_err(|_| E_FAIL)?;
         let mut client = InputClient::new(path, id);
+        // The TSF DLL runs in the editor. The foreground hook can still
+        // describe the previous app when the terminal starts accepting keys.
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(name) = exe.file_name().and_then(|s| s.to_str())
+        {
+            client.set_app_class(name.to_owned());
+        }
         client.try_focus(false).ok_or(E_FAIL)?;
         let feed = crate::events::Feed::new(&mut client);
         Ok(Self {
@@ -498,9 +510,6 @@ impl Editor {
                 text: replacement,
                 learning_token,
             } => unsafe {
-                if self.composition.is_some() && delete_before_chars != 0 {
-                    return Err(E_FAIL.into());
-                }
                 if classic.is_none() {
                     deletion(&range, ec, before, delete_before_chars)?;
                 }
