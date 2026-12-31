@@ -65,6 +65,19 @@ struct RepeatState {
     interval: Duration,
 }
 
+struct CommitTarget {
+    before: String,
+    from_preedit: bool,
+}
+
+impl CommitTarget {
+    fn matches(&self, editor: &PendingImState) -> bool {
+        editor.has_surrounding
+            && editor.surrounding_cursor == editor.surrounding_anchor
+            && editor.surrounding_text.get(..editor.surrounding_cursor) == Some(&self.before)
+    }
+}
+
 pub struct WaylandImeState {
     pub conn: Connection,
     client: InputClient,
@@ -100,6 +113,9 @@ pub struct WaylandImeState {
     strict_serial: bool,
     serial_before_commit: Option<u32>,
     pending: PendingImState,
+    // Expected prefix after a replacement, independent of partial client echoes.
+    post_commit: Option<CommitTarget>,
+    surrounding_serial: u32,
     learning_receipt: Option<learning::Receipt>,
     collection: Option<collection::Collection>,
     serial: u32,
@@ -153,6 +169,8 @@ impl WaylandImeState {
                 && std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_none(),
             serial_before_commit: None,
             pending: PendingImState::default(),
+            post_commit: None,
+            surrounding_serial: 0,
             learning_receipt: None,
             collection: None,
             serial: 0,
@@ -354,6 +372,7 @@ impl WaylandImeState {
     }
 
     fn reset_session(&mut self) {
+        self.post_commit = None;
         self.session.invalidate();
         self.learning_receipt = None;
         let reset = self.client.reset();
@@ -363,7 +382,96 @@ impl WaylandImeState {
             (self.session.field.active && self.pending.learning_suspended) || !reset;
     }
 
+    fn remember_commit(&mut self, from_preedit: bool) {
+        self.post_commit = self
+            .session
+            .context
+            .before
+            .clone()
+            .map(|before| CommitTarget {
+                before,
+                from_preedit,
+            });
+    }
+
+    // The daemon sees only text before the caret. A selection or an edit to
+    // the right can leave that prefix unchanged. Until insertion is echoed,
+    // intermediate deletions to the left are part of our own transaction.
+    fn commit_target_changed(&self, text: &str, cursor: usize, anchor: usize) -> bool {
+        let Some(target) = &self.post_commit else {
+            return false;
+        };
+        let old = &self.pending;
+        let right_changed = old.has_surrounding
+            && text.get(cursor..) != old.surrounding_text.get(old.surrounding_cursor..);
+        let left_changed = !self.session.context.is_predicted()
+            && target.matches(old)
+            && text.get(..cursor) != Some(&target.before);
+        cursor != anchor || right_changed || left_changed
+    }
+
+    fn refresh_commit_target(&mut self) -> bool {
+        if self.post_commit.is_none() || !self.pending.has_surrounding || self.im_queue.is_none() {
+            return true;
+        }
+        if !self.dispatch_im(true) {
+            return false;
+        }
+        let Some(target) = &self.post_commit else {
+            return false;
+        };
+        let deadline = Instant::now() + Duration::from_millis(30);
+        if !target.from_preedit {
+            // After plain keyboard input GTK reports cursor moves directly.
+            return self.wait_for_commit_target(deadline, None);
+        }
+        // GTK can report a rectangle-only update using the previous cursor
+        // while the first request is in flight. Clear and restore the empty
+        // preedit in separate transactions. Require a new matching snapshot
+        // for each, without inserting or deleting text.
+        for restore in [false, true] {
+            let Some(im) = &self.im else { return false };
+            if restore {
+                im.set_preedit_string(String::new(), 0, 0);
+            }
+            im.commit(self.serial);
+            if !self.wait_for_commit_target(deadline, Some(self.surrounding_serial)) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn wait_for_commit_target(
+        &mut self,
+        deadline: Instant,
+        previous_snapshot: Option<u32>,
+    ) -> bool {
+        let focus = self.session.focus();
+        let waiting = |state: &Self| {
+            previous_snapshot == Some(state.surrounding_serial)
+                || state.pending.in_batch
+                || state
+                    .post_commit
+                    .as_ref()
+                    .is_none_or(|t| !t.matches(&state.pending))
+        };
+        self.wait_for_im(deadline, |state| {
+            state.session.focus() == focus && waiting(state)
+        });
+        if self.session.focus() != focus || !self.session.field.editable() {
+            return false;
+        }
+        if waiting(self) {
+            self.reset_session();
+            self.hide_popup();
+            return false;
+        }
+        true
+    }
+
     fn commit_preedit(&mut self, preedit: &str, cursor: usize) {
+        self.post_commit = None;
         if !self.dispatch_im(true) {
             return;
         }
@@ -526,6 +634,11 @@ impl WaylandImeState {
         text: &str,
         learning_token: Option<String>,
     ) {
+        // A hint-only Commit must leave both the target and the client's
+        // pending snapshot intact.
+        if delete_before_chars == 0 && text.is_empty() && !self.session.field.has_preedit {
+            return;
+        }
         self.learning_receipt = None;
         let original_serial = self.serial;
         // Keep the locally predicted prefix separate from partial client echoes.
@@ -560,6 +673,21 @@ impl WaylandImeState {
                     .pending
                     .delete_bytes(expected.as_deref(), delete_before_chars);
             }
+        }
+        let replacing = self
+            .post_commit
+            .take()
+            .filter(|target| delete_before_chars > 0 && Some(&target.before) == expected.as_ref());
+        if replacing.is_some()
+            && self.pending.has_surrounding
+            && self
+                .pending
+                .delete_bytes(expected.as_deref(), delete_before_chars)
+                .is_none()
+        {
+            // Never turn a rejected undo into a burst of virtual Backspaces.
+            self.reset_session();
+            return;
         }
         let cleared_mods =
             delete_bytes.is_none() && delete_before_chars > 0 && (depressed != 0 || latched != 0);
@@ -625,7 +753,10 @@ impl WaylandImeState {
                 return;
             }
         }
-        let clear_preedit = std::mem::take(&mut self.session.field.has_preedit);
+        // Reset the empty preedit on each flip in a popup sequence. GTK
+        // otherwise stops answering the next state-only commit.
+        let clear_preedit = std::mem::take(&mut self.session.field.has_preedit)
+            || replacing.is_some_and(|target| target.from_preedit);
         let submit = |serial| {
             if let Some(bytes) = delete_bytes {
                 im.delete_surrounding_text(bytes, 0);
@@ -703,6 +834,9 @@ impl WaylandImeState {
         self.session
             .context
             .replace(expected, delete_before_chars, text);
+        if !text.is_empty() {
+            self.remember_commit(clear_preedit);
+        }
 
         if cleared_mods {
             if let Some(ref vk) = self.vk {
@@ -735,12 +869,30 @@ impl WaylandImeState {
             }
         }
         self.collection = None;
+        // A state-only request consumes GTK's pending preedit. Don't spend
+        // it on unrelated shortcuts such as Copy.
+        let check_before_key =
+            key.modifiers.has_non_shift() && key.logical == LogicalKey::Backspace;
+        if check_before_key && !self.refresh_commit_target() {
+            self.forward_app_press(time, evdev_key);
+            return;
+        }
         let effect = self.session.key(
             key,
             self.popup.theme.snapshot.doc.base.tab_picker_layout,
             |input| self.client.key(input),
         );
         if matches!(effect.edit, Edit::Forward) {
+            // A passed-through English word can also be flipped at its boundary.
+            if !key.modifiers.has_non_shift() {
+                match key.logical {
+                    LogicalKey::Character(' ' | '/' | ',' | '.' | '?' | '!' | ';' | ':') => {
+                        self.remember_commit(false);
+                    }
+                    LogicalKey::Escape | LogicalKey::Other(_) => {}
+                    _ => self.post_commit = None,
+                }
+            }
             if matches!(effect.panel, Panel::Hide) {
                 self.hide_popup();
             }
@@ -748,6 +900,19 @@ impl WaylandImeState {
         } else {
             if !is_repeat {
                 self.grabbed_keys.insert(evdev_key);
+            }
+            // Also protect unmodified custom bindings and picker confirmation.
+            if !check_before_key
+                && matches!(
+                    effect.edit,
+                    Edit::Replace {
+                        delete_before_chars: 1..,
+                        ..
+                    }
+                )
+                && !self.refresh_commit_target()
+            {
+                return;
             }
             self.execute(effect, qh);
         }
@@ -947,6 +1112,11 @@ impl Dispatch<ZwpInputMethodV2, ()> for WaylandImeState {
         state.pending.in_batch = true;
         match event {
             zwp_input_method_v2::Event::Activate => {
+                if state.post_commit.is_some()
+                    || state.session.field.active && !state.pending.has_surrounding
+                {
+                    state.reset_session();
+                }
                 state.cancel_collection();
                 state.learning_receipt = None;
                 // Some clients reactivate the same widget. Keep typing
@@ -977,6 +1147,12 @@ impl Dispatch<ZwpInputMethodV2, ()> for WaylandImeState {
                 cursor,
                 anchor,
             } => {
+                if state.commit_target_changed(&text, cursor as usize, anchor as usize) {
+                    // Also stop a replacement already waiting on dispatch_im().
+                    state.session.change_focus();
+                    state.reset_session();
+                    state.hide_popup();
+                }
                 if state.pending.fresh_surrounding {
                     state.learning_receipt = None;
                 }
@@ -1072,6 +1248,9 @@ impl Dispatch<ZwpInputMethodV2, ()> for WaylandImeState {
                         }
                         learning::Outcome::Reject => {}
                     }
+                }
+                if state.pending.fresh_surrounding {
+                    state.surrounding_serial = state.serial;
                 }
                 state.pending.fresh_surrounding = false;
                 let change = state.session.observe(&state.pending);
@@ -1320,6 +1499,78 @@ delegate_noop!(WaylandImeState: ignore ZwpVirtualKeyboardV1);
 mod replacement_tests {
     use super::*;
     use zeta_frontend::is_partial_echo;
+
+    #[test]
+    fn a_confirmed_commit_expires_on_selection_caret_or_right_hand_edits() {
+        use zwp_input_method_v2::Event::{Done, SurroundingText};
+
+        let (client, _server) = UnixStream::pair().unwrap();
+        let conn = Connection::from_socket(client).unwrap();
+        let queue = conn.new_event_queue::<WaylandImeState>();
+        let qh = queue.handle();
+        let registry = conn.display().get_registry(&qh, ());
+        let seat = registry.bind::<WlSeat, _, _>(1, 7, &qh, ());
+        let manager = registry.bind::<ZwpInputMethodManagerV2, _, _>(2, 1, &qh, ());
+        let im = manager.get_input_method(&seat, &qh, ());
+        let mut ime = WaylandImeState::new(conn.clone(), "test".into(), PathBuf::new(), None);
+        ime.im = Some(im.clone());
+        ime.pending.active = true;
+        ime.session.field.active = true;
+        let echo = |ime: &mut WaylandImeState, text: &str, cursor, anchor| {
+            let update = SurroundingText {
+                text: text.into(),
+                cursor,
+                anchor,
+            };
+            for event in [update, Done] {
+                WaylandImeState::event(ime, &im, event, &(), &conn, &qh);
+            }
+        };
+
+        for (text, cursor, anchor) in [("你好", 6, 0), ("你好", 3, 3), ("你好尾", 6, 6)] {
+            echo(&mut ime, "nihao", 5, 5);
+            ime.apply_delete_and_commit(5, "你好", None);
+            ime.session.set_revision(7);
+            // GTK can echo the deletion and insertion separately.
+            echo(&mut ime, "", 0, 0);
+            echo(&mut ime, "你好", 6, 6);
+            echo(&mut ime, "你好", 6, 6);
+            assert!(ime.session.accepts(7));
+            echo(&mut ime, text, cursor, anchor);
+            assert!(!ime.session.accepts(7), "{text} {cursor}/{anchor}");
+        }
+
+        // A flip after a popup commit still needs a fresh snapshot at
+        // the next shortcut, even though there's no visible preedit.
+        echo(&mut ime, "", 0, 0);
+        ime.session.field.has_preedit = true;
+        ime.apply_delete_and_commit(0, "你好", None);
+        echo(&mut ime, "你好", 6, 6);
+        ime.apply_delete_and_commit(2, "nihao", None);
+        assert!(ime.post_commit.as_ref().unwrap().from_preedit);
+        ime.apply_delete_and_commit(0, "", None);
+        assert!(ime.post_commit.as_ref().unwrap().from_preedit);
+
+        // Even if the selection arrives just before the edit is sent, a
+        // rejected range must never fall back to virtual Backspaces.
+        echo(&mut ime, "nihao", 5, 5);
+        ime.pending.surrounding_anchor = 0;
+        ime.session.virtual_backspace = true;
+        ime.session.set_revision(8);
+        ime.apply_delete_and_commit(5, "你好", None);
+        assert!(!ime.session.accepts(8));
+        assert_eq!(ime.session.context.before.as_deref(), Some("nihao"));
+
+        // A Done without fresh surrounding text cannot confirm another edit.
+        ime.remember_commit(true);
+        let previous = ime.surrounding_serial;
+        echo(&mut ime, "nihao", 5, 5);
+        assert!(ime.wait_for_commit_target(Instant::now(), Some(previous)));
+        let current = ime.surrounding_serial;
+        WaylandImeState::event(&mut ime, &im, Done, &(), &conn, &qh);
+        assert!(!ime.wait_for_commit_target(Instant::now(), Some(current)));
+        assert!(ime.post_commit.is_none());
+    }
 
     #[test]
     fn late_echo_does_not_rewind_a_domain_or_dotted_name() {

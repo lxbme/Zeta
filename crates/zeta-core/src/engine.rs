@@ -24,10 +24,21 @@ const SESSION_CORRECTION_TTL_SECS: u64 = 1800;
 const MAX_SESSION_CORRECTIONS: usize = 128;
 const MAX_SEMANTIC_WINDOW_TOKENS: usize = 10;
 
+#[derive(Debug, Clone, Default)]
+struct UndoTarget {
+    /// Text preceding the replacement, when the editor supplied a snapshot.
+    /// The same word can occur at several positions in one field.
+    prefix: Option<String>,
+    /// Flip back to the candidate the user actually had, including mixed text.
+    previous_choice: Option<usize>,
+    backspaces: usize,
+}
+
 #[derive(Debug, Clone)]
 pub struct LastCommit {
     /// Identity of this exact selection, never inferred from matching text.
     manual_target: ManualTarget,
+    undo: UndoTarget,
     pub committed_text: String,
     pub raw_input: String,
     pub chosen_lang: CandidateLang,
@@ -38,6 +49,39 @@ pub struct LastCommit {
     pub from_stream_replace: bool,
     pub trailing_punct: Option<char>,
     pub timestamp: Instant,
+}
+
+fn without_last_chars(text: &str, count: usize) -> Option<&str> {
+    if count == 0 {
+        return Some(text);
+    }
+    let (end, _) = text.char_indices().rev().nth(count - 1)?;
+    Some(&text[..end])
+}
+
+impl LastCommit {
+    fn matches_caret(&self, event: &KeyEvent, before: Option<&str>) -> bool {
+        // A partially erased word is useful only for consecutive Backspaces
+        // (delete-and-retype learning), never as a replacement target.
+        if self.undo.backspaces > 0
+            && (event.keyval != keysym::BACKSPACE || event.modifiers != Default::default())
+        {
+            return false;
+        }
+        let Some(before) = before else {
+            // Clients without surrounding text can still undo within one focus.
+            return self.undo.prefix.is_none();
+        };
+        let Some(visible) = without_last_chars(&self.committed_text, self.undo.backspaces) else {
+            return false;
+        };
+        before.strip_suffix(visible).is_some_and(|prefix| {
+            self.undo
+                .prefix
+                .as_deref()
+                .is_none_or(|expected| prefix == expected)
+        })
+    }
 }
 
 #[derive(Default)]
@@ -121,7 +165,6 @@ pub struct ZetaEngine {
     /// When true (`TabPickerLayout::Grid`), `Up`/`Down` navigate by 3-column rows inside the Tab picker.
     tab_picker_grid: bool,
     next_picker_grid: bool,
-    manual_backspace_count: usize,
     recently_deleted: Option<DeletedCommit>,
     /// Session-lived (30m) correction cache so manual homophone fixes (`予以` -> `语义`)
     /// immediately apply for the rest of the session and feed the semantic verifier glossary.
@@ -195,7 +238,6 @@ impl ZetaEngine {
             syllable_picker: None,
             tab_picker_grid: false,
             next_picker_grid: false,
-            manual_backspace_count: 0,
             recently_deleted: None,
             recent_corrections: HashMap::new(),
             semantic_window: VecDeque::new(),
@@ -299,16 +341,9 @@ impl ZetaEngine {
     }
 
     pub fn set_window(&mut self, window: WindowInfo) {
-        if self.ctx.window != window {
-            self.invalidate_manual_edit();
-        }
-        self.dotted_prefix = None;
-        self.clear_active_composition();
+        // FocusIn can refer to a different field with identical window metadata.
+        self.reset();
         self.needs_stream_rehydrate = false;
-        self.last_commit_was_chinese = false;
-        self.last_adapted_punct = None;
-        self.semantic_window.clear();
-        self.pending_suggestion = None;
         self.ctx.set_window(window, &self.config.context);
     }
 
@@ -338,24 +373,23 @@ impl ZetaEngine {
     }
 
     pub fn reset(&mut self) {
-        self.invalidate_manual_edit();
+        self.manual.pending = None;
         self.dotted_prefix = None;
         self.clear_active_composition();
         self.needs_stream_rehydrate = true;
         self.last_commit_was_chinese = false;
         self.last_adapted_punct = None;
+        self.last_commit = None;
+        self.last_commit_was_semantic_fix = false;
+        self.pending_suggestion = None;
+        self.semantic_window.clear();
+        self.recently_deleted = None;
     }
 
     /// Mark an external insertion without feeding the transcript to the pinyin engine.
     pub fn voice_committed(&mut self) {
         self.reset();
         self.needs_stream_rehydrate = false;
-        self.last_commit = None;
-        self.last_commit_was_semantic_fix = false;
-        self.pending_suggestion = None;
-        self.semantic_window.clear();
-        self.recently_deleted = None;
-        self.manual_backspace_count = 0;
         self.ctx.observe_cursor_jump();
         self.bump_revision();
     }
@@ -384,6 +418,28 @@ impl ZetaEngine {
         event: &KeyEvent,
         surrounding_before: Option<&str>,
     ) -> EngineAction {
+        let action = self.handle_key(event, surrounding_before);
+        // Bind the new target to the actual edit, including popup selections,
+        // stream replacements and subsequent flips. A hint-only Commit edits nothing.
+        if let EngineAction::Commit {
+            text,
+            delete_before_chars,
+            ..
+        } = &action
+            && !text.is_empty()
+            && let Some(last) = &mut self.last_commit
+            && let Some(before) = surrounding_before
+        {
+            if let Some(prefix) = without_last_chars(before, *delete_before_chars) {
+                last.undo.prefix = Some(prefix.to_owned());
+            } else {
+                self.last_commit = None;
+            }
+        }
+        action
+    }
+
+    fn handle_key(&mut self, event: &KeyEvent, surrounding_before: Option<&str>) -> EngineAction {
         if !self.is_stream_picker_active() {
             self.tab_picker_grid = self.next_picker_grid;
         }
@@ -408,15 +464,16 @@ impl ZetaEngine {
             };
         }
 
+        // Check before reconciling the line or opening/confirming a picker.
+        if self.active_raw().is_empty()
+            && let Some(last) = &self.last_commit
+            && !last.matches_caret(event, surrounding_before)
+        {
+            self.last_commit = None;
+            self.syllable_picker = None;
+            self.stream_picker_active = false;
+        }
         if let Some(before) = surrounding_before {
-            if self.stream_word.is_empty()
-                && self.last_commit.as_ref().is_some_and(|last| {
-                    last.manual_target != ManualTarget::Ordinary
-                        && !before.ends_with(&last.committed_text)
-                })
-            {
-                self.invalidate_manual_edit();
-            }
             // Clearing a text view programmatically can leave the old token
             // active until the first key echo in the empty field. Only trim a
             // confirmed suffix, never a lagging echo of the word's beginning.
@@ -753,7 +810,6 @@ impl ZetaEngine {
                 self.last_adapted_punct = None;
                 self.last_commit = None;
                 self.semantic_window.clear();
-                self.manual_backspace_count = 0;
                 return EngineAction::PassThrough {
                     mode_badge: self.mode_badge(),
                     llm_trigger: None,
@@ -790,8 +846,15 @@ impl ZetaEngine {
                     semantic_trigger: None,
                 };
             }
-            keysym::LEFT | keysym::RIGHT | keysym::UP | keysym::DOWN | keysym::HOME
-            | keysym::END | keysym::DELETE => {
+            keysym::LEFT
+            | keysym::RIGHT
+            | keysym::UP
+            | keysym::DOWN
+            | keysym::HOME
+            | keysym::END
+            | keysym::PAGE_UP
+            | keysym::PAGE_DOWN
+            | keysym::DELETE => {
                 self.clear_active_composition();
                 self.ctx.observe_cursor_jump();
                 self.last_commit_was_chinese = false;
@@ -1027,8 +1090,15 @@ impl ZetaEngine {
             };
             committed_on_screen.push(boundary_ch);
             let replacement = add_space.then(|| (raw.len(), committed_on_screen.clone()));
+            // An English pass-through has no Commit action to capture the prefix.
             self.last_commit = Some(LastCommit {
                 manual_target: ManualTarget::Ordinary,
+                undo: UndoTarget {
+                    prefix: surrounding_before
+                        .and_then(|s| s.strip_suffix(&raw))
+                        .map(str::to_owned),
+                    ..Default::default()
+                },
                 committed_text: committed_on_screen,
                 raw_input: raw,
                 chosen_lang: CandidateLang::English,
@@ -1088,12 +1158,12 @@ impl ZetaEngine {
         let hint = build_stream_hint(&top.text, &alts);
         self.record_semantic_token(&raw, &top.text, trailing, &alts, top.lang);
 
-        self.manual_backspace_count = 0;
         self.recently_deleted = None;
         self.stream_picker_active = false;
         self.last_commit_was_semantic_fix = false;
         self.last_commit = Some(LastCommit {
             manual_target: ManualTarget::Ordinary,
+            undo: UndoTarget::default(),
             committed_text: committed.clone(),
             raw_input: raw,
             chosen_lang: top.lang,
@@ -1221,6 +1291,7 @@ impl ZetaEngine {
         self.last_commit_was_chinese = ends_with_cjk(&committed_word);
 
         last.alt_cursor = target_idx;
+        last.undo.previous_choice = None;
         last.committed_text = committed_word.clone();
         last.chosen_lang = next_cand.lang;
         last.trailing_punct = new_trailing;
@@ -1296,6 +1367,7 @@ impl ZetaEngine {
 
         let raw_clone = last.raw_input.clone();
         last.alt_cursor = target_idx;
+        last.undo.previous_choice = None;
         last.committed_text = next_text.clone();
         last.chosen_lang = next_cand.lang;
         last.trailing_punct = new_trailing;
@@ -1434,7 +1506,6 @@ impl ZetaEngine {
                 self.last_adapted_punct = None;
                 self.last_commit = None;
                 self.semantic_window.clear();
-                self.manual_backspace_count = 0;
                 return EngineAction::PassThrough {
                     mode_badge: self.mode_badge(),
                     llm_trigger: None,
@@ -1452,8 +1523,15 @@ impl ZetaEngine {
                     semantic_trigger: None,
                 };
             }
-            keysym::LEFT | keysym::RIGHT | keysym::UP | keysym::DOWN | keysym::HOME
-            | keysym::END | keysym::DELETE => {
+            keysym::LEFT
+            | keysym::RIGHT
+            | keysym::UP
+            | keysym::DOWN
+            | keysym::HOME
+            | keysym::END
+            | keysym::PAGE_UP
+            | keysym::PAGE_DOWN
+            | keysym::DELETE => {
                 self.ctx.observe_cursor_jump();
                 self.last_commit_was_chinese = false;
                 self.last_adapted_punct = None;
@@ -1808,7 +1886,6 @@ impl ZetaEngine {
         self.last_commit_was_chinese = ends_with_cjk(&text);
         self.last_adapted_punct = None;
         self.ctx.observe_committed(&text);
-        self.manual_backspace_count = 0;
         self.recently_deleted = None;
 
         if !raw_input.is_empty() {
@@ -1818,6 +1895,7 @@ impl ZetaEngine {
         self.last_commit_was_semantic_fix = false;
         self.last_commit = Some(LastCommit {
             manual_target: ManualTarget::Ordinary,
+            undo: UndoTarget::default(),
             committed_text: text.clone(),
             raw_input,
             chosen_lang,
@@ -2013,9 +2091,14 @@ impl ZetaEngine {
         let opposite = last.chosen_lang.opposite();
 
         let replacement = last
-            .alternatives
-            .iter()
-            .find(|c| c.text != prev_core && c.lang == opposite)
+            .undo
+            .previous_choice
+            .and_then(|index| last.alternatives.get(index))
+            .or_else(|| {
+                last.alternatives
+                    .iter()
+                    .find(|c| c.text != prev_core && c.lang == opposite)
+            })
             .or_else(|| last.alternatives.iter().find(|c| c.text != prev_core))
             .cloned()
             .or_else(|| {
@@ -2033,6 +2116,9 @@ impl ZetaEngine {
 
         let mut new_committed = replacement.text.clone();
         let is_zh = ends_with_cjk(&new_committed);
+        // Adapt punctuation against the replacement, not the old ASCII suffix.
+        self.ctx.observe_backspace(delete_chars);
+        self.ctx.observe_committed(&new_committed);
         let new_trailing = match trailing {
             Some(' ') if is_zh => None,
             Some(p) => {
@@ -2044,14 +2130,13 @@ impl ZetaEngine {
                     normalized
                 };
                 new_committed.push(adapted);
+                self.ctx.observe_passthrough_char(adapted);
                 Some(adapted)
             }
             None => None,
         };
         last.trailing_punct = new_trailing;
 
-        self.ctx.observe_backspace(delete_chars);
-        self.ctx.observe_committed(&new_committed);
         self.last_commit_was_chinese = ends_with_cjk(&new_committed);
         self.last_adapted_punct = None;
 
@@ -2061,7 +2146,12 @@ impl ZetaEngine {
 
         last.committed_text = new_committed.clone();
         last.chosen_lang = replacement.lang;
-        last.alt_cursor += 1;
+        last.undo.previous_choice = last.alternatives.iter().position(|c| c.text == prev_core);
+        last.alt_cursor = last
+            .alternatives
+            .iter()
+            .position(|c| c.text == replacement.text)
+            .unwrap_or(0);
         last.timestamp = Instant::now();
 
         if let Some(tok) = self.semantic_window.back_mut() {
@@ -2124,14 +2214,15 @@ impl ZetaEngine {
 
     fn track_manual_backspace_retype(&mut self) {
         self.invalidate_manual_edit();
-        let Some(ref last) = self.last_commit else {
+        let Some(ref mut last) = self.last_commit else {
             return;
         };
         if last.timestamp.elapsed() > Duration::from_secs(6) {
+            self.last_commit = None;
             return;
         }
-        self.manual_backspace_count += 1;
-        if self.manual_backspace_count >= last.committed_text.chars().count() {
+        last.undo.backspaces += 1;
+        if last.undo.backspaces >= last.committed_text.chars().count() {
             let core_text = if let Some(p) = last.trailing_punct {
                 last.committed_text
                     .strip_suffix(p)
@@ -2147,7 +2238,6 @@ impl ZetaEngine {
                 timestamp: Instant::now(),
             });
             self.last_commit = None;
-            self.manual_backspace_count = 0;
         }
     }
 
@@ -2413,6 +2503,7 @@ impl ZetaEngine {
         self.last_commit_was_semantic_fix = true;
         self.last_commit = Some(LastCommit {
             manual_target: ManualTarget::Ordinary,
+            undo: UndoTarget::default(),
             committed_text: sugg.full_replacement.clone(),
             raw_input: sugg.raw_input.clone(),
             chosen_lang: new_lang,
@@ -2630,6 +2721,7 @@ impl ZetaEngine {
             self.last_commit_was_semantic_fix = false;
             self.last_commit = Some(LastCommit {
                 manual_target: ManualTarget::Ordinary,
+                undo: UndoTarget::default(),
                 committed_text: s.clone(),
                 raw_input: raw_s.clone(),
                 chosen_lang: CandidateLang::Chinese,
@@ -2673,6 +2765,10 @@ impl ZetaEngine {
 
         if ch == '/' {
             self.record_trailing_separator(ch);
+        } else {
+            // The new literal is outside the undoable suffix, even in a
+            // client that never supplies surrounding text.
+            self.last_commit = None;
         }
         if matches!(ch, '.' | ':' | '/' | '\\' | '_' | '-') {
             self.last_commit_was_chinese = false;
@@ -2885,19 +2981,26 @@ fn ends_with_cjk(s: &str) -> bool {
 }
 
 fn is_context_mutating_chord(event: &KeyEvent) -> bool {
-    if !event.modifiers.ctrl {
-        return false;
-    }
     if matches!(
         event.keyval,
-        keysym::BACKSPACE | keysym::DELETE | keysym::LEFT | keysym::RIGHT | keysym::HOME | keysym::END
+        keysym::BACKSPACE
+            | keysym::DELETE
+            | keysym::LEFT
+            | keysym::RIGHT
+            | keysym::UP
+            | keysym::DOWN
+            | keysym::HOME
+            | keysym::END
+            | keysym::PAGE_UP
+            | keysym::PAGE_DOWN
     ) {
         return true;
     }
-    event
-        .as_ascii_char()
-        .map(|c| c.to_ascii_lowercase())
-        .is_some_and(|c| matches!(c, 'a' | 'v' | 'x' | 'z' | 'y' | 'w' | 'u' | 'k'))
+    event.modifiers.ctrl
+        && event
+            .as_ascii_char()
+            .map(|c| c.to_ascii_lowercase())
+            .is_some_and(|c| matches!(c, 'a' | 'v' | 'x' | 'z' | 'y' | 'w' | 'u' | 'k'))
 }
 
 fn is_sentence_boundary_punct(ch: char) -> bool {
@@ -2979,6 +3082,161 @@ mod tests {
             LEXICON.clone(),
             Arc::new(MemoryStore::open_in_memory().unwrap()),
         )
+    }
+
+    fn greeting_in_field(mode: InputMode) -> ZetaEngine {
+        let mut engine = writing_engine(mode);
+        let mut before = String::from("甲：");
+        for ch in "nihao".chars() {
+            let action = engine.process_key(&KeyEvent::from_char(ch), Some(&before));
+            if matches!(action, EngineAction::PassThrough { .. }) {
+                before.push(ch);
+            }
+        }
+        assert!(matches!(
+            engine.process_key(&KeyEvent::from_char(' '), Some(&before)),
+            EngineAction::Commit { text, .. } if text == "你好"
+        ));
+        engine
+    }
+
+    fn undo_key() -> KeyEvent {
+        KeyEvent::special(
+            keysym::BACKSPACE,
+            KeyModifiers {
+                alt: true,
+                ..Default::default()
+            },
+        )
+    }
+
+    #[test]
+    fn undo_expires_on_reset_or_focus_even_with_identical_window_and_text() {
+        for mode in [InputMode::StreamReplace, InputMode::PreeditPopup] {
+            for reset in [true, false] {
+                let mut engine = greeting_in_field(mode);
+                if reset {
+                    engine.reset();
+                } else {
+                    engine.set_window(engine.ctx.window.clone());
+                }
+                assert!(
+                    matches!(
+                        engine.process_key(&undo_key(), Some("甲：你好")),
+                        EngineAction::PassThrough { .. }
+                    ),
+                    "{mode:?} reset={reset}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn undo_requires_the_original_caret_and_text_before_it() {
+        for mode in [InputMode::StreamReplace, InputMode::PreeditPopup] {
+            for before in [
+                Some("甲：你"),
+                Some("乙：你好"),
+                Some("甲：你好你好"),
+                Some(""),
+                None,
+            ] {
+                let mut engine = greeting_in_field(mode);
+                for echo in [before, Some("甲：你好")] {
+                    assert!(
+                        matches!(
+                            engine.process_key(&undo_key(), echo),
+                            EngineAction::PassThrough { .. }
+                        ),
+                        "{mode:?} before={before:?} echo={echo:?}"
+                    );
+                }
+                assert!(engine.recent_glossary(1).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn edits_and_navigation_expire_undo_even_without_surrounding_text() {
+        for mode in [InputMode::StreamReplace, InputMode::PreeditPopup] {
+            for (key, modifiers) in [
+                (keysym::BACKSPACE, KeyModifiers::none()),
+                ('@' as u32, KeyModifiers::none()),
+                (keysym::PAGE_UP, KeyModifiers::none()),
+                (keysym::PAGE_DOWN, KeyModifiers::none()),
+                (
+                    keysym::LEFT,
+                    KeyModifiers {
+                        alt: true,
+                        ..Default::default()
+                    },
+                ),
+                (
+                    keysym::UP,
+                    KeyModifiers {
+                        ctrl: true,
+                        ..Default::default()
+                    },
+                ),
+            ] {
+                let mut engine = writing_engine(mode);
+                assert_eq!(type_str(&mut engine, "nihao "), "你好");
+                engine.process_key(&KeyEvent::special(key, modifiers), None);
+                assert!(
+                    matches!(
+                        engine.process_key(&undo_key(), None),
+                        EngineAction::PassThrough { .. }
+                    ),
+                    "{mode:?} key={key}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn changing_the_target_while_browsing_prevents_a_stale_tab_replacement() {
+        let mut engine = greeting_in_field(InputMode::StreamReplace);
+        let tab = KeyEvent::special(keysym::TAB, KeyModifiers::none());
+        assert!(matches!(
+            engine.process_key(&tab, Some("甲：你好")),
+            EngineAction::UpdatePreedit { .. }
+        ));
+        assert!(matches!(
+            engine.process_key(&KeyEvent::from_char(' '), Some("乙：你好")),
+            EngineAction::PassThrough { .. }
+        ));
+        assert!(!engine.is_stream_picker_active());
+    }
+
+    #[test]
+    fn repeated_undo_preserves_the_selected_candidate_and_punctuation() {
+        for mode in [InputMode::StreamReplace, InputMode::PreeditPopup] {
+            let mut engine = writing_engine(mode);
+            assert_eq!(type_str(&mut engine, "ceshi."), "测试。");
+            assert!(matches!(
+                engine.process_key(&undo_key(), Some("测试。")),
+                EngineAction::Commit { text, .. } if text == "ceshi."
+            ));
+            assert!(matches!(
+                engine.process_key(&undo_key(), Some("ceshi.")),
+                EngineAction::Commit { text, .. } if text == "测试。"
+            ));
+        }
+        let mut engine = greeting_in_field(InputMode::StreamReplace);
+        let tab = KeyEvent::special(keysym::TAB, KeyModifiers::none());
+        engine.process_key(&tab, Some("甲：你好"));
+        assert!(matches!(
+            engine.process_key(&KeyEvent::from_char(' '), Some("甲：你好")),
+            EngineAction::Commit { text, .. } if text == "拟好"
+        ));
+        assert!(matches!(
+            engine.process_key(&undo_key(), Some("甲：拟好")),
+            EngineAction::Commit { text, .. } if text == "nihao"
+        ));
+        assert!(matches!(
+            engine.process_key(&undo_key(), Some("甲：nihao")),
+            EngineAction::Commit { text, .. } if text == "拟好"
+        ));
     }
 
     #[test]
@@ -4372,6 +4630,7 @@ mod tests {
                 .collect();
             engine.last_commit = Some(LastCommit {
                 manual_target: ManualTarget::Ordinary,
+                undo: UndoTarget::default(),
                 raw_input: "ci".into(),
                 committed_text: "词0".into(),
                 trailing_punct: None,
