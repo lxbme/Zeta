@@ -37,6 +37,14 @@ jsx
 esm
 cjs
 react
+useeffect
+uselayouteffect
+usestate
+usememo
+usecallback
+usecontext
+useref
+usereducer
 nextjs
 vue
 nuxt
