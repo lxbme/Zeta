@@ -402,6 +402,17 @@ impl WaylandImeState {
             return false;
         };
         let old = &self.pending;
+        // Reset would make the daemon resume the stale ASCII word on the
+        // next key. Keep the actual snapshot for the normal undo check.
+        if self.session.virtual_backspace
+            && cursor == anchor
+            && !target.matches(old)
+            && text
+                .get(..cursor)
+                .is_some_and(|s| self.session.context.is_replacement_echo(s))
+        {
+            return false;
+        }
         let right_changed = old.has_surrounding
             && text.get(cursor..) != old.surrounding_text.get(old.surrounding_cursor..);
         let left_changed = !self.session.context.is_predicted()
@@ -693,6 +704,24 @@ impl WaylandImeState {
             delete_bytes.is_none() && delete_before_chars > 0 && (depressed != 0 || latched != 0);
 
         if delete_before_chars > 0 && delete_bytes.is_none() {
+            // Chromium consumes Backspace inside an active composition.
+            // End it before sending keys intended for committed text.
+            if self.session.virtual_backspace && self.session.field.has_preedit {
+                im.set_preedit_string(String::new(), 0, 0);
+                im.commit(self.serial);
+                if !self.dispatch_im(true) {
+                    return;
+                }
+                if self.pending.has_surrounding
+                    && self
+                        .pending
+                        .delete_bytes(expected.as_deref(), delete_before_chars)
+                        .is_none()
+                {
+                    self.reset_session();
+                    return;
+                }
+            }
             if cleared_mods {
                 tracing::info!(
                     serial = self.serial,
@@ -1569,6 +1598,20 @@ mod replacement_tests {
         let current = ime.surrounding_serial;
         WaylandImeState::event(&mut ime, &im, Done, &(), &conn, &qh);
         assert!(!ime.wait_for_commit_target(Instant::now(), Some(current)));
+        assert!(ime.post_commit.is_none());
+
+        // Monaco can echo just the pre-replacement line, with a different
+        // accessibility suffix. Never rehydrate "dayin" into the next word.
+        let original = "let count = 1;\n// dayin";
+        let predicted = "let count = 1;\n// 打印";
+        ime.session
+            .context
+            .replace(Some(original.into()), 5, "打印");
+        ime.remember_commit(false);
+        echo(&mut ime, "// dayin\neditor", 8, 8);
+        assert_eq!(ime.session.context.before.as_deref(), Some(predicted));
+        assert!(!ime.post_commit.as_ref().unwrap().matches(&ime.pending));
+        echo(&mut ime, "// dayin\neditor", 8, 3);
         assert!(ime.post_commit.is_none());
     }
 

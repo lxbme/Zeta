@@ -124,6 +124,15 @@ impl Session {
         self.field.is_address = editor.is_address;
         let echo = (editor.has_surrounding && self.field.editable())
             .then(|| extract_utf8_prefix(&editor.surrounding_text, editor.surrounding_cursor));
+        if self.virtual_backspace
+            && change == FieldChange::Unchanged
+            && editor.surrounding_cursor == editor.surrounding_anchor
+            && echo
+                .as_deref()
+                .is_some_and(|s| self.context.is_replacement_echo(s))
+        {
+            return change;
+        }
         self.context.observe(
             echo,
             change != FieldChange::Unchanged

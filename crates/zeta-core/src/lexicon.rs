@@ -863,6 +863,18 @@ impl EnglishLexicon {
             {
                 return true;
             }
+            // A registered camelCase identifier can start *before* the
+            // capital. Require a full pinyin prefix and keep the same span
+            // limit as the mixed decoder. Never split a standalone identifier.
+            for start in n.saturating_sub(20).max(2)..first_upper {
+                let (py, word) = raw.split_at(start);
+                if (self.is_strong_tech(word) || self.is_user_word(word))
+                    && is_valid_full_pinyin_sequence(py)
+                    && !self.contains(py)
+                {
+                    return true;
+                }
+            }
         }
 
         // 2a. Known mixed-case brand / compact phrase prefix (with internal uppercase, not ALL-CAPS)

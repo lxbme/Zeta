@@ -8,11 +8,28 @@ pub struct TextContext {
     pub before: Option<String>,
     predicted_at: Option<Instant>,
     before_edit: Option<String>,
+    // Forwarding more keys updates predicted_at but must not extend the
+    // interval in which we accept a delayed pre-replacement line.
+    replaced_at: Option<Instant>,
 }
 
 impl TextContext {
     pub fn is_predicted(&self) -> bool {
         self.predicted_at.is_some()
+    }
+
+    /// Chromium editors can publish the line from immediately before a
+    /// replacement, omitting preceding lines and changing accessibility text
+    /// after the caret. This is a prediction hint, never proof of an edit.
+    pub fn is_replacement_echo(&self, echo: &str) -> bool {
+        self.replaced_at
+            .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(50))
+            && self.before.as_deref() != Some(echo)
+            && self.before_edit.as_deref().is_some_and(|old| {
+                old == echo
+                    || (!echo.is_empty()
+                        && old.rsplit_once('\n').is_some_and(|(_, line)| line == echo))
+            })
     }
 
     pub fn cursor_moved_back(&mut self) {
@@ -33,6 +50,7 @@ impl TextContext {
             self.before = echo;
             self.predicted_at = None;
             self.before_edit = None;
+            self.replaced_at = None;
         }
     }
 
@@ -48,6 +66,7 @@ impl TextContext {
             prefix.push_str(inserted);
             self.before = Some(prefix);
             self.predicted_at = Some(Instant::now());
+            self.replaced_at = self.predicted_at;
         }
     }
 
@@ -64,6 +83,7 @@ impl TextContext {
         }
         match key {
             Key::Backspace => {
+                self.replaced_at = None;
                 if let Some(prefix) = &mut self.before {
                     self.before_edit = Some(prefix.clone());
                     prefix.pop();
@@ -89,5 +109,27 @@ impl TextContext {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stale_line_is_only_ignored_during_the_original_replacement() {
+        let mut ctx = TextContext::default();
+        ctx.replace(Some("let n = 2;\n// dayin".into()), 5, "打印");
+        assert!(ctx.is_replacement_echo("// dayin"));
+        assert!(!ctx.is_replacement_echo("dayin"));
+        assert!(!ctx.is_replacement_echo("// 打印"));
+        ctx.replaced_at = Some(Instant::now() - std::time::Duration::from_secs(1));
+        ctx.forward(Key::Character('c'), KeyModifiers::default(), true);
+        assert!(!ctx.is_replacement_echo("// dayin"));
+
+        ctx.replace(Some("// ".into()), 0, "打印");
+        assert!(ctx.is_replacement_echo("// "));
+        ctx.observe(Some("// 打印".into()), false);
+        assert!(!ctx.is_replacement_echo("// "));
     }
 }

@@ -70,13 +70,25 @@ impl LastCommit {
             .then_some(self.raw_input.as_str())
     }
 
-    fn matches_caret(&self, event: &KeyEvent, before: Option<&str>) -> bool {
+    fn matches_caret(&self, event: &KeyEvent, before: Option<&str>, line: &str) -> bool {
         // A partially erased word is useful only for consecutive Backspaces
         // (delete-and-retype learning), never as a replacement target.
         if self.undo.backspaces > 0
             && (event.keyval != keysym::BACKSPACE || event.modifiers != Default::default())
         {
             return false;
+        }
+        if self.popup_space && self.undo.backspaces == 0 {
+            if !line.ends_with(&self.committed_text) {
+                return false;
+            }
+            // If the first snapshot arrived after confirmation, the same
+            // word at the end of a different line is not a safe target.
+            if self.undo.prefix.is_none()
+                && before.is_some_and(|s| s.rsplit('\n').next() != Some(line))
+            {
+                return false;
+            }
         }
         let Some(before) = before else {
             // Clients without surrounding text can still undo within one focus.
@@ -539,14 +551,7 @@ impl ZetaEngine {
         // confirmation even during composition before using it for a repair.
         if let Some(last) = &self.last_commit
             && (self.active_raw().is_empty() || last.popup_space)
-            && (!last.matches_caret(event, surrounding_before)
-                || (last.popup_space
-                    && last.undo.backspaces == 0
-                    && !self
-                        .ctx
-                        .line_buf
-                        .current_line()
-                        .ends_with(&last.committed_text)))
+            && !last.matches_caret(event, surrounding_before, self.ctx.line_buf.current_line())
         {
             self.last_commit = None;
             self.syllable_picker = None;
@@ -746,7 +751,10 @@ impl ZetaEngine {
                         label.to_ascii_lowercase().as_str(),
                         "ai" | "me" | "de" | "us" | "in"
                     ));
-            if !domain && !matches!(ch, '@' | '+' | '/' | '\\') {
+            // A slash right after a Chinese full stop may start a comment.
+            // Require a label after the dot before treating it as a path.
+            let path = !label.is_empty() && matches!(ch, '/' | '\\');
+            if !domain && !path && !matches!(ch, '@' | '+') {
                 return None;
             }
             (
@@ -804,6 +812,69 @@ impl ZetaEngine {
             selected_index: 0,
             semantic_trigger: None,
         }
+    }
+
+    // Only join a word to a conversion we just made. The active stream word
+    // is already in the field, while a popup preedit is outside the prefix.
+    fn preceding_chinese(&self, before: Option<&str>) -> Option<&LastCommit> {
+        let last = self.last_commit.as_ref()?;
+        let prefix = before
+            .unwrap_or_else(|| self.ctx.line_buf.current_line())
+            .strip_suffix(&self.stream_word)?;
+        (last.trailing_punct.is_none()
+            && (last.from_stream_replace || last.popup_space)
+            && ends_with_cjk(&last.committed_text)
+            && prefix.ends_with(&last.committed_text))
+        .then_some(last)
+    }
+
+    fn mixed_word(&self, before: Option<&str>) -> bool {
+        let raw = self.active_raw();
+        raw.len() >= 2
+            && raw.bytes().all(|b| b.is_ascii_alphabetic())
+            && self.preceding_chinese(before).is_some()
+            && (self.lexicon.is_strong_tech(raw) || !self.lexicon.is_ambiguous_with_pinyin(raw))
+    }
+
+    fn commit_mixed_call(&mut self, ch: char, before: Option<&str>) -> Option<EngineAction> {
+        if !matches!(ch, '(' | '[') || self.selected_index != 0 {
+            return None;
+        }
+        let last = self.preceding_chinese(before)?;
+        let raw = self.active_raw();
+        // A following function call disambiguates a request from the
+        // adjective 轻微. Never change a manual choice or a different field.
+        let request = ch == '('
+            && last.raw_input == "qingwei"
+            && last.committed_text == "轻微"
+            && last.manual_target == ManualTarget::Ordinary
+            && last.alt_cursor == 0
+            && last.alternatives.first().is_some_and(|c| {
+                c.source == CandidateSource::Rime && c.text == last.committed_text
+            })
+            && self.ctx.line_before_active(&self.stream_word).trim_start() == "轻微"
+            && before.is_none_or(|s| {
+                s.strip_suffix(raw).and_then(|s| s.strip_suffix("轻微"))
+                    == last.undo.prefix.as_deref()
+            });
+        if !request && !self.config.lexicon.auto_space_cjk_latin {
+            return None;
+        }
+        let prefix = if request { "请为" } else { "" };
+        let space = if self.config.lexicon.auto_space_cjk_latin {
+            " "
+        } else {
+            ""
+        };
+        let text = format!("{prefix}{space}{raw}{ch}");
+        let delete = self.stream_word.len()
+            + if request {
+                last.committed_text.chars().count()
+            } else {
+                0
+            };
+        self.ctx.observe_backspace(delete);
+        Some(self.commit_literal(text, delete))
     }
 
     // =========================================================================
@@ -1021,6 +1092,9 @@ impl ZetaEngine {
         if !self.stream_word.is_empty()
             && is_code_expr_opener(ch, &self.stream_word, &self.candidates, &self.lexicon)
         {
+            if let Some(action) = self.commit_mixed_call(ch, surrounding_before) {
+                return action;
+            }
             self.clear_active_composition();
             self.last_commit = None;
             self.semantic_window.clear();
@@ -1122,6 +1196,7 @@ impl ZetaEngine {
         if self.candidates.is_empty() {
             self.recompute_stream_word();
         }
+        let mixed = matches!(punct, None | Some(',')) && self.mixed_word(surrounding_before);
         let raw = std::mem::take(&mut self.stream_word);
         let alts = std::mem::take(&mut self.candidates);
         let top = alts.first().cloned().unwrap_or(Candidate {
@@ -1133,26 +1208,16 @@ impl ZetaEngine {
             comment: None,
         });
 
-        // Keep ordinary ASCII untouched. For a lowercase technical word typed
-        // directly after a Chinese conversion, honor the same spacing option
-        // as the unspaced mixed decoder. Never rewrite code or address tokens.
+        // Honor explicit word boundaries after a Chinese conversion without
+        // reformatting arbitrary ASCII or address tokens.
         if (raw.len() < 2 && !self.is_assembled_word(&raw, &top.text))
             || (top.lang == CandidateLang::English && top.text == raw)
         {
-            let boundary_ch = punct.unwrap_or(' ');
-            let add_space = punct.is_none()
-                && self.config.lexicon.auto_space_cjk_latin
-                && raw.len() >= 2
-                && raw.bytes().all(|b| b.is_ascii_lowercase())
-                && self.lexicon.is_strong_tech(&raw)
-                && self.last_commit.as_ref().is_some_and(|last| {
-                    last.chosen_lang == CandidateLang::Chinese
-                        && last.trailing_punct.is_none()
-                        && surrounding_before
-                            .unwrap_or_else(|| self.ctx.line_buf.current_line())
-                            .strip_suffix(&raw)
-                            .is_some_and(|prefix| prefix.ends_with(&last.committed_text))
-                });
+            let add_space = self.config.lexicon.auto_space_cjk_latin && mixed;
+            let boundary_ch = match punct {
+                Some(ch) if mixed => self.adapt_punct(ch, false),
+                _ => punct.unwrap_or(' '),
+            };
             if add_space {
                 self.ctx.observe_backspace(raw.len());
                 self.ctx.observe_committed(&format!(" {raw}"));
@@ -1172,7 +1237,8 @@ impl ZetaEngine {
                 raw.clone()
             };
             committed_on_screen.push(boundary_ch);
-            let replacement = add_space.then(|| (raw.len(), committed_on_screen.clone()));
+            let replacement = (add_space || boundary_ch != punct.unwrap_or(' '))
+                .then(|| (raw.len(), committed_on_screen.clone()));
             // An English pass-through has no Commit action to capture the prefix.
             self.last_commit = Some(LastCommit {
                 manual_target: ManualTarget::Ordinary,
@@ -1809,6 +1875,9 @@ impl ZetaEngine {
                 && self.preedit.len() == 1
                 && self.preedit.as_bytes()[0].is_ascii_alphabetic();
             if drive || is_code_expr_opener(ch, &self.preedit, &self.candidates, &self.lexicon) {
+                if let Some(action) = self.commit_mixed_call(ch, None) {
+                    return action;
+                }
                 return self.commit_popup_literal(ch);
             }
 
@@ -1852,8 +1921,11 @@ impl ZetaEngine {
             let command = self.lexicon.is_cli_command(&self.preedit)
                 && (line.trim().is_empty() || ends_with_cjk(line) || line.ends_with(' '));
             let previous = self.last_commit.as_ref().filter(|last| last.popup_space);
+            let mixed = self.mixed_word(None);
             if punctuation.is_none()
-                && (command || previous.is_some_and(|last| last.trailing_punct == Some(' ')))
+                && (command
+                    || (mixed && self.lexicon.is_strong_tech(&self.preedit))
+                    || previous.is_some_and(|last| last.trailing_punct == Some(' ')))
             {
                 separator = Some(' ');
             }
@@ -1870,13 +1942,24 @@ impl ZetaEngine {
                     delete = last.committed_text.chars().count();
                     leading = format!("{} ", last.raw_input);
                 } else if last.confirmed_popup_word().is_some()
-                    || (command
-                        && self.config.lexicon.auto_space_cjk_latin
-                        && ends_with_cjk(&last.committed_text))
+                    || (mixed && self.config.lexicon.auto_space_cjk_latin)
                 {
                     leading.push(' ');
                 }
             }
+        } else if !selected
+            && self.config.lexicon.auto_space_cjk_latin
+            && self
+                .last_commit
+                .as_ref()
+                .and_then(LastCommit::confirmed_popup_word)
+                .is_some()
+            && self
+                .candidates
+                .first()
+                .is_some_and(|c| c.text.starts_with(is_cjk))
+        {
+            leading.push(' ');
         }
 
         if delete > 0 {
@@ -3443,12 +3526,122 @@ mod tests {
     }
 
     #[test]
+    fn mixed_comments_and_calls_keep_identifier_boundaries() {
+        for mode in [InputMode::StreamReplace, InputMode::PreeditPopup] {
+            for (keys, expected) in [
+                ("// dayin count de zhi ", "// 打印 count 的值"),
+                ("dayin total de zhi ", "打印 total 的值"),
+                ("yong print(\"aaa\") shuchu ", "用 print(\"aaa\") 输出"),
+                (
+                    "qingwei getUserName() bianxiedanyuanceshi ",
+                    "请为 getUserName() 编写单元测试",
+                ),
+                ("qingwei ", "轻微"),
+                ("wo de zhi ", "我的只"),
+            ] {
+                let mut e = writing_engine(mode);
+                assert_eq!(type_str(&mut e, keys), expected, "{mode:?} {keys}");
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_hooks_stay_whole_after_pinyin() {
+        for mode in [InputMode::StreamReplace, InputMode::PreeditPopup] {
+            for (keys, expected) in [
+                (
+                    "bangwoyouhuazhegeuseEffect,bimianchongfuqingqiuAPI ",
+                    "帮我优化这个 useEffect，避免重复请求 API",
+                ),
+                (
+                    "bangwoyouhuazhege useEffect,bimianchongfuqingqiu API ",
+                    "帮我优化这个 useEffect，避免重复请求 API ",
+                ),
+                ("shiyonguseMemo ", "使用 useMemo"),
+                ("useEffect()", "useEffect()"),
+                ("getUserName()", "getUserName()"),
+            ] {
+                let mut e = writing_engine(mode);
+                assert_eq!(type_str(&mut e, keys), expected, "{mode:?} {keys}");
+            }
+            let mut e = writing_engine(mode);
+            e.config.lexicon.auto_space_cjk_latin = false;
+            assert_eq!(type_str(&mut e, "yong print()"), "用print()");
+        }
+    }
+
+    #[test]
+    fn code_echoes_do_not_split_a_complete_chinese_reading() {
+        for mode in [InputMode::StreamReplace, InputMode::PreeditPopup] {
+            let mut e = writing_engine(mode);
+            // A lowercase prefix was echoed while editing a source file.
+            e.ctx.session_lexicon.observe_text("xianzaishiji");
+            assert_eq!(type_str(&mut e, "xianzaishijian "), "现在时间");
+        }
+    }
+
+    #[test]
+    fn homophones_follow_the_local_context() {
+        for mode in [InputMode::StreamReplace, InputMode::PreeditPopup] {
+            let mut e = writing_engine(mode);
+            assert_eq!(type_str(&mut e, "xianzai shijian "), "现在时间");
+            let mut e = writing_engine(mode);
+            e.ctx.observe_committed("点击");
+            assert_eq!(type_str(&mut e, "shijian "), "事件");
+            let mut e = writing_engine(mode);
+            assert_eq!(type_str(&mut e, "wo qingwei print()"), "我轻微 print()");
+        }
+    }
+
+    #[test]
+    fn a_call_cannot_repair_an_unrelated_prefix() {
+        for mode in [InputMode::StreamReplace, InputMode::PreeditPopup] {
+            let mut e = writing_engine(mode);
+            type_str(&mut e, "qingwei getUserName");
+            let (before, echoed) = match mode {
+                InputMode::StreamReplace => ("保留轻微getUserName", 11),
+                InputMode::PreeditPopup => ("保留轻微", 0),
+            };
+            let action = e.process_key(&KeyEvent::from_char('('), Some(before));
+            if let EngineAction::Commit {
+                text,
+                delete_before_chars,
+                ..
+            } = action
+            {
+                assert!(!text.contains("请为"));
+                assert!(delete_before_chars <= echoed);
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_ranking_keeps_the_raw_spelling_for_undo() {
+        for mode in [InputMode::StreamReplace, InputMode::PreeditPopup] {
+            for (raw, expected) in [("niahoshijie", "你好世界"), ("xianzaishijian", "现在时间")]
+            {
+                let mut e = writing_engine(mode);
+                let actual = type_str(&mut e, &format!("{raw} "));
+                assert_eq!(actual, expected, "{mode:?} {raw}");
+                assert!(matches!(
+                    e.process_key(&undo_key(), Some(&actual)),
+                    EngineAction::Commit { text, delete_before_chars: 4, .. } if text == raw
+                ));
+            }
+        }
+    }
+
+    #[test]
     fn slash_after_committed_chinese_keeps_composing() {
         for mode in [InputMode::StreamReplace, InputMode::PreeditPopup] {
             let mut e = writing_engine(mode);
-            assert_eq!(
-                type_str(&mut e, "zhongwen /yingwen /ceshi."),
-                "中文/英文/测试。",
+            let line = type_str(&mut e, "zhongwen /yingwen /ceshi.");
+            assert_eq!(line, "中文/英文/测试。", "{mode:?}");
+            // GTK can still report this line when the first '/' of a new
+            // comment arrives after a programmatic clear. Never replace it.
+            let slash = e.process_key(&KeyEvent::from_char('/'), Some(&line));
+            assert!(
+                matches!(slash, EngineAction::PassThrough { .. }),
                 "{mode:?}"
             );
         }

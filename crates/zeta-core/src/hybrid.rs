@@ -286,7 +286,10 @@ pub(crate) fn fuse_with_search(
     let strong_memory_override =
         !is_bilingual_ambiguous && mem_entry.as_ref().is_some_and(|m| m.count >= 3);
 
-    if (12..=96).contains(&raw_input.len())
+    // A four-syllable phrase can be shorter than twelve keys. Keep the
+    // shorter search limited to spellings with no complete literal parse.
+    if (10..=96).contains(&raw_input.len())
+        && (raw_input.len() >= 12 || !valid_full_py)
         && raw_input.bytes().all(|b| b.is_ascii_lowercase())
         && !is_known_english
         && !prefer_literal
@@ -492,6 +495,17 @@ fn add_chinese_terms(
     before: &str,
     pinyin: &dyn PinyinEngine,
 ) {
+    // An identifier followed by 的 supplies a local cue for 值. Keep the
+    // ordinary order of 只, 之, etc. in prose without that cue.
+    if raw == "zhi"
+        && let Some(left) = before.strip_suffix('的')
+        && left
+            .trim_end()
+            .ends_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && let Some(value) = candidates.iter_mut().find(|c| c.text == "值")
+    {
+        value.score = 1.02;
+    }
     // Prefer attested collocations. Only propose a substitution for a
     // listed homophone in a matching phrase, never edit arbitrary prose.
     let mut best = candidates
@@ -642,7 +656,15 @@ fn synthesize_mixed_candidates(
         if hot_lower.len() < 2 || hot_lower.len() >= n {
             continue;
         }
-        if full_raw_is_valid_py && hot_lower.len() <= 2 && is_valid_full_pinyin_sequence(hot_lower)
+        // Source editors echo incomplete lowercase identifiers as we type.
+        // A pinyin-shaped fragment alone is weak evidence for splitting a
+        // complete reading. Retain known words and structured identifiers.
+        if full_raw_is_valid_py
+            && is_valid_full_pinyin_sequence(hot_lower)
+            && (hot_lower.len() <= 2
+                || (canonical == hot_lower
+                    && !lexicon.contains(hot_lower)
+                    && !has_doubled_vowel(hot_lower)))
         {
             continue;
         }
