@@ -67,7 +67,7 @@ test("a pending health check leaves settings and the lexicon usable", async ({ p
             case "list_memory": return [];
             case "get_doctor": return new Promise(resolve => {
               Object.assign(window, { finishDoctor: () => resolve({
-                ok: true, protocol_version: 1, daemon_version: "0.3.2",
+                ok: true, protocol_version: 1, daemon_version: "0.3.3",
                 checks: [{ id: "pinyin", title: "Pinyin Engine", status: "ok", detail: "Ready" }],
               }) });
             });
