@@ -1161,21 +1161,22 @@ impl Dispatch<ZwpInputMethodV2, ()> for WaylandImeState {
             zwp_input_method_v2::Event::Deactivate => {
                 state.cancel_collection();
                 state.learning_receipt = None;
-                state.pending.has_content_type = false;
-                state.pending.ordinary_text = false;
                 state.voice_changed_context(true);
                 state.voice_keys.clear();
-                state.pending.active = false;
-                state.pending.has_surrounding = false;
-                state.pending.surrounding_text.clear();
-                state.pending.is_password = false;
-                state.pending.is_address = false;
+                state.pending = PendingImState {
+                    in_batch: true,
+                    learning_suspended: state.pending.learning_suspended,
+                    ..Default::default()
+                };
             }
+            // Hyprland can replay the outgoing field's text and purpose between
+            // Deactivate and Done. Only accept metadata after Activate, even
+            // when the next editor defers its own metadata until the first edit.
             zwp_input_method_v2::Event::SurroundingText {
                 text,
                 cursor,
                 anchor,
-            } => {
+            } if state.pending.active => {
                 if state.commit_target_changed(&text, cursor as usize, anchor as usize) {
                     // Also stop a replacement already waiting on dispatch_im().
                     state.session.change_focus();
@@ -1208,13 +1209,13 @@ impl Dispatch<ZwpInputMethodV2, ()> for WaylandImeState {
                 state.pending.surrounding_anchor = anchor as usize;
                 state.pending.has_surrounding = true;
             }
-            zwp_input_method_v2::Event::TextChangeCause { cause } => {
+            zwp_input_method_v2::Event::TextChangeCause { cause } if state.pending.active => {
                 if !matches!(cause, WEnum::Value(ChangeCause::InputMethod)) {
                     state.cancel_collection();
                     state.learning_receipt = None;
                 }
             }
-            zwp_input_method_v2::Event::ContentType { purpose, hint } => {
+            zwp_input_method_v2::Event::ContentType { purpose, hint } if state.pending.active => {
                 let ordinary_text = matches!(
                     purpose,
                     WEnum::Value(
@@ -1528,6 +1529,58 @@ delegate_noop!(WaylandImeState: ignore ZwpVirtualKeyboardV1);
 mod replacement_tests {
     use super::*;
     use zeta_frontend::is_partial_echo;
+
+    #[test]
+    fn deactivation_metadata_does_not_follow_focus_into_another_editor() {
+        use zwp_input_method_v2::Event::{
+            Activate, ContentType, Deactivate, Done, SurroundingText,
+        };
+
+        let (client, _server) = UnixStream::pair().unwrap();
+        let conn = Connection::from_socket(client).unwrap();
+        let queue = conn.new_event_queue::<WaylandImeState>();
+        let im = ZwpInputMethodV2::inert(conn.backend().downgrade());
+        let mut ime = WaylandImeState::new(conn.clone(), "test".into(), PathBuf::new(), None);
+        let send = |ime: &mut WaylandImeState, event| {
+            WaylandImeState::event(ime, &im, event, &(), &conn, &queue.handle());
+        };
+        let text = || SurroundingText {
+            text: "about:blank".into(),
+            cursor: 11,
+            anchor: 11,
+        };
+        for purpose in [
+            ContentPurpose::Url,
+            ContentPurpose::Password,
+            ContentPurpose::Normal,
+        ] {
+            let content = || ContentType {
+                purpose: WEnum::Value(purpose),
+                hint: WEnum::Value(ContentHint::empty()),
+            };
+            for event in [Activate, text(), content(), Done] {
+                send(&mut ime, event);
+            }
+            assert_eq!(ime.session.field.is_address, purpose == ContentPurpose::Url);
+            assert_eq!(
+                ime.session.field.is_password,
+                purpose == ContentPurpose::Password
+            );
+            if purpose == ContentPurpose::Normal {
+                assert_eq!(ime.session.context.before.as_deref(), Some("about:blank"));
+            }
+
+            // Hyprland repeats the old field's metadata after Deactivate.
+            // Obsidian can send just Activate and Done until the first edit.
+            for event in [Deactivate, text(), content(), Done, Activate, Done] {
+                send(&mut ime, event);
+            }
+            assert!(ime.session.field.editable(), "inherited {purpose:?}");
+            assert!(ime.session.handles(LogicalKey::Character('n')));
+            assert_eq!(ime.session.context.before, None);
+            assert!(!ime.pending.has_surrounding);
+        }
+    }
 
     #[test]
     fn a_confirmed_commit_expires_on_selection_caret_or_right_hand_edits() {
